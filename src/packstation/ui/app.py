@@ -1,11 +1,12 @@
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -102,16 +103,42 @@ def make_label(size: int, bold: bool = False) -> QLabel:
     """Centred label with the station font."""
     label = QLabel()
     label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    label.setFont(QFont("Sans", size, QFont.Weight.Bold if bold else QFont.Weight.Normal))
+    label.setFont(theme.font(size, bold))
+    label.setWordWrap(True)
+    policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    policy.setHeightForWidth(True)
+    label.setSizePolicy(policy)
     return label
 
 
 def make_button(text: str, size: int = 16) -> QPushButton:
     """Touch-sized button."""
-    button = QPushButton(text)
-    button.setFont(QFont("Sans", size, QFont.Weight.Bold))
+    button = FitButton(text, size)
     button.setMinimumHeight(theme.TOUCH_HEIGHT)
     return button
+
+
+class FitButton(QPushButton):
+    """Button that shrinks its font so the text is never clipped and never widens the layout."""
+
+    def __init__(self, text: str, size: int):
+        super().__init__(text)
+        self._size = size
+        self.setFont(theme.font(size, bold=True))
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_font()
+
+    def _fit_font(self) -> None:
+        size = self._size
+        while size > 8:
+            font = theme.font(size, bold=True)
+            if QFontMetrics(font).horizontalAdvance(self.text()) <= self.width() - 24:
+                break
+            size -= 1
+        self.setFont(font)
 
 
 class Overlay(QFrame):
@@ -163,9 +190,8 @@ class OperatorWindow(QWidget):
     def _build_main(self) -> None:
         self.sync_label = make_label(12)
         self.notice_label = make_label(13)
-        self.status_label = make_label(24, bold=True)
-        self.status_label.setWordWrap(True)
-        self.weight_label = make_label(72, bold=True)
+        self.status_label = make_label(20, bold=True)
+        self.weight_label = make_label(60, bold=True)
         self.range_label = make_label(14)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 8, 24, 12)
@@ -180,7 +206,7 @@ class OperatorWindow(QWidget):
 
     def _build_counter_row(self) -> QHBoxLayout:
         self.count_label = QLabel()
-        self.count_label.setFont(QFont("Sans", 22, QFont.Weight.Bold))
+        self.count_label.setFont(theme.font(22, bold=True))
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(22)
@@ -190,7 +216,7 @@ class OperatorWindow(QWidget):
         return row
 
     def _build_button_row(self) -> QHBoxLayout:
-        self.close_button = make_button("Close carton and print label", 17)
+        self.close_button = make_button("Close carton and print label", 16)
         self.close_early_button = make_button("Close early")
         self.void_button = make_button("Void carton")
         self.reprint_button = make_button("Reprint label")

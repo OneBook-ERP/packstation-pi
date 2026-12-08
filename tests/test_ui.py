@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QLocalServer
+from PySide6.QtWidgets import QLabel, QWidget
 
 from packstation.ipc import IpcServer
 from packstation.service import StationState
@@ -478,3 +479,79 @@ def test_client_retries_while_server_is_absent_and_ignores_bad_lines(qtbot):
     finally:
         client.stop()
         local_server.close()
+
+
+LONG_CODE = "S01-ABCDEFGHJKLMNPQRSTUV9"
+FIT_STATES = {
+    "empty": {},
+    "too_light": {"verdict": "too_light", "delta_g": 350, "weight_g": 4150, "pack_count": 3},
+    "too_heavy": {"verdict": "too_heavy", "delta_g": -3330, "weight_g": 7830, "pack_count": 3},
+    "in_range": {
+        "verdict": "in_range",
+        "hold_remaining_ms": 900,
+        "weight_g": 4510,
+        "pack_count": 3,
+    },
+    "accepted": {"verdict": "accepted", "weight_g": 4500, "pack_count": 10},
+    "carton_full": {"verdict": "carton_full", "pack_count": 10},
+    "closed": {"is_carton_closed": True, "carton_code": LONG_CODE},
+    "printer_error": {
+        "is_carton_closed": True,
+        "carton_code": LONG_CODE,
+        "printer_error": "Printer is not responding",
+    },
+    "scale_fault_closed": {
+        "verdict": "scale_unavailable",
+        "weight_g": None,
+        "is_carton_closed": True,
+        "carton_code": LONG_CODE,
+        "message": "Serial port lost",
+    },
+    "offline_sync": {"sync_pending": 120, "sync_failed": 15, "is_online": False},
+}
+
+
+@pytest.fixture
+def wide_window(qtbot, client, monkeypatch):
+    monkeypatch.setattr(theme, "FONT_SCALE", 1.3)
+    operator_window = OperatorWindow(client)
+    qtbot.addWidget(operator_window)
+    operator_window.resize(800, 480)
+    operator_window.show()
+    return operator_window
+
+
+def assert_fits(window, qtbot):
+    window.layout().activate()
+    qtbot.wait(20)
+    bounds = window.rect()
+    assert window.minimumSizeHint().width() <= bounds.width()
+    assert window.minimumSizeHint().height() <= bounds.height()
+    for widget in window.findChildren(QWidget):
+        if not widget.isVisible() or widget.window() is not window:
+            continue
+        top_left = widget.mapTo(window, widget.rect().topLeft())
+        assert bounds.contains(top_left), widget
+        assert bounds.contains(widget.mapTo(window, widget.rect().bottomRight())), widget
+    for label in window.findChildren(QLabel):
+        if label.isVisible() and label.text():
+            if not label.wordWrap():
+                assert label.sizeHint().width() <= bounds.width(), label.text()
+            assert label.heightForWidth(label.width()) <= label.height(), label.text()
+
+
+@pytest.mark.parametrize("name", FIT_STATES)
+def test_every_state_fits_the_display_with_wide_fonts(wide_window, client, qtbot, name):
+    show(
+        client,
+        item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack",
+        **FIT_STATES[name],
+    )
+    assert_fits(wide_window, qtbot)
+
+
+def test_confirmation_fits_the_display_with_wide_fonts(wide_window, client, qtbot):
+    show(client, pack_count=10, packs_per_carton=10, verdict="empty")
+    wide_window.void_button.click()
+    assert wide_window.confirmation_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
