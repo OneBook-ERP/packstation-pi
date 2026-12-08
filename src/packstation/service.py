@@ -335,7 +335,7 @@ class StationService:
             item_name=carton.item_name or carton.item,
             pack_count=len(carton.packs),
             total_weight_g=round(sum(pack.weight_g for pack in carton.packs)),
-            closed_at=datetime.fromisoformat(carton.closed_at),
+            closed_at=datetime.fromisoformat(carton.closed_at).astimezone(),
             station_code=self._config.station_code,
             is_partial=carton.is_partial,
         )

@@ -37,11 +37,13 @@ class FailingPrinter(SimulatedPrinter):
 
 
 class Rig:
-    def __init__(self, tmp_path, printer=None, options=None, with_config=True):
+    def __init__(self, tmp_path, printer=None, options=None, with_config=True, store_clock=None):
         self.clock = FakeClock()
         self.scale = SimulatedScale()
         self.printer = printer or SimulatedPrinter()
-        self.store = CartonStore(tmp_path / "station.db", station_code="PS-1")
+        self.store = CartonStore(
+            tmp_path / "station.db", station_code="PS-1", **({"clock": store_clock} if store_clock else {})
+        )
         if with_config:
             self.store.save_item_config(ITEM_CONFIG)
         self.config = StationConfig("PS-1", "http://erp", "key", "secret", tmp_path / "station.db")

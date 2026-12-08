@@ -617,3 +617,26 @@ def test_tick_time_does_not_grow_with_the_offline_backlog(rig):
     assert rig.service.tick().sync_pending == 2000
 
     assert tick_seconds() < max(5 * small, 0.02)
+
+
+@pytest.fixture
+def india_time(monkeypatch):
+    import time
+
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_label_prints_the_closed_time_in_local_time(tmp_path, india_time):
+    from datetime import UTC, datetime
+
+    closed_at_utc = datetime(2026, 12, 8, 20, 0, tzinfo=UTC)
+    rig = Rig(tmp_path, store_clock=lambda: closed_at_utc)
+    rig.weigh_packs(1)
+
+    rig.service.close_partial()
+
+    assert "CLOSED 2026-12-09 01:30" in rig.printer.sent[0].decode("ascii")
