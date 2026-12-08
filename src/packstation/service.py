@@ -11,8 +11,8 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 
 from packstation.config import StationConfig
 from packstation.printing.label import LabelContent
@@ -50,6 +50,9 @@ class StationState:
     empty and loaded, and always while a label is unprinted. can_reprint holds from the close
     until the next carton gets its first pack. is_label_unprinted holds while a closed carton
     has no label and nothing is being printed; only then may a supervisor skip the label.
+    pack_weights_g lists the accepted packs of the open carton, or of the closed carton while
+    the closed screen shows; config_age_s is the time since the item config last came from
+    the ERP (None if it never did).
     """
 
     verdict: str
@@ -70,6 +73,9 @@ class StationState:
     message: str | None
     can_reprint: bool = False
     is_label_unprinted: bool = False
+    pack_weights_g: list[int] = field(default_factory=list)
+    total_weight_g: int = 0
+    config_age_s: int | None = None
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -97,6 +103,8 @@ class StationService:
         counter_factory: CounterFactory = default_counter_factory,
         options: RuntimeOptions = RuntimeOptions(),
         online_probe: Callable[[], bool] = lambda: False,
+        config_refresher: Callable[[], bool] | None = None,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         self._config = config
         self._scale = scale
@@ -105,6 +113,8 @@ class StationService:
         self._counter_factory = counter_factory
         self._options = options
         self._online_probe = online_probe
+        self._config_refresher = config_refresher
+        self._wall_clock = wall_clock
         self._lock = threading.RLock()
         self._print_lock = threading.Lock()
         self._is_printing = False
@@ -274,6 +284,20 @@ class StationService:
                 self._store.retry_failed(carton.code)
             return {"retried": len(failed)}
 
+    def refresh_config(self) -> dict:
+        """Pull the item config from the ERP now; a failure keeps the cached config.
+
+        Runs outside the service lock so a slow ERP never delays weighing.
+        """
+        if self._config_refresher is None:
+            return {"refreshed": False}
+        try:
+            refreshed = bool(self._config_refresher())
+        except Exception as error:  # noqa: BLE001 - a refresh must never break the station
+            LOGGER.warning("Config refresh failed: %s", type(error).__name__)
+            refreshed = False
+        return {"refreshed": refreshed}
+
     def _dispatch(self, name: str | None, request: dict) -> dict | None:
         commands = {
             "close_carton": self.close_carton,
@@ -281,6 +305,7 @@ class StationService:
             "void": self.void_carton,
             "reprint": self.reprint_last,
             "retry_failed": self.retry_failed,
+            "refresh_config": self.refresh_config,
         }
         if name in commands:
             result = commands[name]()
@@ -420,6 +445,9 @@ class StationService:
         self, verdict: Verdict, item_config: dict | None, message: str | None = None
     ) -> StationState:
         shown = self._open or self._pending or self._last_closed
+        is_closed_screen = self._is_closed_screen()
+        listed = self._open or (shown if is_closed_screen else None)
+        packs = listed.packs if listed else []
         values = self._carton_values(self._open) if self._open else self._config_values(item_config)
         target_g, tolerance_g, packs_per_carton = values or (None, None, 0)
         return StationState(
@@ -433,7 +461,7 @@ class StationService:
             item_name=(item_config or {}).get("item_name", ""),
             target_g=target_g,
             tolerance_g=tolerance_g,
-            is_carton_closed=self._is_closed_screen(),
+            is_carton_closed=is_closed_screen,
             sync_pending=self._store.count_unsynced(),
             sync_failed=self._store.count_failed(),
             is_online=self._online_probe(),
@@ -441,7 +469,16 @@ class StationService:
             message=message,
             can_reprint=self._open is None and self._last_closed is not None,
             is_label_unprinted=self._pending is not None and not self._is_printing,
+            pack_weights_g=[round(pack.weight_g) for pack in packs],
+            total_weight_g=round(sum(pack.weight_g for pack in packs)),
+            config_age_s=self._config_age_s(),
         )
+
+    def _config_age_s(self) -> int | None:
+        pulled_at = self._store.config_pulled_at()
+        if pulled_at is None:
+            return None
+        return max(0, round((self._wall_clock() - pulled_at).total_seconds()))
 
     def _visible_printer_error(self) -> str | None:
         if self._is_printing:

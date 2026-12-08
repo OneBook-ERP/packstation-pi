@@ -50,12 +50,12 @@ class Rig:
         self.options = options or RuntimeOptions()
         self.service = self.build_service()
 
-    def build_service(self, online_probe=lambda: False):
-        service = self.new_service(online_probe)
+    def build_service(self, online_probe=lambda: False, **extra):
+        service = self.new_service(online_probe, **extra)
         service.tick()
         return service
 
-    def new_service(self, online_probe=lambda: False):
+    def new_service(self, online_probe=lambda: False, **extra):
         return StationService(
             self.config,
             self.scale,
@@ -64,6 +64,7 @@ class Rig:
             counter_factory=self.make_counter,
             options=self.options,
             online_probe=online_probe,
+            **extra,
         )
 
     def make_counter(self, target_g, tolerance_g, packs_per_carton):

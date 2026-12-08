@@ -10,6 +10,9 @@ from pathlib import Path
 
 Handler = Callable[[dict], dict]
 MAXIMUM_BUFFERED_BYTES = 1_000_000
+# Commands that may wait on the network; they are answered alongside the client's later
+# commands instead of holding them up. Replies are not ordered; the client needs no order.
+BACKGROUND_COMMANDS = frozenset({"refresh_config"})
 
 
 class IpcServer:
@@ -21,11 +24,14 @@ class IpcServer:
         handler: Handler,
         clock: Callable[[], float] = time.monotonic,
         refresh_seconds: float = 1.0,
+        background_commands: frozenset[str] = BACKGROUND_COMMANDS,
     ):
         self._socket_path = Path(socket_path)
         self._handler = handler
         self._clock = clock
         self._refresh_seconds = refresh_seconds
+        self._background_commands = background_commands
+        self._background_tasks: set[asyncio.Task] = set()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._writers: set[asyncio.StreamWriter] = set()
@@ -97,8 +103,24 @@ class IpcServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         while line := await reader.readline():
-            reply = await self._loop.run_in_executor(None, self._reply_to, line)
+            if self._runs_in_background(line):
+                task = self._loop.create_task(self._answer(line, writer))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+            else:
+                await self._answer(line, writer)
+
+    async def _answer(self, line: bytes, writer: asyncio.StreamWriter) -> None:
+        reply = await self._loop.run_in_executor(None, self._reply_to, line)
+        if not writer.is_closing():
             self._send(writer, json.dumps(reply))
+
+    def _runs_in_background(self, line: bytes) -> bool:
+        try:
+            request = json.loads(line)
+        except ValueError:
+            return False
+        return isinstance(request, dict) and request.get("cmd") in self._background_commands
 
     def _reply_to(self, line: bytes) -> dict:
         try:

@@ -11,6 +11,7 @@ from pathlib import Path
 from packstation.codes import generate_carton_code
 
 SYNC_EXCERPT_LIMIT = 200
+CONFIG_PULLED_AT = "config_pulled_at"
 ITEM_CONFIG_FIELDS = ("item", "item_name", "target_g", "tolerance_g", "packs_per_carton")
 
 SCHEMA = """
@@ -291,6 +292,15 @@ class CartonStore:
         if not stored:
             return None
         return {name: json.loads(stored[name]) for name in ITEM_CONFIG_FIELDS}
+
+    def mark_config_pulled(self) -> None:
+        """Remember when the item config last came from the ERP."""
+        self.set_metadata(CONFIG_PULLED_AT, self._timestamp())
+
+    def config_pulled_at(self) -> datetime | None:
+        """When the item config last came from the ERP; None if it never did."""
+        value = self.get_metadata(CONFIG_PULLED_AT)
+        return datetime.fromisoformat(value) if value else None
 
     def get_metadata(self, key: str) -> str | None:
         """A station-level setting such as the printer mode, or None when never set."""

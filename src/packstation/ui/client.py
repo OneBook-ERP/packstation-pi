@@ -14,6 +14,7 @@ class StationClient(QObject):
     state_received = Signal(object)
     connection_changed = Signal(bool)
     command_failed = Signal(str)
+    reply_received = Signal(dict)
 
     def __init__(self, socket_path, retry_delays_ms=DEFAULT_RETRY_DELAYS_MS, parent=None):
         super().__init__(parent)
@@ -84,6 +85,7 @@ class StationClient(QObject):
     def _handle_reply(self, reply: dict) -> None:
         if not reply["ok"]:
             self.command_failed.emit(str(reply.get("error", "Command failed")))
+        self.reply_received.emit(reply)
 
     def _handle_state(self, state: StationState) -> None:
         self._failed_attempts = 0

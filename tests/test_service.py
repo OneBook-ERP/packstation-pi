@@ -3,6 +3,7 @@ import socket
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -374,7 +375,8 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "verdict", "delta_g", "hold_remaining_ms", "weight_g", "pack_count",
         "packs_per_carton", "carton_code", "item_name", "target_g", "tolerance_g",
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
-            "can_reprint", "is_label_unprinted",
+            "can_reprint", "is_label_unprinted", "pack_weights_g", "total_weight_g",
+        "config_age_s",
     ]
     assert StationState.from_json(text) == state
 
@@ -756,3 +758,149 @@ def test_a_failed_reprint_of_a_printed_carton_cannot_be_skipped(rig):
     assert state.printer_error and not state.is_label_unprinted
     reply = rig.service.handle_command({"cmd": "skip_label", "reason": "x"})
     assert reply["ok"] is False
+
+
+def test_state_lists_accepted_pack_weights_and_total(rig):
+    for grams in (1005, 990, 1012):
+        rig.weigh_pack(grams)
+
+    state = rig.service.tick()
+    assert state.pack_weights_g == [1005, 990, 1012]
+    assert state.total_weight_g == 3007
+
+    restarted = rig.build_service().tick()
+    assert restarted.pack_weights_g == [1005, 990, 1012]
+    assert restarted.total_weight_g == 3007
+
+
+def test_closed_carton_keeps_its_packs_on_the_closed_screen_only(rig):
+    rig.weigh_packs(2)
+    rig.scale.set_weight(1000)
+    rig.service.tick()
+    rig.service.close_partial()
+
+    closed = rig.service.tick()
+    assert closed.is_carton_closed
+    assert closed.pack_weights_g == [1000, 1000]
+    assert closed.total_weight_g == 2000
+    rig.scale.set_weight(0)
+    moved_on = rig.service.tick()
+    assert not moved_on.is_carton_closed
+    assert (moved_on.pack_weights_g, moved_on.total_weight_g) == ([], 0)
+
+
+class FakeWorker:
+    def __init__(self, store, succeeds=True):
+        self.store = store
+        self.succeeds = succeeds
+        self.pulls = 0
+
+    def pull_config_now(self):
+        self.pulls += 1
+        if self.succeeds:
+            self.store.mark_config_pulled()
+        return self.succeeds
+
+
+class WallClock:
+    def __init__(self):
+        self.now = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+def test_refresh_config_command_pulls_now(tmp_path):
+    wall = WallClock()
+    rig = Rig(tmp_path, store_clock=wall)
+    worker = FakeWorker(rig.store)
+    rig.service = rig.build_service(config_refresher=worker.pull_config_now, wall_clock=wall)
+    assert rig.service.tick().config_age_s is None
+    rig.store.mark_config_pulled()
+    wall.advance(600)
+    assert rig.service.tick().config_age_s == 600
+
+    reply = rig.service.handle_command({"cmd": "refresh_config"})
+
+    assert reply == {"ok": True, "refreshed": True}
+    assert worker.pulls == 1
+    assert rig.service.tick().config_age_s == 0
+
+
+def test_failed_refresh_keeps_the_cached_config_and_its_age(tmp_path):
+    wall = WallClock()
+    rig = Rig(tmp_path, store_clock=wall)
+    rig.store.mark_config_pulled()
+    worker = FakeWorker(rig.store, succeeds=False)
+    rig.service = rig.build_service(config_refresher=worker.pull_config_now, wall_clock=wall)
+    wall.advance(125)
+
+    assert rig.service.handle_command({"cmd": "refresh_config"}) == {"ok": True, "refreshed": False}
+    state = rig.service.tick()
+    assert state.config_age_s == 125
+    assert state.item_name == "Masala Peanuts"
+
+
+def test_refresh_without_a_sync_worker_reports_not_refreshed(rig):
+    assert rig.service.handle_command({"cmd": "refresh_config"}) == {
+        "ok": True, "refreshed": False
+    }
+
+
+def test_refresh_that_raises_still_replies_and_weighing_goes_on(tmp_path):
+    def broken():
+        raise RuntimeError("boom")
+
+    rig = Rig(tmp_path)
+    rig.service = rig.build_service(config_refresher=broken)
+
+    assert rig.service.handle_command({"cmd": "refresh_config"}) == {
+        "ok": True, "refreshed": False
+    }
+    assert rig.weigh_pack().verdict == "accepted"
+
+
+def test_state_json_without_new_fields_still_loads():
+    old = {
+        "verdict": "empty", "delta_g": 0, "hold_remaining_ms": 0, "weight_g": 0,
+        "pack_count": 0, "packs_per_carton": 10, "carton_code": None, "item_name": "X",
+        "target_g": 1000.0, "tolerance_g": 20.0, "is_carton_closed": False,
+        "sync_pending": 0, "sync_failed": 0, "is_online": True, "printer_error": None,
+        "message": None,
+    }
+
+    state = StationState.from_json(json.dumps(old))
+
+    assert state.pack_weights_g == []
+    assert state.total_weight_g == 0
+    assert state.config_age_s is None
+    assert state.can_reprint is False
+
+
+def test_a_slow_refresh_never_delays_a_carton_command(tmp_path, socket_path):
+    release = threading.Event()
+
+    def slow_erp():
+        release.wait(5)
+        return False
+
+    rig = Rig(tmp_path)
+    rig.service = rig.build_service(config_refresher=slow_erp)
+    rig.weigh_packs(2)
+    server = IpcServer(socket_path, rig.service.handle_command)
+    server.start()
+    client = Client(socket_path)
+    try:
+        client.send({"cmd": "refresh_config"})
+        client.send({"cmd": "close_partial"})
+        assert client.read_reply() == {"ok": True}
+        assert len(rig.printer.sent) == 1
+        release.set()
+        assert client.read_reply() == {"ok": True, "refreshed": False}
+    finally:
+        release.set()
+        client.close()
+        server.stop()

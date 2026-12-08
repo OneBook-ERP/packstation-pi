@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
 
 from packstation.service import StationState
 from packstation.ui import theme
+from packstation.ui.icons import DeviceIcon
+from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 
 BACKGROUNDS = {
     "empty": theme.GREY,
@@ -110,6 +112,27 @@ def sync_text(state: StationState) -> str:
     return "  |  ".join(parts)
 
 
+REFRESH_FAILED = "Config not refreshed - using the saved config"
+
+
+def config_age_text(age_s: int | None) -> str:
+    """How long ago the item config last came from the ERP."""
+    if age_s is None:
+        return "Config never updated"
+    if age_s < 60:
+        return "Config updated just now"
+    if age_s < 3600:
+        return f"Config updated {age_s // 60} min ago"
+    if age_s < 2 * 86400:
+        return f"Config updated {age_s // 3600} h ago"
+    return f"Config updated {age_s // 86400} days ago"
+
+
+def waiting_text(state: StationState) -> str:
+    """Text of the next empty slot in the packet table."""
+    return "Scale not connected" if state.verdict == "scale_unavailable" else WAITING_TEXT
+
+
 def make_label(size: int, bold: bool = False) -> QLabel:
     """Centred label with the station font."""
     label = QLabel()
@@ -170,6 +193,7 @@ class OperatorWindow(QWidget):
     busy_milliseconds = 400
     notice_milliseconds = 4000
     stale_milliseconds = 3000
+    refresh_milliseconds = 30000
 
     def __init__(self, client):
         super().__init__()
@@ -178,9 +202,13 @@ class OperatorWindow(QWidget):
         self._is_awaiting_state = False
         self._is_stale = False
         self._confirmation_step = 1
+        self._is_refreshing = False
+        self._refresh_is_alone = False
+        self.is_wide: bool | None = None
         self.busy_timer = self._single_shot_timer(self._on_busy_timeout)
         self.notice_timer = self._single_shot_timer(lambda: self.notice_label.setText(""))
         self.stale_timer = self._single_shot_timer(self._on_state_overdue)
+        self.refresh_timer = self._single_shot_timer(self._end_refresh)
         self._state: StationState | None = None
         self._pending_command: str | None = None
         self.background = theme.GREY
@@ -191,6 +219,7 @@ class OperatorWindow(QWidget):
         self._build_connecting()
         self._connect_client()
         self._apply_background(theme.GREY)
+        self._apply_width_mode()
 
     def _single_shot_timer(self, callback) -> QTimer:
         timer = QTimer(self)
@@ -200,36 +229,76 @@ class OperatorWindow(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._apply_width_mode()
         for overlay in (self.confirmation_overlay, self.stale_overlay, self.connecting_overlay):
             overlay.setGeometry(self.rect())
 
     def _build_main(self) -> None:
-        self.sync_label = make_label(12)
         self.notice_label = make_label(13)
         self.status_label = make_label(20, bold=True)
         self.weight_label = make_label(60, bold=True)
         self.range_label = make_label(14)
+        self.packet_table = PacketTable()
+        self.packet_strip = PacketTable(compact=True)
+        reading = QVBoxLayout()
+        reading.setSpacing(3)
+        reading.addWidget(self.status_label)
+        reading.addWidget(self.weight_label, 1)
+        reading.addWidget(self.range_label)
+        reading.addWidget(self.notice_label)
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        body.addLayout(reading, 3)
+        body.addWidget(self.packet_table, 2)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 8, 24, 12)
-        layout.setSpacing(4)
-        for widget in (self.sync_label, self.status_label):
-            layout.addWidget(widget)
-        layout.addWidget(self.weight_label, 1)
-        layout.addWidget(self.range_label)
-        layout.addWidget(self.notice_label)
-        layout.addLayout(self._build_counter_row())
+        layout.setContentsMargins(24, 6, 24, 8)
+        layout.setSpacing(3)
+        layout.addWidget(self._build_top_bar())
+        layout.addLayout(body, 1)
+        layout.addWidget(self.packet_strip)
+        layout.addWidget(self._build_counter_row())
         layout.addLayout(self._build_button_row())
 
-    def _build_counter_row(self) -> QHBoxLayout:
+    def _build_top_bar(self) -> QWidget:
+        """Slim bar: device icons, sync summary, config age and the manual refresh."""
+        self.top_bar = QWidget()
+        self.top_bar.setObjectName("topBar")
+        self.top_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.scale_icon = DeviceIcon("scale")
+        self.printer_icon = DeviceIcon("printer")
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        self.sync_label = FitLabel(12, align=left)
+        self.config_label = FitLabel(12, align=right)
+        self.refresh_button = FitButton("Refresh", 13)
+        self.refresh_button.setObjectName("barButton")
+        self.refresh_button.setFixedHeight(theme.BAR_BUTTON_HEIGHT)
+        self.refresh_button.setFixedWidth(130)
+        self.refresh_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.refresh_button.clicked.connect(self._refresh_config)
+        row = QHBoxLayout(self.top_bar)
+        row.setContentsMargins(6, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(self.scale_icon)
+        row.addWidget(self.printer_icon)
+        row.addWidget(self.sync_label, 5)
+        row.addWidget(self.config_label, 4)
+        row.addWidget(self.refresh_button)
+        return self.top_bar
+
+    def _build_counter_row(self) -> QWidget:
+        """Pack count and progress; on the small display the chip strip replaces it."""
         self.count_label = QLabel()
         self.count_label.setFont(theme.font(22, bold=True))
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(22)
-        row = QHBoxLayout()
+        self.counter_bar = QWidget()
+        row = QHBoxLayout(self.counter_bar)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.count_label)
         row.addWidget(self.progress_bar, 1)
-        return row
+        return self.counter_bar
 
     def _build_button_row(self) -> QHBoxLayout:
         self.close_button = make_button("Close carton and print label", 16)
@@ -252,6 +321,18 @@ class OperatorWindow(QWidget):
         ):
             row.addWidget(button, stretch)
         return row
+
+    def _apply_width_mode(self) -> None:
+        """Packet table beside the weight on a large display, chip strip below it on 800x480."""
+        is_wide = self.width() >= theme.WIDE_BREAKPOINT
+        if is_wide == self.is_wide:
+            return
+        self.is_wide = is_wide
+        self.packet_table.setVisible(is_wide)
+        self.counter_bar.setVisible(is_wide)
+        self.packet_strip.setVisible(not is_wide)
+        self.weight_label.setFont(theme.font(72 if is_wide else 60, bold=True))
+        self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
 
     def _build_confirmation(self) -> None:
         self.confirmation_overlay = Overlay(self)
@@ -286,10 +367,12 @@ class OperatorWindow(QWidget):
         self._client.state_received.connect(self.show_state)
         self._client.connection_changed.connect(self._on_connection_changed)
         self._client.command_failed.connect(self._show_notice)
+        self._client.reply_received.connect(self._on_reply)
 
     def _on_connection_changed(self, is_connected: bool) -> None:
         if not is_connected:
             self._dismiss_confirmation()
+            self._end_refresh()
             self._release_busy()
             self._clear_stale()
             self.stale_timer.stop()
@@ -344,6 +427,11 @@ class OperatorWindow(QWidget):
         self.weight_label.setText(kilograms(state.weight_g))
         self.range_label.setText(range_text(state))
         self.sync_label.setText(sync_text(state))
+        self.config_label.setText(config_age_text(state.config_age_s))
+        self.scale_icon.set_fault(state.verdict == "scale_unavailable")
+        self.printer_icon.set_fault(bool(state.printer_error))
+        for packets in (self.packet_table, self.packet_strip):
+            packets.set_packs(state.pack_weights_g, state.packs_per_carton, waiting_text(state))
         shown_count = state.packs_per_carton if state.is_carton_closed else state.pack_count
         self.count_label.setText(
             "Carton closed" if state.is_carton_closed else pack_count_text(state.pack_count)
@@ -375,10 +463,41 @@ class OperatorWindow(QWidget):
         self.void_button.setEnabled(allowed["void"] and is_idle)
         self.reprint_button.setVisible(allowed["reprint"])
         self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
+        self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
+        self.refresh_button.setText("Refreshing..." if self._is_refreshing else "Refresh")
+
+    def _refresh_config(self) -> None:
+        """Ask the station to pull the item config now; weighing never waits for it."""
+        if self._is_busy or self._is_refreshing:
+            return
+        self._is_refreshing = True
+        self._refresh_is_alone = True
+        self.refresh_timer.start(self.refresh_milliseconds)
+        self._send("refresh_config")
+
+    def _end_refresh(self) -> None:
+        self._is_refreshing = False
+        self.refresh_timer.stop()
+        if self._state:
+            self._update_buttons(self._state)
+
+    def _on_reply(self, reply: dict) -> None:
+        """A refresh ends with its own reply, or with a refusal when nothing else was sent."""
+        if not self._is_refreshing:
+            return
+        if reply.get("ok") and "refreshed" in reply:
+            self._end_refresh()
+            if not reply["refreshed"]:
+                self._show_notice(REFRESH_FAILED)
+        elif not reply.get("ok") and self._refresh_is_alone:
+            self._end_refresh()
+            self._show_notice(f"Config not refreshed - {reply.get('error', 'Command failed')}")
 
     def _send(self, command: str, **fields) -> None:
         if self._is_busy:
             return
+        if command != "refresh_config":
+            self._refresh_is_alone = False
         self._is_busy = True
         self._is_awaiting_state = True
         self.notice_label.setText("")

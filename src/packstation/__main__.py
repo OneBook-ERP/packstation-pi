@@ -144,6 +144,7 @@ def main(arguments: list[str] | None = None) -> None:
         store,
         options=RuntimeOptions(devices.label_language, allow_simulation=simulate_scale),
         online_probe=lambda: worker.last_attempt_succeeded is not False,
+        config_refresher=worker.pull_config_now,
     )
     server = IpcServer(args.socket or Path(devices.socket_path), service.handle_command)
     stop = threading.Event()

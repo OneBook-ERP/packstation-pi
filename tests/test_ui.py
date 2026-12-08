@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QLabel, QWidget
 
@@ -13,6 +14,7 @@ from packstation.service import StationState
 from packstation.ui import theme
 from packstation.ui.app import SKIP_REASON, OperatorWindow
 from packstation.ui.client import StationClient
+from packstation.ui.packets import WAITING_TEXT, PacketTable
 
 BASE_STATE = StationState(
     verdict="empty",
@@ -38,6 +40,7 @@ class FakeClient(QObject):
     state_received = Signal(object)
     connection_changed = Signal(bool)
     command_failed = Signal(str)
+    reply_received = Signal(dict)
 
     def __init__(self):
         super().__init__()
@@ -535,6 +538,25 @@ FIT_STATES = {
         "is_label_unprinted": True,
         "printer_error": f"Label not printed for {LONG_CODE}",
     },
+    "three_accepted": {
+        "verdict": "too_light",
+        "delta_g": 350,
+        "weight_g": 4150,
+        "pack_count": 3,
+        "pack_weights_g": [4512, 4498, 4507],
+        "total_weight_g": 13517,
+        "config_age_s": 3599,
+        "sync_pending": 120,
+        "sync_failed": 15,
+        "is_online": False,
+    },
+    "full_heavy_packs": {
+        "verdict": "carton_full",
+        "pack_count": 10,
+        "pack_weights_g": [14999] * 10,
+        "total_weight_g": 149990,
+        "printer_error": "Printer is not responding",
+    },
 }
 
 
@@ -689,4 +711,257 @@ def test_skip_confirmations_fit_the_display_with_wide_fonts(wide_window, client,
     for _ in range(steps - 1):
         wide_window.confirm_button.click()
     assert wide_window.confirmation_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+WEIGHTS = [4512, 4498, 4507]
+PACKING = {"verdict": "too_light", "delta_g": 350, "weight_g": 4150, "pack_count": 3,
+           "pack_weights_g": WEIGHTS, "total_weight_g": sum(WEIGHTS)}
+REFRESH_FAILED = "Config not refreshed - using the saved config"
+
+
+@pytest.fixture
+def large_window(qtbot, client):
+    operator_window = OperatorWindow(client)
+    qtbot.addWidget(operator_window)
+    operator_window.resize(1024, 600)
+    operator_window.show()
+    return operator_window
+
+
+def test_packet_table_lists_accepted_waiting_and_later_slots(qtbot):
+    table = PacketTable()
+    qtbot.addWidget(table)
+    table.set_packs(WEIGHTS, 10, WAITING_TEXT)
+
+    assert table.row_texts() == [
+        ["1", "4.512 kg", "✓"],
+        ["2", "4.498 kg", "✓"],
+        ["3", "4.507 kg", "✓"],
+        ["4", "Waiting for stable in-range weight"],
+        *[[str(number), "-"] for number in range(5, 11)],
+    ]
+    assert table.count_footer.text() == "Total packets: 3 / 10"
+    assert table.weight_footer.text() == "Total weight: 13.517 kg"
+
+
+def test_a_full_carton_has_no_waiting_slot(qtbot):
+    table = PacketTable(compact=True)
+    qtbot.addWidget(table)
+    table.set_packs([4500] * 10, 10, WAITING_TEXT)
+
+    assert table.slot_states() == ["accepted"] * 10
+    assert table.count_footer.text() == "Total packets: 10 / 10"
+    assert table.weight_footer.text() == "Total weight: 45.000 kg"
+
+
+def test_large_display_shows_the_packet_table_beside_the_weight(large_window, client, qtbot):
+    show(client, **PACKING)
+    qtbot.wait(20)
+
+    assert large_window.packet_table.isVisible()
+    assert not large_window.packet_strip.isVisible()
+    weight = large_window.weight_label.geometry()
+    table = large_window.packet_table.geometry()
+    assert table.left() >= weight.right()
+    assert large_window.packet_table.row_texts()[3] == ["4", WAITING_TEXT]
+    assert large_window.weight_label.font().pointSizeF() > theme.font(60).pointSizeF()
+
+
+def test_small_display_shows_a_compact_strip_with_every_slot(window, client, qtbot):
+    show(client, **PACKING)
+    qtbot.wait(20)
+
+    assert window.packet_strip.isVisible()
+    assert not window.packet_table.isVisible()
+    assert window.packet_strip.slot_states() == ["accepted"] * 3 + ["waiting"] + ["later"] * 6
+    chips = window.packet_strip.chips
+    assert len(chips) == 10
+    assert all(chip.isVisible() for chip in chips)
+    assert window.packet_strip.count_footer.text() == "Total packets: 3 / 10"
+
+
+def test_the_layout_follows_the_window_width(window, client, qtbot):
+    show(client, **PACKING)
+    window.resize(1024, 600)
+    qtbot.wait(20)
+    assert window.packet_table.isVisible()
+    window.resize(800, 480)
+    qtbot.wait(20)
+
+    assert window.packet_strip.isVisible()
+    assert not window.packet_table.isVisible()
+
+
+def test_packet_totals_follow_the_state(window, client):
+    show(client, **PACKING)
+    show(client, verdict="accepted", pack_count=4, pack_weights_g=[*WEIGHTS, 4501],
+         total_weight_g=sum(WEIGHTS) + 4501)
+
+    for packets in (window.packet_strip, window.packet_table):
+        assert packets.count_footer.text() == "Total packets: 4 / 10"
+        assert packets.weight_footer.text() == "Total weight: 18.018 kg"
+
+
+def test_a_closed_carton_lists_its_packs_without_a_waiting_slot(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1", pack_weights_g=[4500] * 10,
+         total_weight_g=45000)
+
+    assert window.packet_strip.slot_states() == ["accepted"] * 10
+    assert window.packet_strip.count_footer.text() == "Total packets: 10 / 10"
+
+
+def test_device_icons_show_scale_and_printer_faults(window, client):
+    show(client)
+    assert not window.scale_icon.is_fault
+    assert not window.printer_icon.is_fault
+    show(client, verdict="scale_unavailable", weight_g=None)
+    assert window.scale_icon.is_fault
+    assert not window.printer_icon.is_fault
+    show(client, printer_error="Printer is not responding")
+
+    assert window.printer_icon.is_fault
+    assert not window.scale_icon.is_fault
+    assert window.printer_icon.colour() == theme.ICON_FAULT
+    assert window.scale_icon.colour() == theme.ICON_OK
+
+
+def test_sync_label_sits_in_the_top_bar(window, client):
+    show(client, sync_pending=3, sync_failed=1, is_online=False)
+
+    assert window.sync_label.text() == "Offline  |  3 waiting to sync  |  1 need attention"
+    assert window.top_bar.isAncestorOf(window.sync_label)
+
+
+@pytest.mark.parametrize(("age", "text"), [
+    (None, "Config never updated"),
+    (20, "Config updated just now"),
+    (600, "Config updated 10 min ago"),
+    (7300, "Config updated 2 h ago"),
+    (200000, "Config updated 2 days ago"),
+])
+def test_config_age_is_shown(window, client, age, text):
+    show(client, config_age_s=age)
+
+    assert window.config_label.text() == text
+
+
+def test_refresh_button_sends_refresh_config(window, client):
+    show(client, verdict="scale_unavailable", weight_g=None)
+    assert window.refresh_button.isVisible()
+    assert window.refresh_button.isEnabled()
+    assert window.refresh_button.minimumHeight() >= 44
+    window.refresh_button.click()
+
+    assert client.commands == ["refresh_config"]
+    assert not window.refresh_button.isEnabled()
+    assert window.refresh_button.text() == "Refreshing..."
+
+
+def test_refresh_success_brings_the_button_back_without_a_notice(window, client, qtbot):
+    show(client, config_age_s=600)
+    window.refresh_button.click()
+    client.reply_received.emit({"ok": True, "refreshed": True})
+    show(client, config_age_s=0)
+    qtbot.wait(window.busy_milliseconds + 50)
+
+    assert window.refresh_button.isEnabled()
+    assert window.refresh_button.text() == "Refresh"
+    assert window.config_label.text() == "Config updated just now"
+    assert window.notice_label.text() == ""
+
+
+def test_refresh_that_fails_shows_a_notice_and_keeps_the_age(window, client):
+    show(client, config_age_s=600)
+    window.refresh_button.click()
+    client.reply_received.emit({"ok": True, "refreshed": False})
+
+    assert window.notice_label.text() == REFRESH_FAILED
+    assert window.config_label.text() == "Config updated 10 min ago"
+    assert window.refresh_button.text() == "Refresh"
+
+
+def test_refresh_refused_by_the_station_shows_a_notice(window, client):
+    show(client)
+    window.refresh_button.click()
+    client.command_failed.emit("Unknown command: refresh_config")
+    client.reply_received.emit({"ok": False, "error": "Unknown command: refresh_config"})
+
+    assert window.notice_label.text().startswith("Config not refreshed")
+    assert window.refresh_button.text() == "Refresh"
+
+
+def test_other_replies_do_not_end_a_refresh(window, client):
+    show(client)
+    window.refresh_button.click()
+    client.reply_received.emit({"ok": True})
+
+    assert window.refresh_button.text() == "Refreshing..."
+
+
+def test_a_lost_connection_ends_a_refresh(window, client):
+    show(client)
+    window.refresh_button.click()
+    client.connection_changed.emit(False)
+
+    assert window.refresh_button.text() == "Refresh"
+
+
+def test_client_reports_every_reply(qtbot):
+    path = socket_directory() / "s.sock"
+    server = IpcServer(path, lambda request: {"ok": True, "refreshed": True})
+    server.start()
+    client = StationClient(path)
+    replies = []
+    client.reply_received.connect(replies.append)
+    client.start()
+    try:
+        qtbot.waitUntil(lambda: client.send_command("refresh_config"), timeout=3000)
+        qtbot.waitUntil(lambda: bool(replies), timeout=3000)
+        assert replies[0] == {"ok": True, "refreshed": True}
+    finally:
+        client.stop()
+        server.stop()
+
+
+@pytest.mark.parametrize("name", FIT_STATES)
+def test_every_state_fits_a_large_display_with_wide_fonts(wide_window, client, qtbot, name):
+    wide_window.resize(1024, 600)
+    show(
+        client,
+        item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack",
+        **FIT_STATES[name],
+    )
+    assert wide_window.packet_table.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+def test_chip_and_cell_text_is_never_clipped_with_wide_fonts(wide_window, client, qtbot):
+    show(client, **FIT_STATES["full_heavy_packs"])
+    assert_text_fits(wide_window, qtbot, wide_window.packet_strip)
+    assert_text_fits(wide_window, qtbot, wide_window.top_bar)
+    wide_window.resize(1024, 600)
+    show(client, **FIT_STATES["three_accepted"])
+    assert_text_fits(wide_window, qtbot, wide_window.packet_table)
+    assert_text_fits(wide_window, qtbot, wide_window.top_bar)
+
+
+def assert_text_fits(window, qtbot, container):
+    window.layout().activate()
+    qtbot.wait(20)
+    for label in container.findChildren(QLabel):
+        if label.isVisible() and label.text() and not label.wordWrap():
+            width = max(QFontMetrics(label.font()).horizontalAdvance(line)
+                        for line in label.text().split("\n"))
+            assert width <= label.contentsRect().width(), label.text()
+
+
+@pytest.mark.parametrize("name", ["three_accepted", "carton_full", "closed"])
+def test_a_refresh_failure_notice_fits_with_wide_fonts(wide_window, client, qtbot, name):
+    show(client, **FIT_STATES[name])
+    wide_window.refresh_button.click()
+    client.reply_received.emit({"ok": True, "refreshed": False})
+    show(client, **FIT_STATES[name])
+
+    assert wide_window.notice_label.text() == REFRESH_FAILED
     assert_fits(wide_window, qtbot)

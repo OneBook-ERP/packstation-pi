@@ -4,6 +4,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 
 from packstation.config import StationConfig
 from packstation.store import CartonStore
@@ -523,3 +524,64 @@ def test_network_errors_are_logged_with_their_message_but_without_credentials(
     assert "Connection refused" in caplog.text
     assert "secret" not in caplog.text
     assert "key:" not in caplog.text
+
+
+def test_successful_pull_records_when_the_config_was_pulled(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    assert store.config_pulled_at() is None
+
+    worker.pull_config()
+
+    assert store.config_pulled_at() is not None
+
+
+@pytest.mark.parametrize("problem", ["http", "invalid"])
+def test_failed_pull_keeps_the_previous_pull_time(erp, store, tmp_path, problem):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    if problem == "http":
+        erp.config_status = 500
+    else:
+        erp.config_message = {**CONFIG_REPLY, "packs_per_carton": 0}
+
+    worker.pull_config()
+
+    assert store.config_pulled_at() is None
+
+
+def test_pull_config_now_reports_success(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    assert worker.pull_config_now() is True
+    erp.config_status = 500
+    assert worker.pull_config_now() is False
+
+
+class SlowConfigSession:
+    """Counts how many config requests run at the same time."""
+
+    def __init__(self):
+        self.running = 0
+        self.most_at_once = 0
+        self._lock = threading.Lock()
+
+    def get(self, url, **_kwargs):
+        with self._lock:
+            self.running += 1
+            self.most_at_once = max(self.most_at_once, self.running)
+        time.sleep(0.05)
+        with self._lock:
+            self.running -= 1
+        raise requests.ConnectionError("offline")
+
+
+def test_an_operator_refresh_never_overlaps_the_background_pull(store, tmp_path):
+    session = SlowConfigSession()
+    worker = SyncWorker(store, make_config(tmp_path, "http://erp"), session=session)
+    threads = [threading.Thread(target=worker.pull_config_now) for _ in range(3)]
+    threads.append(threading.Thread(target=worker.pull_config))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert session.most_at_once == 1
+

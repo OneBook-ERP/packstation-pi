@@ -56,6 +56,7 @@ class SyncWorker:
         self._config = config
         self._session = session or requests.Session()
         self._stop = threading.Event()
+        self._pull_lock = threading.Lock()
         self._clock = clock
         self._sleep = sleep or self._stop.wait
         self._push_due = self._config_due = 0.0
@@ -78,7 +79,18 @@ class SyncWorker:
         return synced
 
     def pull_config(self) -> ItemConfig | None:
-        """Fetch the station's item config and cache it; None when unavailable."""
+        """Fetch the station's item config and cache it; None when unavailable.
+
+        One pull at a time: an operator refresh and the background timer never overlap.
+        """
+        with self._pull_lock:
+            return self._pull_config()
+
+    def pull_config_now(self) -> bool:
+        """Operator refresh: pull the item config immediately; True when it was updated."""
+        return self.pull_config() is not None
+
+    def _pull_config(self) -> ItemConfig | None:
         try:
             reply = self._request("get", "get_station_config", None)
             item_config = parse_item_config(reply)
@@ -95,6 +107,7 @@ class SyncWorker:
         self.config_retry_delay_s = 0
         self.last_attempt_succeeded = True
         self._store.save_item_config(vars(item_config))
+        self._store.mark_config_pulled()
         return item_config
 
     def run_forever(self, interval_s: float = 10.0) -> None:

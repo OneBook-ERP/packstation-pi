@@ -9,13 +9,14 @@ class FakeClient(QObject):
     state_received = Signal(object)
     connection_changed = Signal(bool)
     command_failed = Signal(str)
+    reply_received = Signal(dict)
 
     def __init__(self):
         super().__init__()
         self.service = None
 
     def send_command(self, name, **fields):
-        self.service.handle_command({"cmd": name, **fields})
+        self.reply_received.emit(self.service.handle_command({"cmd": name, **fields}))
         return True
 
 
