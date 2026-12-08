@@ -65,18 +65,50 @@ class SyncWorker:
         self.last_attempt_succeeded: bool | None = None
 
     def push_pending(self) -> int:
-        """Send unsynced cartons oldest first; stop at the first transient failure."""
+        """Send unsynced cartons oldest first, then later reprints; stop at a transient failure."""
         synced = 0
         for carton in self._store.unsynced_cartons():
             if self._stop.is_set():
-                break
+                return synced
             outcome = self._push(carton)
             if outcome == STOP:
-                break
+                return synced
             if outcome == SYNCED:
-                self._store.mark_synced(carton.code)
+                self._store.mark_synced(carton.code, carton.reprint_count)
                 synced += 1
+        self.push_reprints()
         return synced
+
+    def push_reprints(self) -> None:
+        """Tell the ERP the new reprint count of cartons it already has (update_reprint).
+
+        The ERP keeps the higher count, so sending again is harmless. A rejection that a retry
+        cannot fix is logged and not repeated.
+        """
+        for code, count in self._store.reprints_to_sync():
+            if self._stop.is_set() or self._push_reprint(code, count) == STOP:
+                return
+
+    def _push_reprint(self, code: str, count: int) -> str:
+        body = {"carton_code": code, "reprint_count": count}
+        try:
+            reply = self._request("post", "update_reprint", body)
+        except requests.RequestException as error:
+            LOGGER.warning("Reprint count of %s not sent: %s", code, self._describe(error))
+            return self._back_off()
+        status = reply.status_code
+        if status >= 500 or status in AUTH_STATUSES or status in TRANSIENT_STATUSES:
+            LOGGER.warning("ERP returned %s for the reprint count of %s", status, code)
+            return self._back_off()
+        if status != 200:
+            LOGGER.error(
+                "ERP rejected the reprint count of %s with %s, not retried: %s",
+                code, status, getattr(reply, "text", "")[:EXCERPT_LIMIT],
+            )
+        self._store.mark_reprint_synced(code, count)
+        self.retry_delay_s = 0
+        self.last_attempt_succeeded = True
+        return SYNCED
 
     def pull_config(self) -> ItemConfig | None:
         """Fetch the station's item config and cache it; None when unavailable.

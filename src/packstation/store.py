@@ -56,6 +56,7 @@ ADDED_COLUMNS = (
     ("item_name", "TEXT"),
     ("label_skipped_reason", "TEXT"),
     ("label_skipped_at", "TEXT"),
+    ("reprint_synced_count", "INTEGER"),
 )
 PACKS_INDEX = "CREATE INDEX IF NOT EXISTS packs_by_carton ON packs (carton_id)"
 UNSYNCED_FILTER = "status = 'closed' AND synced = 0 AND sync_failed_status IS NULL"
@@ -244,9 +245,31 @@ class CartonStore:
             sql = "SELECT COUNT(*) FROM cartons WHERE sync_failed_status IS NOT NULL"
             return self._connection.execute(sql).fetchone()[0]
 
-    def mark_synced(self, code: str) -> None:
+    def mark_synced(self, code: str, reprint_count: int | None = None) -> None:
+        """The ERP has the carton; reprint_count is the count its payload carried."""
         with self._lock, self._connection:
-            self._connection.execute("UPDATE cartons SET synced = 1 WHERE code = ?", (code,))
+            self._connection.execute(
+                "UPDATE cartons SET synced = 1,"
+                " reprint_synced_count = COALESCE(?, reprint_synced_count) WHERE code = ?",
+                (reprint_count, code),
+            )
+
+    def reprints_to_sync(self) -> list[tuple[str, int]]:
+        """Synced cartons reprinted since the ERP last heard their reprint count, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT code, reprint_count FROM cartons WHERE status = 'closed' AND synced = 1"
+                " AND reprint_count > COALESCE(reprint_synced_count, 0) ORDER BY id"
+            ).fetchall()
+        return [(row[0], row[1]) for row in rows]
+
+    def mark_reprint_synced(self, code: str, reprint_count: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE cartons SET reprint_synced_count = MAX(COALESCE(reprint_synced_count, 0), ?)"
+                " WHERE code = ?",
+                (reprint_count, code),
+            )
 
     def mark_sync_failed(self, code: str, http_status: int, body_excerpt: str) -> None:
         """Quarantine a carton the ERP rejected so it stops blocking the queue."""

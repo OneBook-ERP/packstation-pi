@@ -30,9 +30,21 @@ class FakeErp:
         self.config_status = 200
         self.config_message = CONFIG_REPLY
         self.carton_replies = {}
+        self.reprint_status = 200
+        self.reprint_counts = {}
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def reprint_reply(self, body):
+        if self.reprint_status != 200:
+            return self.reprint_status, {"exc": "nope"}
+        code = body["carton_code"]
+        self.reprint_counts[code] = max(self.reprint_counts.get(code, 0), body["reprint_count"])
+        return 200, {"message": {"carton_code": code, "reprint_count": self.reprint_counts[code]}}
+
+    def reprint_requests(self):
+        return [request[2] for request in self.requests if request[0].endswith("update_reprint")]
 
     def stop(self):
         self._server.shutdown()
@@ -54,6 +66,8 @@ class FakeErp:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 erp.requests.append((self.path, self.headers.get("Authorization"), body))
+                if self.path.endswith("update_reprint"):
+                    return self._reply(*erp.reprint_reply(body))
                 carton = body["carton"]
                 if carton["carton_code"] in erp.carton_replies:
                     return self._reply(*erp.carton_replies[carton["carton_code"]])
@@ -585,3 +599,89 @@ def test_an_operator_refresh_never_overlaps_the_background_pull(store, tmp_path)
 
     assert session.most_at_once == 1
 
+
+def test_a_reprint_after_the_carton_synced_is_sent_once(erp, store, tmp_path):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_reprinted(carton.id)
+    store.mark_reprinted(carton.id)
+
+    worker.push_pending()
+    worker.push_pending()
+
+    assert erp.reprint_requests() == [{"carton_code": carton.code, "reprint_count": 2}]
+    assert erp.reprint_counts == {carton.code: 2}
+    assert store.unsynced_cartons() == []
+
+
+def test_a_reprint_before_the_first_sync_travels_with_the_carton(erp, store, tmp_path):
+    carton = close_carton(store)
+    store.mark_reprinted(carton.id)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    worker.push_pending()
+    worker.push_pending()
+
+    assert erp.saved[carton.code]["reprint_count"] == 1
+    assert erp.reprint_requests() == []
+
+
+def test_a_reprint_update_that_fails_is_retried_with_backoff(erp, store, tmp_path):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_reprinted(carton.id)
+    erp.reprint_status = 503
+
+    worker.push_pending()
+    assert worker.retry_delay_s == 5
+    assert worker.last_attempt_succeeded is False
+    erp.reprint_status = 200
+    worker.push_pending()
+
+    assert erp.reprint_counts == {carton.code: 1}
+    assert worker.retry_delay_s == 0
+    assert len(erp.reprint_requests()) == 2
+
+
+def test_a_rejected_reprint_update_is_logged_and_not_retried(erp, store, tmp_path, caplog):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_reprinted(carton.id)
+    erp.reprint_status = 417
+
+    worker.push_pending()
+    worker.push_pending()
+
+    assert len(erp.reprint_requests()) == 1
+    assert f"reprint count of {carton.code}" in caplog.text
+
+
+def test_offline_reprint_updates_wait_without_raising(store, tmp_path):
+    carton = close_carton(store)
+    store.mark_synced(carton.code)
+    store.mark_reprinted(carton.id)
+    worker = SyncWorker(store, make_config(tmp_path, "http://127.0.0.1:9"))
+
+    worker.push_pending()
+
+    assert store.reprints_to_sync() == [(carton.code, 1)]
+
+
+def test_a_reprint_during_the_push_is_still_sent_afterwards(erp, store, tmp_path, monkeypatch):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    real_request = worker._request
+
+    def reprint_while_sending(verb, method, body):
+        if method == "receive_carton":
+            store.mark_reprinted(carton.id)
+        return real_request(verb, method, body)
+
+    monkeypatch.setattr(worker, "_request", reprint_while_sending)
+    worker.push_pending()
+
+    assert erp.saved[carton.code]["reprint_count"] == 0
+    assert erp.reprint_counts == {carton.code: 1}
