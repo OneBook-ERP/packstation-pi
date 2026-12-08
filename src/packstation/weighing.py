@@ -3,6 +3,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+EMPTY_BELOW_G = 50
+
 
 class State(StrEnum):
     """Verdict states shown to the operator."""
@@ -35,7 +37,7 @@ class PackCounter:
         tolerance_g: int,
         packs_per_carton: int,
         hold_ms: int = 1000,
-        empty_below_g: int = 50,
+        empty_below_g: int = EMPTY_BELOW_G,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._target_g = target_g

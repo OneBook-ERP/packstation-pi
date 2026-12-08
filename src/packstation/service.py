@@ -20,7 +20,7 @@ from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.store import CartonRecord, CartonStore
-from packstation.weighing import PackCounter, State, Verdict
+from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict
 
 NO_CONFIGURATION_MESSAGE = "No station configuration yet"
 CounterFactory = Callable[[float, float, int], PackCounter]
@@ -40,7 +40,12 @@ class RuntimeOptions:
 
 @dataclass(frozen=True)
 class StationState:
-    """Snapshot the operator interface renders; is_carton_closed also holds after a failed print."""
+    """Snapshot the operator interface renders.
+
+    is_carton_closed shows the closed screen: from the close until the platform changes between
+    empty and loaded, and always while a label is unprinted. can_reprint holds from the close
+    until the next carton gets its first pack.
+    """
 
     verdict: str
     delta_g: int
@@ -58,6 +63,7 @@ class StationState:
     is_online: bool
     printer_error: str | None
     message: str | None
+    can_reprint: bool = False
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -103,6 +109,7 @@ class StationService:
         self._last_weight: int | None = None
         self._reset_weight: tuple[int | None] | None = None
         self._last_state: StationState | None = None
+        self._closed_platform_loaded: bool | None = None if self._last_closed is None else True
 
     def _unprinted_error(self) -> str | None:
         if self._pending is None:
@@ -134,6 +141,7 @@ class StationService:
     def _poll(self) -> StationState:
         reading = self._scale.read()
         self._last_weight = reading.weight_g if reading else None
+        self._update_closed_screen()
         item_config = self._store.get_item_config()
         if self._pending is not None:
             return self._blocked_state(item_config)
@@ -144,6 +152,23 @@ class StationService:
         if verdict.state == State.ACCEPTED:
             self._record_pack(verdict.accepted_weight_g, item_config)
         return self._state(verdict, item_config)
+
+    def _begin_closed_screen(self) -> None:
+        """Show the closed screen until the platform changes between empty and loaded."""
+        weight_g = self._last_weight
+        self._closed_platform_loaded = weight_g is None or weight_g >= EMPTY_BELOW_G
+
+    def _update_closed_screen(self) -> None:
+        if self._closed_platform_loaded is None or self._last_weight is None:
+            return
+        if (self._last_weight >= EMPTY_BELOW_G) != self._closed_platform_loaded:
+            self._closed_platform_loaded = None
+
+    def _is_closed_screen(self) -> bool:
+        """The closed screen also stays while any closed carton still lacks its label."""
+        if self._open is not None or self._last_closed is None:
+            return False
+        return self._pending is not None or self._closed_platform_loaded is not None
 
     def _error_state(self, error: Exception) -> StationState:
         """Block acceptance, make the counter agree with the store again, and report."""
@@ -172,6 +197,7 @@ class StationService:
             closed = self._store.close_carton(carton.id, is_partial)
             self._finish_open_carton()
             self._last_closed = closed
+            self._begin_closed_screen()
             self._print_label(closed)
             self._refresh_pending()
             return self._last_closed
@@ -334,10 +360,11 @@ class StationService:
             item_name=(item_config or {}).get("item_name", ""),
             target_g=target_g,
             tolerance_g=tolerance_g,
-            is_carton_closed=self._open is None and self._last_closed is not None,
+            is_carton_closed=self._is_closed_screen(),
             sync_pending=len(self._store.unsynced_cartons()),
             sync_failed=len(self._store.failed_cartons()),
             is_online=self._online_probe(),
             printer_error=self._printer_error or self._unprinted_error(),
             message=message,
+            can_reprint=self._open is None and self._last_closed is not None,
         )

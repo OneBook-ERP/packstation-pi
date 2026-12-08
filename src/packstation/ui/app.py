@@ -315,7 +315,7 @@ class OperatorWindow(QWidget):
             "close_carton": is_full,
             "close_partial": is_open and not is_full,
             "void": is_open,
-            "reprint": state.is_carton_closed or bool(state.printer_error),
+            "reprint": state.is_carton_closed or state.can_reprint or bool(state.printer_error),
         }
 
     def _update_buttons(self, state: StationState) -> None:
