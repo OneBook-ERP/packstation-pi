@@ -205,3 +205,19 @@ def test_old_database_without_failure_columns_is_migrated(tmp_path):
     migrated.mark_sync_failed("OLD-1", 400, "bad")
     assert migrated.unsynced_cartons() == []
     migrated._connection.close()
+
+
+def test_last_closed_carton_reports_print_state(tmp_path):
+    store = CartonStore(tmp_path / "last.db", station_code="S1")
+    assert store.last_closed_carton() is None
+    first = store.open_carton("ITEM", 1000, 10, 2)
+    store.add_pack(first.id, 1000)
+    store.close_carton(first.id, is_partial=True)
+    second = store.open_carton("ITEM", 1000, 10, 2)
+    store.add_pack(second.id, 1000)
+    closed = store.close_carton(second.id, is_partial=True)
+
+    assert store.last_closed_carton().code == closed.code
+    assert store.last_closed_carton().printed_at is None
+    store.mark_printed(second.id)
+    assert store.last_closed_carton().printed_at is not None

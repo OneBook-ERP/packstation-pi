@@ -436,3 +436,13 @@ def test_quarantine_resets_push_backoff(erp, store, tmp_path):
     worker.push_pending()
 
     assert worker.retry_delay_s == 0
+
+
+def test_last_attempt_succeeded_is_none_then_follows_outcome(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    assert worker.last_attempt_succeeded is None
+    assert worker.pull_config() is not None
+    assert worker.last_attempt_succeeded is True
+    erp.config_status = 500
+    assert worker.pull_config() is None
+    assert worker.last_attempt_succeeded is False

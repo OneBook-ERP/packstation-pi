@@ -73,6 +73,7 @@ class CartonRecord:
     closed_at: str | None
     reprint_count: int
     packs: list[PackRecord] = field(default_factory=list)
+    printed_at: str | None = None
 
 
 def utc_now() -> datetime:
@@ -132,6 +133,14 @@ class CartonStore:
         with self._lock:
             row = self._connection.execute(
                 "SELECT id FROM cartons WHERE status = 'open'"
+            ).fetchone()
+            return self._load(row["id"]) if row else None
+
+    def last_closed_carton(self) -> CartonRecord | None:
+        """The most recently closed carton, printed or not."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT id FROM cartons WHERE status = 'closed' ORDER BY id DESC LIMIT 1"
             ).fetchone()
             return self._load(row["id"]) if row else None
 
@@ -270,5 +279,6 @@ class CartonStore:
             closed_at=row["closed_at"],
             reprint_count=row["reprint_count"],
             packs=[PackRecord(pack["weight_g"], pack["weighed_at"]) for pack in pack_rows],
+            printed_at=row["printed_at"],
         )
 

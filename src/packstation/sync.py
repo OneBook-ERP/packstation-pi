@@ -52,6 +52,7 @@ class SyncWorker:
         self._push_due = self._config_due = 0.0
         self.retry_delay_s = 0
         self.config_retry_delay_s = 0
+        self.last_attempt_succeeded: bool | None = None
 
     def push_pending(self) -> int:
         """Send unsynced cartons oldest first; stop at the first transient failure."""
@@ -75,8 +76,10 @@ class SyncWorker:
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
             LOGGER.warning("Config pull failed: %s", describe(error))
             self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
+            self.last_attempt_succeeded = False
             return None
         self.config_retry_delay_s = 0
+        self.last_attempt_succeeded = True
         self._store.save_item_config(vars(item_config))
         return item_config
 
@@ -116,6 +119,7 @@ class SyncWorker:
             if status == 200:
                 require_created(reply.json()["message"])
                 self.retry_delay_s = 0
+                self.last_attempt_succeeded = True
                 return SYNCED
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
             LOGGER.warning("Carton %s not sent: %s", carton.code, describe(error))
@@ -131,10 +135,12 @@ class SyncWorker:
         LOGGER.error("ERP rejected %s with %s, quarantined: %s", carton.code, status, excerpt)
         self._store.mark_sync_failed(carton.code, status, excerpt)
         self.retry_delay_s = 0
+        self.last_attempt_succeeded = True
         return QUARANTINED
 
     def _back_off(self) -> str:
         self.retry_delay_s = next_delay(self.retry_delay_s)
+        self.last_attempt_succeeded = False
         return STOP
 
     def _request(self, verb: str, method: str, body: dict | None):

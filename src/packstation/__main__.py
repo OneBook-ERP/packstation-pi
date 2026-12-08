@@ -103,7 +103,7 @@ def main(arguments: list[str] | None = None) -> None:
         build_printer(devices, args.simulate),
         store,
         options=RuntimeOptions(devices.label_language, allow_simulation=args.simulate),
-        online_probe=lambda: worker.retry_delay_s == 0,
+        online_probe=lambda: worker.last_attempt_succeeded is not False,
     )
     server = IpcServer(args.socket or Path(devices.socket_path), service.handle_command)
     stop = threading.Event()

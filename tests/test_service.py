@@ -56,7 +56,12 @@ class Rig:
         self.options = options or RuntimeOptions()
         self.service = self.build_service()
 
-    def build_service(self):
+    def build_service(self, online_probe=lambda: False):
+        service = self.new_service(online_probe)
+        service.tick()
+        return service
+
+    def new_service(self, online_probe=lambda: False):
         return StationService(
             self.config,
             self.scale,
@@ -64,6 +69,7 @@ class Rig:
             self.store,
             counter_factory=self.make_counter,
             options=self.options,
+            online_probe=online_probe,
         )
 
     def make_counter(self, target_g, tolerance_g, packs_per_carton):
@@ -198,6 +204,7 @@ def test_next_carton_after_resumed_close_holds_a_full_set(rig):
 def test_pack_left_on_platform_is_not_counted_for_next_carton(rig):
     rig.weigh_packs(10)
     rig.scale.set_weight(1000)
+    rig.service.tick()
     rig.service.close_carton()
 
     rig.service.tick()
@@ -223,8 +230,116 @@ def test_printer_failure_keeps_carton_closed_and_reprintable(tmp_path):
     rig.service.reprint_last()
 
     assert carton.code in rig.printer.sent[0].decode("ascii")
-    assert rig.store.unsynced_cartons()[0].reprint_count == 1
+    assert rig.store.last_closed_carton().printed_at is not None
     assert rig.service.tick().printer_error is None
+
+
+def test_unprinted_carton_can_be_reprinted_after_restart(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(2)
+    carton = rig.service.close_partial()
+
+    restarted = rig.build_service()
+    state = restarted.tick()
+    assert state.is_carton_closed
+    assert state.carton_code == carton.code
+    assert state.printer_error == f"Label not printed for {carton.code}"
+
+    rig.printer.is_broken = False
+    restarted.reprint_last()
+
+    assert carton.code in rig.printer.sent[0].decode("ascii")
+    assert rig.store.last_closed_carton().printed_at is not None
+    assert restarted.tick().printer_error is None
+
+
+def test_printed_carton_reprint_after_restart_is_logged(rig):
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+    restarted = rig.build_service()
+    assert restarted.tick().printer_error is None
+
+    restarted.reprint_last()
+
+    assert rig.store.last_closed_carton().reprint_count == 1
+
+
+def test_print_error_survives_next_carton_opening(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+
+    state = rig.weigh_packs(1)
+
+    assert state.pack_count == 1
+    assert state.printer_error is not None
+    rig.printer.is_broken = False
+    rig.service.reprint_last()
+    assert rig.service.tick().printer_error is None
+
+
+def test_failed_add_pack_rebuilds_counter_from_store(rig, monkeypatch):
+    rig.weigh_packs(2)
+    original = rig.store.add_pack
+    calls = []
+
+    def flaky(*arguments, **keywords):
+        calls.append(arguments)
+        if len(calls) == 1:
+            raise RuntimeError("disk")
+        return original(*arguments, **keywords)
+
+    monkeypatch.setattr(rig.store, "add_pack", flaky)
+    rig.scale.set_weight(1000)
+    rig.service.tick()
+    rig.clock.advance(1.1)
+    failed = rig.service.tick()
+    assert failed.message == "Station error: RuntimeError"
+    assert failed.verdict == "scale_unavailable"
+
+    rig.scale.set_weight(0)
+    rig.service.tick()
+    assert rig.weigh_packs(8).pack_count == 10
+    rig.scale.set_weight(1000)
+    assert rig.service.tick().verdict == "carton_full"
+    assert len(rig.store.current_open_carton().packs) == 10
+
+
+def test_scale_exception_still_yields_a_state(rig):
+    rig.weigh_packs(1)
+
+    def broken():
+        raise OSError("unplugged")
+
+    rig.scale.read = broken
+    state = rig.service.tick()
+
+    assert state.message == "Station error: OSError"
+    assert state.verdict == "scale_unavailable"
+    assert state.pack_count == 1
+
+
+def test_pack_on_platform_at_startup_is_not_counted(rig):
+    rig.scale.set_weight(1000)
+    rig.service = rig.build_service()
+    rig.clock.advance(5)
+    state = rig.service.tick()
+
+    assert state.verdict == "in_range"
+    assert state.pack_count == 0
+    rig.scale.set_weight(0)
+    rig.service.tick()
+    assert rig.weigh_pack().pack_count == 1
+
+
+def test_is_online_follows_last_sync_attempt(rig):
+    attempt = [None]
+    service = rig.build_service(online_probe=lambda: attempt[0] is not False)
+    assert service.tick().is_online is True
+    attempt[0] = False
+    assert service.tick().is_online is False
+    attempt[0] = True
+    assert service.tick().is_online is True
 
 
 def test_failed_reprint_is_not_logged(tmp_path):
