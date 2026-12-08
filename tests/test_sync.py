@@ -345,3 +345,94 @@ def test_push_stops_between_cartons_once_stopped(erp, store, tmp_path):
 
     assert worker.push_pending() == 0
     assert erp.requests == []
+
+
+class FakeClock:
+    """Deterministic time source whose sleep advances it and ends the run at a deadline."""
+
+    def __init__(self, worker_holder, deadline_s):
+        self.now = 0.0
+        self.deadline_s = deadline_s
+        self.worker_holder = worker_holder
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.now > self.deadline_s:
+            self.worker_holder[0].stop()
+
+
+class CountingSession:
+    def __init__(self, post_status):
+        self.post_status = post_status
+        self.post_times = []
+        self.clock = None
+
+    def post(self, *args, **kwargs):
+        self.post_times.append(self.clock.now)
+        return type("Reply", (), {"status_code": self.post_status, "text": "", "json": dict})()
+
+    def get(self, *args, **kwargs):
+        message = {"message": CONFIG_REPLY}
+        return type("Reply", (), {"status_code": 200, "text": "", "json": lambda self: message})()
+
+
+@pytest.mark.parametrize("status", [503, 401, 429])
+def test_failing_push_is_retried_on_the_backoff_schedule(store, tmp_path, status):
+    close_carton(store)
+    holder = []
+    clock = FakeClock(holder, deadline_s=320)
+    session = CountingSession(status)
+    session.clock = clock
+    worker = SyncWorker(store, make_config(tmp_path, "http://erp"), session=session,
+                        clock=clock, sleep=clock.sleep)
+    holder.append(worker)
+
+    worker.run_forever(interval_s=10)
+
+    assert session.post_times == [0, 5, 15, 35, 75, 155, 315]
+    assert store.get_item_config() is not None
+
+
+def test_persistent_unexpected_error_does_not_spin(tmp_path):
+    attempts = []
+
+    class ExplodingStore:
+        def unsynced_cartons(self):
+            attempts.append(1)
+            raise RuntimeError("disk")
+
+    holder = []
+    clock = FakeClock(holder, deadline_s=100)
+    worker = SyncWorker(ExplodingStore(), make_config(tmp_path, "http://erp"),
+                        session=CountingSession(200), clock=clock, sleep=clock.sleep)
+    holder.append(worker)
+
+    worker.run_forever(interval_s=10)
+
+    assert len(attempts) <= 11
+
+
+@pytest.mark.parametrize("status", [404, 408, 425, 429])
+def test_transient_client_errors_stay_queued(erp, store, tmp_path, status):
+    carton = close_carton(store)
+    erp.carton_replies[carton.code] = (status, {"exc": "later"})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.push_pending() == 0
+    assert store.failed_cartons() == []
+    assert len(store.unsynced_cartons()) == 1
+    assert worker.retry_delay_s == 5
+
+
+def test_quarantine_resets_push_backoff(erp, store, tmp_path):
+    carton = close_carton(store)
+    erp.carton_replies[carton.code] = (417, {"exc": "bad"})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.retry_delay_s = 80
+
+    worker.push_pending()
+
+    assert worker.retry_delay_s == 0

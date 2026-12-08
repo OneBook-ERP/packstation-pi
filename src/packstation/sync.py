@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import requests
@@ -16,7 +17,8 @@ INITIAL_BACKOFF_S = 5
 MAXIMUM_BACKOFF_S = 300
 REQUEST_TIMEOUT_S = 10
 EXCERPT_LIMIT = 200
-STATION_WIDE_STATUSES = (401, 403)
+AUTH_STATUSES = (401, 403)
+TRANSIENT_STATUSES = (404, 408, 425, 429)
 SYNCED, STOP, QUARANTINED = "synced", "stop", "quarantined"
 METHOD_PATH = "/api/method/ob_packstation.api."
 
@@ -38,11 +40,16 @@ class SyncWorker:
         store: CartonStore,
         config: StationConfig,
         session: requests.Session | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], object] | None = None,
     ):
         self._store = store
         self._config = config
         self._session = session or requests.Session()
         self._stop = threading.Event()
+        self._clock = clock
+        self._sleep = sleep or self._stop.wait
+        self._push_due = self._config_due = 0.0
         self.retry_delay_s = 0
         self.config_retry_delay_s = 0
 
@@ -74,25 +81,31 @@ class SyncWorker:
         return item_config
 
     def run_forever(self, interval_s: float = 10.0) -> None:
-        """Sync until stop() is called; each failing path backs off on its own timer."""
-        config_due = 0.0
+        """Sync until stop() is called; push and config pull each keep their own timer."""
+        self._push_due = self._config_due = self._clock()
         while not self._stop.is_set():
-            config_due = self._run_cycle(interval_s, config_due)
+            self._run_cycle(interval_s)
 
     def stop(self) -> None:
         self._stop.set()
 
-    def _run_cycle(self, interval_s: float, config_due: float) -> float:
+    def _run_cycle(self, interval_s: float) -> None:
         try:
-            self.push_pending()
-            if time.monotonic() >= config_due:
-                self.pull_config()
-                config_due = time.monotonic() + (self.config_retry_delay_s or interval_s)
+            self._run_due_tasks(interval_s)
         except Exception as error:  # noqa: BLE001 - the sync thread must never die
             LOGGER.error("Sync cycle failed: %s", type(error).__name__)
-        wait = min(self.retry_delay_s or interval_s, max(config_due - time.monotonic(), 0.0))
-        self._stop.wait(wait)
-        return config_due
+            earliest = self._clock() + (self.retry_delay_s or interval_s)
+            self._push_due = max(self._push_due, earliest)
+            self._config_due = max(self._config_due, earliest)
+        self._sleep(max(min(self._push_due, self._config_due) - self._clock(), 0.0))
+
+    def _run_due_tasks(self, interval_s: float) -> None:
+        if self._clock() >= self._push_due:
+            self.push_pending()
+            self._push_due = self._clock() + (self.retry_delay_s or interval_s)
+        if self._clock() >= self._config_due:
+            self.pull_config()
+            self._config_due = self._clock() + (self.config_retry_delay_s or interval_s)
 
     def _push(self, carton: CartonRecord) -> str:
         """Posting is safe to repeat: ERPNext dedupes on the carton code."""
@@ -111,12 +124,13 @@ class SyncWorker:
 
     def _handle_rejection(self, carton: CartonRecord, status: int, text: str) -> str:
         excerpt = text[:EXCERPT_LIMIT]
-        if status >= 500 or status in STATION_WIDE_STATUSES:
-            level = logging.ERROR if status < 500 else logging.WARNING
+        if status >= 500 or status in AUTH_STATUSES or status in TRANSIENT_STATUSES:
+            level = logging.ERROR if status in AUTH_STATUSES else logging.WARNING
             LOGGER.log(level, "ERP returned %s for %s: %s", status, carton.code, excerpt)
             return self._back_off()
         LOGGER.error("ERP rejected %s with %s, quarantined: %s", carton.code, status, excerpt)
         self._store.mark_sync_failed(carton.code, status, excerpt)
+        self.retry_delay_s = 0
         return QUARANTINED
 
     def _back_off(self) -> str:
