@@ -456,3 +456,70 @@ def test_payload_carries_the_item_name_snapshot(erp, store, tmp_path):
     from packstation.sync import carton_payload
 
     assert carton_payload(closed, make_config(tmp_path, erp.url))["item_name"] == "Round 500ML T/T"
+
+
+GOOD_CONFIG = {
+    "item": "RICE-1KG", "item_name": "Rice 1kg", "target_g": 1000.0, "tolerance_g": 5.0,
+    "packs_per_carton": 2,
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"packs_per_carton": 0},
+        {"packs_per_carton": -3},
+        {"packs_per_carton": 2.5},
+        {"tolerance_grams": -1},
+        {"target_weight_grams": 0},
+        {"target_weight_grams": "heavy"},
+        {"item": ""},
+    ],
+)
+def test_invalid_master_data_is_ignored_and_the_cached_config_kept(
+    erp, store, tmp_path, caplog, change
+):
+    store.save_item_config(GOOD_CONFIG)
+    erp.config_message = {**CONFIG_REPLY, **change}
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.pull_config() is None
+
+    assert store.get_item_config() == GOOD_CONFIG
+    assert "invalid master data" in caplog.text.lower()
+    assert worker.last_attempt_succeeded is True
+
+
+def test_zero_tolerance_is_valid_master_data(erp, store, tmp_path):
+    erp.config_message = {**CONFIG_REPLY, "tolerance_grams": 0}
+
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is not None
+
+
+class BrokenSession:
+    def __init__(self, error):
+        self.error = error
+
+    def get(self, *_arguments, **_options):
+        raise self.error
+
+
+def test_network_errors_are_logged_with_their_message_but_without_credentials(
+    store, tmp_path, caplog
+):
+    import requests
+
+    error = requests.ConnectionError(
+        "HTTPConnectionPool(host='erp', port=80): Max retries exceeded "
+        "(Connection refused) Authorization: token key:secret"
+    )
+    worker = SyncWorker(
+        store, make_config(tmp_path, "http://erp"), session=BrokenSession(error)
+    )
+
+    assert worker.pull_config() is None
+
+    assert "Max retries exceeded" in caplog.text
+    assert "Connection refused" in caplog.text
+    assert "secret" not in caplog.text
+    assert "key:" not in caplog.text

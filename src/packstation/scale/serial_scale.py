@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -6,8 +7,11 @@ import serial
 
 from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS, ScaleReading
 
+LOGGER = logging.getLogger(__name__)
 Parser = Callable[[bytes], ScaleReading | None]
 RECONNECT_DELAY_SECONDS = 0.5
+PARSER_LOG_INTERVAL_SECONDS = 10
+LOGGED_LINE_LIMIT = 80
 
 
 class SerialScale:
@@ -30,6 +34,7 @@ class SerialScale:
         self._parser = parser
         self._stale_after_seconds = stale_after_seconds
         self._clock = clock
+        self._next_parser_log_at = 0.0
         self._latest: tuple[ScaleReading, float] | None = None
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -66,7 +71,21 @@ class SerialScale:
     def _accept(self, line: bytes) -> None:
         try:
             reading = self._parser(line)
-        except Exception:  # noqa: BLE001 - a faulty parser must not kill the reader
+        except Exception as error:  # noqa: BLE001 - a faulty parser must not kill the reader
+            self._log_parser_failure(line, error)
             return
         if reading is not None:
             self._latest = (reading, self._clock())
+
+    def _log_parser_failure(self, line: bytes, error: Exception) -> None:
+        """Warn about a line the parser choked on, at most once every few seconds."""
+        now = self._clock()
+        if now < self._next_parser_log_at:
+            return
+        self._next_parser_log_at = now + PARSER_LOG_INTERVAL_SECONDS
+        LOGGER.warning(
+            "Scale line not understood (%s: %s): %r",
+            type(error).__name__,
+            error,
+            line[:LOGGED_LINE_LIMIT],
+        )

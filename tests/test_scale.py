@@ -142,3 +142,26 @@ def test_default_stale_window_is_shorter_than_the_hold(make_scale, pty_pair):
     assert scale.read() is not None
     clock.now += 0.2
     assert scale.read() is None
+
+
+def test_parser_failures_are_logged_once_per_ten_seconds_with_a_short_line(pty_pair, caplog):
+    def exploding_parser(line):
+        raise ValueError("bad frame")
+
+    clock = FakeClock()
+    scale = SerialScale(pty_pair[1], 9600, exploding_parser, clock=clock)
+    warnings = lambda: [r for r in caplog.records if r.levelname == "WARNING"]
+    try:
+        wait_for(lambda: os.write(pty_pair[0], b"x" * 200 + b"\r\n") and warnings())
+        os.write(pty_pair[0], b"second bad line\r\n")
+        time.sleep(0.3)
+        assert len(warnings()) == 1
+        assert "bad frame" in warnings()[0].getMessage()
+        assert "x" * 80 in warnings()[0].getMessage()
+        assert "x" * 81 not in warnings()[0].getMessage()
+
+        clock.now += 11
+        os.write(pty_pair[0], b"third bad line\r\n")
+        assert wait_for(lambda: len(warnings()) == 2)
+    finally:
+        scale.close()

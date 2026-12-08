@@ -1,6 +1,7 @@
 """Background sync of closed cartons to ERPNext."""
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -21,6 +22,14 @@ AUTH_STATUSES = (401, 403)
 TRANSIENT_STATUSES = (404, 408, 425, 429)
 SYNCED, STOP, QUARANTINED = "synced", "stop", "quarantined"
 METHOD_PATH = "/api/method/ob_packstation.api."
+DESCRIPTION_LIMIT = 300
+CREDENTIAL_PATTERN = re.compile(
+    r"(?i)(?:authorization\s*[:=]\s*)?token\s+\S+|authorization\s*[:=]\s*\S+"
+)
+
+
+class InvalidMasterData(ValueError):
+    """The ERP sent item data the station must not weigh against."""
 
 
 @dataclass(frozen=True)
@@ -73,8 +82,13 @@ class SyncWorker:
         try:
             reply = self._request("get", "get_station_config", None)
             item_config = parse_item_config(reply)
+        except InvalidMasterData as error:
+            LOGGER.error("Ignoring invalid master data from the ERP: %s", error)
+            self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
+            self.last_attempt_succeeded = True
+            return None
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
-            LOGGER.warning("Config pull failed: %s", describe(error))
+            LOGGER.warning("Config pull failed: %s", self._describe(error))
             self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
             self.last_attempt_succeeded = False
             return None
@@ -96,7 +110,7 @@ class SyncWorker:
         try:
             self._run_due_tasks(interval_s)
         except Exception as error:  # noqa: BLE001 - the sync thread must never die
-            LOGGER.error("Sync cycle failed: %s", type(error).__name__)
+            LOGGER.error("Sync cycle failed: %s", self._describe(error))
             earliest = self._clock() + (self.retry_delay_s or interval_s)
             self._push_due = max(self._push_due, earliest)
             self._config_due = max(self._config_due, earliest)
@@ -122,7 +136,7 @@ class SyncWorker:
                 self.last_attempt_succeeded = True
                 return SYNCED
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
-            LOGGER.warning("Carton %s not sent: %s", carton.code, describe(error))
+            LOGGER.warning("Carton %s not sent: %s", carton.code, self._describe(error))
             return self._back_off()
         return self._handle_rejection(carton, status, getattr(reply, "text", ""))
 
@@ -143,6 +157,9 @@ class SyncWorker:
         self.last_attempt_succeeded = False
         return STOP
 
+    def _describe(self, error: Exception) -> str:
+        return describe(error, (self._config.api_key, self._config.api_secret))
+
     def _request(self, verb: str, method: str, body: dict | None):
         send = getattr(self._session, verb)
         return send(
@@ -158,13 +175,36 @@ def parse_item_config(reply) -> ItemConfig:
     if reply.status_code != 200:
         raise ValueError(f"status {reply.status_code}")
     message = reply.json()["message"]
-    return ItemConfig(
+    item_config = ItemConfig(
         item=message["item"],
         item_name=message["item_name"],
         target_g=message["target_weight_grams"],
         tolerance_g=message["tolerance_grams"],
         packs_per_carton=message["packs_per_carton"],
     )
+    require_valid_master_data(item_config)
+    return item_config
+
+
+def is_number(value) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def require_valid_master_data(item_config: ItemConfig) -> None:
+    """Refuse values that would make the station accept wrong packs or never close a carton."""
+    problems = []
+    if not isinstance(item_config.item, str) or not item_config.item.strip():
+        problems.append("item is empty")
+    if not is_number(item_config.target_g) or item_config.target_g <= 0:
+        problems.append(f"target_weight_grams {item_config.target_g!r} must be above 0")
+    if not is_number(item_config.tolerance_g) or item_config.tolerance_g < 0:
+        problems.append(f"tolerance_grams {item_config.tolerance_g!r} must be 0 or more")
+    if not isinstance(item_config.packs_per_carton, int) or item_config.packs_per_carton <= 0:
+        problems.append(
+            f"packs_per_carton {item_config.packs_per_carton!r} must be a whole number above 0"
+        )
+    if problems:
+        raise InvalidMasterData("invalid master data: " + "; ".join(problems))
 
 
 def require_created(message) -> None:
@@ -178,8 +218,13 @@ def next_delay(current: int) -> int:
     return min(current * 2 or INITIAL_BACKOFF_S, MAXIMUM_BACKOFF_S)
 
 
-def describe(error: Exception) -> str:
-    return type(error).__name__
+def describe(error: Exception, secrets: tuple[str, ...] = ()) -> str:
+    """Error type and message for the log, with credentials removed."""
+    text = CREDENTIAL_PATTERN.sub("***", f"{type(error).__name__}: {error}")
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text[:DESCRIPTION_LIMIT]
 
 
 def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
