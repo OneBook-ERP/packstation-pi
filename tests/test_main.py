@@ -29,3 +29,69 @@ def test_an_invalid_stale_window_stops_the_service_with_a_clear_message(tmp_path
 
     with pytest.raises(SystemExit, match="scale_stale_after_s"):
         entry.main(["--config", str(path), "--simulate"])
+
+
+def parsed(*flags):
+    return entry.parse_arguments(["--config", "c.json", *flags])
+
+
+def test_simulate_means_both_and_each_part_can_be_simulated_alone():
+    assert entry.simulation_modes(parsed("--simulate")) == (True, True)
+    assert entry.simulation_modes(parsed("--simulate-scale")) == (True, False)
+    assert entry.simulation_modes(parsed("--simulate-printer")) == (False, True)
+    assert entry.simulation_modes(parsed()) == (False, False)
+
+
+def test_simulated_scale_alone_keeps_the_real_printer(tmp_path):
+    options = entry.DeviceOptions(printer_path=str(tmp_path / "lp0"))
+
+    assert isinstance(entry.build_printer(options, False), entry.RawDevicePrinter)
+    assert isinstance(entry.build_scale(options, True, 0.5), entry.SimulatedScale)
+
+
+def closed_unprinted_store(tmp_path, printer_mode):
+    from packstation.store import CartonStore
+
+    store = CartonStore(tmp_path / "station.db", station_code="S1")
+    if printer_mode:
+        store.set_metadata("printer_mode", printer_mode)
+    carton = store.open_carton("ITEM", 1000, 10, 1)
+    store.add_pack(carton.id, 1000)
+    store.close_carton(carton.id, is_partial=False)
+    return store
+
+
+def test_the_printer_mode_is_remembered_on_first_start(tmp_path):
+    from packstation.store import CartonStore
+
+    store = CartonStore(tmp_path / "station.db", station_code="S1")
+
+    entry.ensure_printer_mode(store, simulate_printer=False)
+
+    assert store.get_metadata("printer_mode") == "real"
+
+
+@pytest.mark.parametrize("remembered", ["real", None])
+def test_switching_to_a_simulated_printer_with_unprinted_labels_is_refused(tmp_path, remembered):
+    store = closed_unprinted_store(tmp_path, remembered)
+
+    with pytest.raises(SystemExit, match="unprinted"):
+        entry.ensure_printer_mode(store, simulate_printer=True)
+    assert store.oldest_unprinted_carton() is not None
+
+
+def test_switching_printer_mode_is_fine_once_every_label_is_printed(tmp_path):
+    store = closed_unprinted_store(tmp_path, "real")
+    store.mark_printed(store.oldest_unprinted_carton().id)
+
+    entry.ensure_printer_mode(store, simulate_printer=True)
+
+    assert store.get_metadata("printer_mode") == "simulated"
+
+
+def test_main_refuses_to_start_a_simulated_printer_over_real_unprinted_cartons(tmp_path):
+    closed_unprinted_store(tmp_path, "real")
+    path = write_config(tmp_path)
+
+    with pytest.raises(SystemExit, match="unprinted"):
+        entry.main(["--config", str(path), "--simulate"])

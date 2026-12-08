@@ -92,9 +92,37 @@ def run_tick_loop(service: StationService, server: IpcServer, stop: threading.Ev
 def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="packstation")
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--simulate", action="store_true")
+    parser.add_argument(
+        "--simulate", action="store_true", help="simulate the scale and the printer"
+    )
+    parser.add_argument("--simulate-scale", action="store_true", help="simulate only the scale")
+    parser.add_argument(
+        "--simulate-printer", action="store_true", help="simulate only the printer"
+    )
     parser.add_argument("--socket", type=Path, help="override the interface socket path")
     return parser.parse_args(arguments)
+
+
+def simulation_modes(args: argparse.Namespace) -> tuple[bool, bool]:
+    """Whether the scale and the printer are simulated; --simulate means both."""
+    return args.simulate or args.simulate_scale, args.simulate or args.simulate_printer
+
+
+def ensure_printer_mode(store: CartonStore, simulate_printer: bool) -> None:
+    """Refuse to change between real and simulated printing while labels are still unprinted.
+
+    A simulated printer would report success for cartons whose real label was never printed.
+    """
+    mode = "simulated" if simulate_printer else "real"
+    remembered = store.get_metadata("printer_mode")
+    has_unprinted = store.oldest_unprinted_carton() is not None
+    if has_unprinted and remembered != mode and (remembered or simulate_printer):
+        raise SystemExit(
+            f"Refusing to start with a {mode} printer: the database still has unprinted"
+            f" cartons from the {remembered or 'previous'} printer. Print or skip those labels"
+            " first, or start from a fresh database."
+        )
+    store.set_metadata("printer_mode", mode)
 
 
 def main(arguments: list[str] | None = None) -> None:
@@ -105,14 +133,16 @@ def main(arguments: list[str] | None = None) -> None:
     except ValueError as error:
         raise SystemExit(f"Invalid configuration: {error}") from error
     devices = DeviceOptions.from_file(args.config)
+    simulate_scale, simulate_printer = simulation_modes(args)
     store = CartonStore(config.db_path, station_code=config.station_code)
+    ensure_printer_mode(store, simulate_printer)
     worker = SyncWorker(store, config)
     service = StationService(
         config,
-        build_scale(devices, args.simulate, config.scale_stale_after_s),
-        build_printer(devices, args.simulate),
+        build_scale(devices, simulate_scale, config.scale_stale_after_s),
+        build_printer(devices, simulate_printer),
         store,
-        options=RuntimeOptions(devices.label_language, allow_simulation=args.simulate),
+        options=RuntimeOptions(devices.label_language, allow_simulation=simulate_scale),
         online_probe=lambda: worker.last_attempt_succeeded is not False,
     )
     server = IpcServer(args.socket or Path(devices.socket_path), service.handle_command)
