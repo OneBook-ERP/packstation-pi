@@ -1,0 +1,13 @@
+[Unit]
+Description=Weigh-and-pack station operator app
+After=packstation.service
+Wants=packstation.service
+StartLimitIntervalSec=0
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=QT_QPA_PLATFORM=wayland
+Environment=XDG_RUNTIME_DIR=%t
+ExecStart=%h/packstation/venv/bin/python -m packstation.ui --socket %t/packstation/ui.sock
+Restart=always
+RestartSec=2

@@ -1,6 +1,6 @@
 # Weigh-and-pack station demo runbook
 
-## Install on the Pi (no sudo)
+## Install or upgrade on the Pi (no sudo)
 
 From the Mac, copy the repository and run the installer on the Pi:
 
@@ -8,47 +8,105 @@ From the Mac, copy the repository and run the installer on the Pi:
     rsync -a --delete pyproject.toml README.md src deploy pi@<pi-address>:packstation/source/
     ssh pi@<pi-address> 'cd ~/packstation/source && bash deploy/install.sh --simulate'
 
-The installer creates `~/packstation/venv`, installs the package, writes `~/packstation/config.json`
-(only when missing, mode 600), installs the user unit `packstation.service`, enables it and appends
-one line to `~/.config/labwc/autostart` that starts the operator app at login (once only).
-Leave out `--simulate` for real hardware and set `scale_port` and `printer_path` in the config.
+The same two commands upgrade a running station. The installer:
+
+- creates `~/packstation/venv` and installs the package;
+- writes `~/packstation/config.json` only when it is missing (mode 600);
+- installs the user units `packstation.service` (the weighing service, enabled) and
+  `packstation-ui.service` (the operator app, `Restart=always`, restarts within 2 s of a crash);
+- adds ONE line to `~/.config/labwc/autostart`, `systemctl --user start packstation-ui.service`
+  followed by the marker comment `# managed by packstation install.sh`. Re-running replaces only
+  that marked line (and the exact direct-launch line an older installer wrote); every other line
+  in the file is left alone. The app is started by systemd, not by labwc, so it can only run
+  inside the graphical session;
+- reloads systemd and restarts both units, so an upgrade takes effect at once.
+
+Give the installer the same simulation flags every time, because it rewrites the unit file:
+`--simulate` simulates the scale and the printer, `--simulate-scale` and `--simulate-printer`
+simulate one of them. Leave the flags out for real hardware and set `scale_port` and
+`printer_path` in the config. A database that still holds unprinted cartons refuses to start
+with a different printer mode (see "Printer and labels").
 
 The default config points `erp_url` at `http://127.0.0.1:1` on purpose, so the station works
 offline. Set the real `erp_url`, `api_key` and `api_secret` in `~/packstation/config.json`, then
 `systemctl --user restart packstation.service`.
 
-## Run the demo
+## Check against the dev ERPNext site
+
+Do this BEFORE seeding anything, and start from a fresh database: cartons made while the station
+was seeded with a made-up item cannot be matched to an ERPNext item later.
+
+1. On `waorder.localhost` create one Pack Station (its item is the product the station packs,
+   for example `Round 500ML T/T`) and an API user; bind the bench to the Mac's LAN address so
+   the Pi can reach it.
+2. Stop the service and remove any demo data:
+   `systemctl --user stop packstation.service && rm -f ~/packstation/station.db*`.
+3. Put `erp_url`, `api_key` and `api_secret` into `~/packstation/config.json` and start the
+   service. The station pulls the item, target, tolerance and packs per carton from ERPNext;
+   do not seed. Values that are not valid (packs per carton of 0, a negative tolerance, a
+   target of 0) are ignored with a log line and the last good config stays in use.
+4. Run the packs, close the carton: one Carton with its Carton Pack rows appears and
+   `lookup_carton` returns it as a guest.
+5. Cut the Pi's network, close another carton (the label still prints, the screen shows
+   "waiting to sync"), restore the network: exactly one new Carton arrives, no duplicate.
+
+## Run the offline demo (no ERPNext)
+
+Seed the item the station should weigh. `--code` is required and must be the item code exactly
+as it is in ERPNext, so the cartons stay valid if the station is connected later:
 
     cd ~/packstation
-    venv/bin/python -m packstation.seed --config config.json --item "Basmati 4.5 kg" \
-        --target 4500 --tolerance 100 --packs 10
-    systemctl --user start packstation.service
-    systemctl --user status packstation.service
+    venv/bin/python -m packstation.seed --config config.json --code "<ERPNext item code>" \
+        --item "Round 500ML T/T" --target 500 --tolerance 10 --packs 24
+    systemctl --user restart packstation.service
+    systemctl --user status packstation.service packstation-ui.service
 
-The operator app starts at the next desktop login. To start it now from an SSH shell:
-
-    WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 QT_QPA_PLATFORM=wayland \
-        venv/bin/python -m packstation.ui --socket /run/user/1000/packstation/ui.sock &
+The operator app is started at desktop login by the autostart line and kept alive by systemd.
+To start it now from an SSH shell: `systemctl --user start packstation-ui.service`.
 
 Drive the simulated scale from SSH (the scale is unavailable until the first command):
 
-    python3 ~/packstation/sim_weight.py 4500     # set a weight in grams, a pack counts after the hold
+    python3 ~/packstation/sim_weight.py 500      # set a weight in grams, a pack counts after the hold
     python3 ~/packstation/sim_weight.py 0        # lift the pack
     python3 ~/packstation/sim_weight.py --sweep  # ramp 0 -> 4500 -> 0 g
 
-Count ten packs: set 4500, wait 2 s, set 0, repeat; then press "Close carton and print label"
-on the screen. Screenshot: `grim /tmp/shot.png`.
+Count a full carton: set the target weight, wait 2 s, set 0, repeat; then press "Close carton and
+print label" on the screen. Screenshot: `grim /tmp/shot.png`.
 
 Timing measured on the Pi 4 (`deploy/measure_latency.py`, 10 packs, simulate mode): the weight is
 seen at the next 100 ms tick (0.10 s), the 1.0 s hold then runs, and the pack is counted
 1.11 s after the weight was set (max 1.13 s). The database commits cost 4-11 ms. A weight
 held for less than about 1.2 s does not count as a pack, so wait 2 s for margin. The helper
-needs a service started with `--simulate` and a socket path, for example:
+needs a service started with `--simulate-scale` (or `--simulate`) and a socket path, for example:
 
     venv/bin/python ~/packstation/source/deploy/measure_latency.py \
         --socket /run/user/1000/packstation/ui.sock
 
 (this counts real packs into the live carton; point it at a throwaway service for a clean test).
+
+## Scale readings
+
+The service only accepts a pack while readings keep arriving and are marked stable for the whole
+1.0 s hold. `scale_stale_after_s` in `config.json` (default 0.5, must be above 0 and below the
+1.0 s hold; the service refuses to start otherwise) is how old a reading may be before the scale
+counts as not connected. Set it per scale model to a little over the scale's reporting interval.
+An unstable (settling) reading restarts the hold but is not a scale fault.
+
+## Printer and labels
+
+- The label prints the closed time in the station's local time zone (set it with
+  `timedatectl`), and the item name the carton was opened with, even if the item changes later.
+- A write to the printer gives up after 5 s ("Printer device ... did not accept data"); the
+  weighing screen keeps running while the printer is busy.
+- A carton whose label did not print blocks further packing. Fix the printer and press "Reprint
+  label". If the printer cannot be fixed, a supervisor can press "Label done by hand" (only
+  shown then) and confirm twice: the carton counts as printed, the supervisor reason and time are
+  stored in the database (`label_skipped_reason`, `label_skipped_at`), and packing resumes. The
+  carton must then be labelled by hand.
+- "Station not responding" over the whole screen means no state arrived from the service for
+  3 s; the buttons are off until it recovers. Check `journalctl --user -u packstation.service`.
+- Changing between a real and a simulated printer is refused while any closed carton is still
+  unprinted. Print or skip those labels first, or start from a fresh database.
 
 ## Boot behaviour
 
@@ -57,19 +115,10 @@ session. To start the service at boot without any login, a human must run once:
 
     sudo loginctl enable-linger pi
 
-## Check against the dev ERPNext site
-
-1. On `waorder.localhost` create one Pack Station and an API user; bind the bench to the Mac's
-   LAN address so the Pi can reach it.
-2. Put `erp_url`, `api_key` and `api_secret` into `~/packstation/config.json` and restart the service.
-3. Run ten simulated packs, close the carton: one Carton with ten Carton Pack rows appears and
-   `lookup_carton` returns it as a guest.
-4. Cut the Pi's network, close another carton (the label still prints, the screen shows
-   "waiting to sync"), restore the network: exactly one new Carton arrives, no duplicate.
-
 ## Logs and troubleshooting
 
     journalctl --user -u packstation.service -f
-    systemctl --user restart packstation.service
+    journalctl --user -u packstation-ui.service -f
+    systemctl --user restart packstation.service packstation-ui.service
 
 Cartons live in `~/packstation/station.db`; nothing is lost if the service restarts mid-carton.
