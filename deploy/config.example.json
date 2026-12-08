@@ -1,0 +1,11 @@
+{
+  "station_code": "S01",
+  "erp_url": "http://127.0.0.1:1",
+  "api_key": "demo",
+  "api_secret": "demo",
+  "db_path": "/home/pi/packstation/station.db",
+  "scale_port": "/dev/ttyUSB0",
+  "scale_baud": 9600,
+  "printer_path": "/dev/usb/lp0",
+  "label_language": "zpl"
+}
