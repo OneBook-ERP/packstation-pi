@@ -11,7 +11,9 @@ NOON = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 
 @pytest.fixture
 def store(tmp_path):
-    return CartonStore(tmp_path / "station.db", station_code="STN1")
+    carton_store = CartonStore(tmp_path / "station.db", station_code="STN1")
+    yield carton_store
+    carton_store._connection.close()
 
 
 def open_carton(store, packs_per_carton=4):
@@ -165,3 +167,41 @@ def test_config_from_file(tmp_path):
     config = StationConfig.from_file(path)
     assert config.station_code == "STN1"
     assert config.db_path == tmp_path / "station.db"
+
+
+def test_failed_carton_is_quarantined_truncated_and_retryable(store):
+    carton = open_carton(store)
+    fill(store, carton, 4)
+    store.close_carton(carton.id, is_partial=False)
+    store.mark_sync_failed(carton.code, 417, "x" * 500)
+    assert store.unsynced_cartons() == []
+    failed = store.failed_cartons()
+    assert [(item.code, item.http_status) for item in failed] == [(carton.code, 417)]
+    assert failed[0].body_excerpt == "x" * 200
+    store.retry_failed(carton.code)
+    assert [record.code for record in store.unsynced_cartons()] == [carton.code]
+    assert store.failed_cartons() == []
+
+
+def test_old_database_without_failure_columns_is_migrated(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "CREATE TABLE cartons (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,"
+        " item TEXT NOT NULL, target_g REAL NOT NULL, tolerance_g REAL NOT NULL,"
+        " packs_per_carton INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open',"
+        " is_partial INTEGER NOT NULL DEFAULT 0, opened_at TEXT NOT NULL, closed_at TEXT,"
+        " printed_at TEXT, reprint_count INTEGER NOT NULL DEFAULT 0,"
+        " synced INTEGER NOT NULL DEFAULT 0);"
+        " INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton, status,"
+        " opened_at) VALUES ('OLD-1', 'I', 1, 1, 1, 'closed', 'now');"
+    )
+    connection.commit()
+    connection.close()
+    migrated = CartonStore(path)
+    assert [record.code for record in migrated.unsynced_cartons()] == ["OLD-1"]
+    migrated.mark_sync_failed("OLD-1", 400, "bad")
+    assert migrated.unsynced_cartons() == []
+    migrated._connection.close()

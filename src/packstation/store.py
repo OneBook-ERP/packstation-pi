@@ -10,6 +10,7 @@ from pathlib import Path
 
 from packstation.codes import generate_carton_code
 
+SYNC_EXCERPT_LIMIT = 200
 ITEM_CONFIG_FIELDS = ("item", "item_name", "target_g", "tolerance_g", "packs_per_carton")
 
 SCHEMA = """
@@ -53,6 +54,13 @@ class PackRecord:
 
 
 @dataclass(frozen=True)
+class FailedCarton:
+    code: str
+    http_status: int
+    body_excerpt: str
+
+
+@dataclass(frozen=True)
 class CartonRecord:
     id: int
     code: str
@@ -89,6 +97,7 @@ class CartonStore:
         self._connection.execute("PRAGMA synchronous=FULL")
         with self._connection:
             self._connection.executescript(SCHEMA)
+            self._add_missing_sync_failure_columns()
 
     def open_carton(
         self, item: str, target_g: float, tolerance_g: float, packs_per_carton: int
@@ -169,13 +178,41 @@ class CartonStore:
         """Closed cartons not yet confirmed by the ERP, oldest first."""
         with self._lock:
             rows = self._connection.execute(
-                "SELECT id FROM cartons WHERE status = 'closed' AND synced = 0 ORDER BY id"
+                "SELECT id FROM cartons WHERE status = 'closed' AND synced = 0"
+                " AND sync_failed_status IS NULL ORDER BY id"
             ).fetchall()
             return [self._load(row["id"]) for row in rows]
 
     def mark_synced(self, code: str) -> None:
         with self._lock, self._connection:
             self._connection.execute("UPDATE cartons SET synced = 1 WHERE code = ?", (code,))
+
+    def mark_sync_failed(self, code: str, http_status: int, body_excerpt: str) -> None:
+        """Quarantine a carton the ERP rejected so it stops blocking the queue."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE cartons SET sync_failed_status = ?, sync_failed_body = ?"
+                " WHERE code = ?",
+                (http_status, body_excerpt[:SYNC_EXCERPT_LIMIT], code),
+            )
+
+    def failed_cartons(self) -> list[FailedCarton]:
+        """Quarantined cartons with the rejection reason, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT code, sync_failed_status, sync_failed_body FROM cartons"
+                " WHERE sync_failed_status IS NOT NULL ORDER BY id"
+            ).fetchall()
+        return [FailedCarton(row[0], row[1], row[2]) for row in rows]
+
+    def retry_failed(self, code: str) -> None:
+        """Return a quarantined carton to the sync queue."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE cartons SET sync_failed_status = NULL, sync_failed_body = NULL"
+                " WHERE code = ?",
+                (code,),
+            )
 
     def save_item_config(self, item_config: dict) -> None:
         """Cache the master data pulled from the ERP."""
@@ -194,6 +231,13 @@ class CartonStore:
         if not stored:
             return None
         return {name: json.loads(stored[name]) for name in ITEM_CONFIG_FIELDS}
+
+    def _add_missing_sync_failure_columns(self) -> None:
+        """Migrate databases created before sync quarantine existed."""
+        existing = {row["name"] for row in self._connection.execute("PRAGMA table_info(cartons)")}
+        for name, kind in (("sync_failed_status", "INTEGER"), ("sync_failed_body", "TEXT")):
+            if name not in existing:
+                self._connection.execute(f"ALTER TABLE cartons ADD COLUMN {name} {kind}")
 
     def _check_can_close(self, carton: CartonRecord, is_partial: bool) -> None:
         if carton.status != "open":

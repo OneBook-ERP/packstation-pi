@@ -2,6 +2,7 @@
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 
 import requests
@@ -14,6 +15,9 @@ LOGGER = logging.getLogger(__name__)
 INITIAL_BACKOFF_S = 5
 MAXIMUM_BACKOFF_S = 300
 REQUEST_TIMEOUT_S = 10
+EXCERPT_LIMIT = 200
+STATION_WIDE_STATUSES = (401, 403)
+SYNCED, STOP, QUARANTINED = "synced", "stop", "quarantined"
 METHOD_PATH = "/api/method/ob_packstation.api."
 
 
@@ -40,60 +44,84 @@ class SyncWorker:
         self._session = session or requests.Session()
         self._stop = threading.Event()
         self.retry_delay_s = 0
+        self.config_retry_delay_s = 0
 
     def push_pending(self) -> int:
-        """Send unsynced cartons oldest first; stop at the first failure."""
+        """Send unsynced cartons oldest first; stop at the first transient failure."""
         synced = 0
         for carton in self._store.unsynced_cartons():
-            if not self._push(carton):
+            if self._stop.is_set():
                 break
-            self._store.mark_synced(carton.code)
-            synced += 1
+            outcome = self._push(carton)
+            if outcome == STOP:
+                break
+            if outcome == SYNCED:
+                self._store.mark_synced(carton.code)
+                synced += 1
         return synced
 
     def pull_config(self) -> ItemConfig | None:
-        """Fetch the station's item config and cache it; None when unreachable."""
-        message = self._call("get", "get_station_config")
-        if message is None:
+        """Fetch the station's item config and cache it; None when unavailable."""
+        try:
+            reply = self._request("get", "get_station_config", None)
+            item_config = parse_item_config(reply)
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            LOGGER.warning("Config pull failed: %s", describe(error))
+            self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
             return None
-        item_config = ItemConfig(
-            item=message["item"],
-            item_name=message["item_name"],
-            target_g=message["target_weight_grams"],
-            tolerance_g=message["tolerance_grams"],
-            packs_per_carton=message["packs_per_carton"],
-        )
+        self.config_retry_delay_s = 0
         self._store.save_item_config(vars(item_config))
         return item_config
 
     def run_forever(self, interval_s: float = 10.0) -> None:
-        """Sync in a loop until stop() is called, backing off while offline."""
+        """Sync until stop() is called; each failing path backs off on its own timer."""
+        config_due = 0.0
         while not self._stop.is_set():
-            self.push_pending()
-            if not self.retry_delay_s:
-                self.pull_config()
-            self._stop.wait(self.retry_delay_s or interval_s)
+            config_due = self._run_cycle(interval_s, config_due)
 
     def stop(self) -> None:
         self._stop.set()
 
-    def _push(self, carton: CartonRecord) -> bool:
-        """Posting is safe to repeat: ERPNext dedupes on the carton code."""
-        message = self._call("post", "receive_carton", {"carton": carton_payload(carton, self._config)})
-        return message is not None
-
-    def _call(self, verb: str, method: str, body: dict | None = None) -> dict | None:
+    def _run_cycle(self, interval_s: float, config_due: float) -> float:
         try:
-            reply = self._request(verb, method, body)
-            if reply.status_code != 200:
-                raise requests.HTTPError(f"status {reply.status_code}")
-            message = reply.json()["message"]
-        except (requests.RequestException, ValueError, KeyError) as error:
-            LOGGER.warning("Sync call %s failed: %s", method, type(error).__name__)
-            self._record_failure()
-            return None
-        self.retry_delay_s = 0
-        return message
+            self.push_pending()
+            if time.monotonic() >= config_due:
+                self.pull_config()
+                config_due = time.monotonic() + (self.config_retry_delay_s or interval_s)
+        except Exception as error:  # noqa: BLE001 - the sync thread must never die
+            LOGGER.error("Sync cycle failed: %s", type(error).__name__)
+        wait = min(self.retry_delay_s or interval_s, max(config_due - time.monotonic(), 0.0))
+        self._stop.wait(wait)
+        return config_due
+
+    def _push(self, carton: CartonRecord) -> str:
+        """Posting is safe to repeat: ERPNext dedupes on the carton code."""
+        body = {"carton": carton_payload(carton, self._config)}
+        try:
+            reply = self._request("post", "receive_carton", body)
+            status = reply.status_code
+            if status == 200:
+                require_created(reply.json()["message"])
+                self.retry_delay_s = 0
+                return SYNCED
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            LOGGER.warning("Carton %s not sent: %s", carton.code, describe(error))
+            return self._back_off()
+        return self._handle_rejection(carton, status, getattr(reply, "text", ""))
+
+    def _handle_rejection(self, carton: CartonRecord, status: int, text: str) -> str:
+        excerpt = text[:EXCERPT_LIMIT]
+        if status >= 500 or status in STATION_WIDE_STATUSES:
+            level = logging.ERROR if status < 500 else logging.WARNING
+            LOGGER.log(level, "ERP returned %s for %s: %s", status, carton.code, excerpt)
+            return self._back_off()
+        LOGGER.error("ERP rejected %s with %s, quarantined: %s", carton.code, status, excerpt)
+        self._store.mark_sync_failed(carton.code, status, excerpt)
+        return QUARANTINED
+
+    def _back_off(self) -> str:
+        self.retry_delay_s = next_delay(self.retry_delay_s)
+        return STOP
 
     def _request(self, verb: str, method: str, body: dict | None):
         send = getattr(self._session, verb)
@@ -104,26 +132,52 @@ class SyncWorker:
             **({"json": body} if body is not None else {}),
         )
 
-    def _record_failure(self) -> None:
-        doubled = self.retry_delay_s * 2 or INITIAL_BACKOFF_S
-        self.retry_delay_s = min(doubled, MAXIMUM_BACKOFF_S)
+
+def parse_item_config(reply) -> ItemConfig:
+    """Read the config reply; any shape problem raises ValueError/KeyError/TypeError."""
+    if reply.status_code != 200:
+        raise ValueError(f"status {reply.status_code}")
+    message = reply.json()["message"]
+    return ItemConfig(
+        item=message["item"],
+        item_name=message["item_name"],
+        target_g=message["target_weight_grams"],
+        tolerance_g=message["tolerance_grams"],
+        packs_per_carton=message["packs_per_carton"],
+    )
+
+
+def require_created(message) -> None:
+    """Reject a 200 reply that lacks the receive_carton result."""
+    if not isinstance(message, dict) or "created" not in message:
+        raise ValueError("malformed receive_carton reply")
+
+
+def next_delay(current: int) -> int:
+    """Double the retry delay from the initial value up to the cap."""
+    return min(current * 2 or INITIAL_BACKOFF_S, MAXIMUM_BACKOFF_S)
+
+
+def describe(error: Exception) -> str:
+    return type(error).__name__
 
 
 def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
     """Build the receive_carton payload for a closed carton."""
+    weights = [round(pack.weight_g) for pack in carton.packs]
     return {
         "carton_code": carton.code,
         "station_code": config.station_code,
         "item": carton.item,
         "pack_count": len(carton.packs),
-        "total_weight_grams": sum(pack.weight_g for pack in carton.packs),
-        "target_weight_grams": carton.target_g,
-        "tolerance_grams": carton.tolerance_g,
+        "total_weight_grams": sum(weights),
+        "target_weight_grams": round(carton.target_g),
+        "tolerance_grams": round(carton.tolerance_g),
         "is_partial": carton.is_partial,
         "closed_at": carton.closed_at,
         "reprint_count": carton.reprint_count,
         "packs": [
-            {"sequence": number, "weight_grams": pack.weight_g, "weighed_at": pack.weighed_at}
-            for number, pack in enumerate(carton.packs, start=1)
+            {"sequence": number, "weight_grams": weight, "weighed_at": pack.weighed_at}
+            for number, (pack, weight) in enumerate(zip(carton.packs, weights), start=1)
         ],
     }

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -26,6 +27,8 @@ class FakeErp:
         self.requests = []
         self.drop_next_reply = False
         self.config_status = 200
+        self.config_message = CONFIG_REPLY
+        self.carton_replies = {}
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -45,12 +48,14 @@ class FakeErp:
                 erp.requests.append((self.path, self.headers.get("Authorization"), None))
                 if erp.config_status != 200:
                     return self._reply(erp.config_status, {"exc": "boom"})
-                self._reply(200, {"message": CONFIG_REPLY})
+                self._reply(200, {"message": erp.config_message})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 erp.requests.append((self.path, self.headers.get("Authorization"), body))
                 carton = body["carton"]
+                if carton["carton_code"] in erp.carton_replies:
+                    return self._reply(*erp.carton_replies[carton["carton_code"]])
                 created = carton["carton_code"] not in erp.saved
                 erp.saved[carton["carton_code"]] = carton
                 if erp.drop_next_reply:
@@ -83,13 +88,14 @@ def erp():
 def store(tmp_path):
     carton_store = CartonStore(tmp_path / "station.db", station_code="S1")
     yield carton_store
+    carton_store._connection.close()
 
 
 def make_config(tmp_path, url):
     return StationConfig("S1", url, "key", "secret", tmp_path / "station.db")
 
 
-def close_carton(store, weights=(1000.0, 1001.0)):
+def close_carton(store, weights=(1000.4, 1000.6)):
     carton = store.open_carton("RICE-1KG", 1000.0, 5.0, len(weights))
     for weight in weights:
         store.add_pack(carton.id, weight)
@@ -108,11 +114,14 @@ def test_push_marks_synced_on_created_or_duplicate(erp, store, tmp_path):
     payload = erp.saved[first.code]
     assert payload["station_code"] == "S1"
     assert payload["pack_count"] == 2
-    assert payload["total_weight_grams"] == 2001.0
-    assert payload["target_weight_grams"] == 1000.0
-    assert payload["tolerance_grams"] == 5.0
+    assert payload["total_weight_grams"] == 2001
+    assert payload["target_weight_grams"] == 1000
+    assert payload["tolerance_grams"] == 5
+    assert all(isinstance(payload[name], int) for name in (
+        "total_weight_grams", "target_weight_grams", "tolerance_grams"))
     assert [pack["sequence"] for pack in payload["packs"]] == [1, 2]
-    assert payload["packs"][1]["weight_grams"] == 1001.0
+    assert [pack["weight_grams"] for pack in payload["packs"]] == [1000, 1001]
+    assert payload["total_weight_grams"] == sum(pack["weight_grams"] for pack in payload["packs"])
     assert {request[1] for request in erp.requests} == {"token key:secret"}
     assert {request[0] for request in erp.requests} == {
         "/api/method/ob_packstation.api.receive_carton"
@@ -158,7 +167,9 @@ def test_server_error_status_counts_as_failure(erp, store, tmp_path):
 
     class ErrorSession:
         def post(self, *args, **kwargs):
-            return type("Reply", (), {"status_code": 500, "json": lambda self: {}})()
+            return type(
+                "Reply", (), {"status_code": 500, "text": "oops", "json": lambda self: {}}
+            )()
 
     worker = SyncWorker(store, make_config(tmp_path, erp.url), session=ErrorSession())
 
@@ -211,3 +222,126 @@ def test_pull_config_http_error_returns_none_and_keeps_cache(erp, store, tmp_pat
 
     assert worker.pull_config() is None
     assert store.get_item_config() is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_failure_backs_off_without_skipping_the_carton(
+    status, erp, store, tmp_path, caplog
+):
+    carton = close_carton(store)
+    erp.carton_replies[carton.code] = (status, {"exc": "denied"})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.push_pending() == 0
+
+    assert [c.code for c in store.unsynced_cartons()] == [carton.code]
+    assert store.failed_cartons() == []
+    assert worker.retry_delay_s == 5
+    assert str(status) in caplog.text
+    assert "secret" not in caplog.text and "token" not in caplog.text
+
+
+def test_rejected_carton_is_quarantined_and_the_next_one_still_syncs(erp, store, tmp_path, caplog):
+    rejected = close_carton(store)
+    accepted = close_carton(store)
+    erp.carton_replies[rejected.code] = (417, {"exc": "Tolerance missing " + "y" * 400})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.push_pending() == 1
+
+    assert [c.code for c in store.unsynced_cartons()] == []
+    assert accepted.code in erp.saved
+    [failure] = store.failed_cartons()
+    assert (failure.code, failure.http_status) == (rejected.code, 417)
+    assert "Tolerance missing" in failure.body_excerpt and len(failure.body_excerpt) <= 200
+    assert "417" in caplog.text
+    assert worker.retry_delay_s == 0
+
+
+def test_server_error_does_not_quarantine(erp, store, tmp_path):
+    carton = close_carton(store)
+    erp.carton_replies[carton.code] = (503, {"exc": "busy"})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.push_pending() == 0
+    assert store.failed_cartons() == []
+    assert len(store.unsynced_cartons()) == 1
+
+
+def test_malformed_push_reply_does_not_reset_backoff(erp, store, tmp_path):
+    carton = close_carton(store)
+    erp.carton_replies[carton.code] = (200, {"message": None})
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.retry_delay_s = 10
+
+    assert worker.push_pending() == 0
+    assert worker.retry_delay_s == 20
+    assert len(store.unsynced_cartons()) == 1
+
+
+@pytest.mark.parametrize("message", [{}, None, "text"])
+def test_malformed_config_reply_returns_none_with_its_own_backoff(erp, store, tmp_path, message):
+    erp.config_message = message
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    assert worker.pull_config() is None
+    assert worker.pull_config() is None
+    assert (worker.config_retry_delay_s, worker.retry_delay_s) == (10, 0)
+    assert store.get_item_config() is None
+
+
+def test_config_recovers_when_the_server_returns(erp, store, tmp_path):
+    erp.config_status = 500
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    assert worker.pull_config() is None
+    erp.config_status = 200
+
+    assert worker.pull_config() is not None
+    assert worker.config_retry_delay_s == 0
+
+
+def test_run_forever_survives_unexpected_errors_and_stops(store, tmp_path):
+    calls = threading.Event()
+    attempts = []
+
+    class ExplodingStore:
+        def unsynced_cartons(self):
+            attempts.append(1)
+            if len(attempts) >= 2:
+                calls.set()
+            raise RuntimeError("disk")
+
+    worker = SyncWorker(ExplodingStore(), make_config(tmp_path, "http://127.0.0.1:1"))
+    thread = threading.Thread(target=worker.run_forever, args=(0.01,))
+    thread.start()
+    assert calls.wait(5)
+    worker.stop()
+    thread.join(5)
+
+    assert not thread.is_alive()
+
+
+def test_run_forever_pulls_config_even_while_push_is_backing_off(erp, store, tmp_path):
+    close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.retry_delay_s = 300
+    erp.carton_replies[store.unsynced_cartons()[0].code] = (503, {})
+    thread = threading.Thread(target=worker.run_forever, args=(0.01,))
+    thread.start()
+    deadline = time.monotonic() + 5
+    while store.get_item_config() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    worker.stop()
+    thread.join(5)
+
+    assert store.get_item_config() is not None
+
+
+def test_push_stops_between_cartons_once_stopped(erp, store, tmp_path):
+    close_carton(store)
+    close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.stop()
+
+    assert worker.push_pending() == 0
+    assert erp.requests == []
