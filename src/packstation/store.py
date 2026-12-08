@@ -144,6 +144,15 @@ class CartonStore:
             ).fetchone()
             return self._load(row["id"]) if row else None
 
+    def oldest_unprinted_carton(self) -> CartonRecord | None:
+        """The earliest closed carton whose label has not been printed."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT id FROM cartons WHERE status = 'closed' AND printed_at IS NULL"
+                " ORDER BY id LIMIT 1"
+            ).fetchone()
+            return self._load(row["id"]) if row else None
+
     def close_carton(self, carton_id: int, is_partial: bool) -> CartonRecord:
         """Close a carton; fewer packs than planned requires is_partial."""
         with self._lock, self._connection:

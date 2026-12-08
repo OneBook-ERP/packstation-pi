@@ -264,18 +264,77 @@ def test_printed_carton_reprint_after_restart_is_logged(rig):
     assert rig.store.last_closed_carton().reprint_count == 1
 
 
-def test_print_error_survives_next_carton_opening(tmp_path):
+def test_packs_are_refused_while_a_label_is_unprinted(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(1)
+    carton = rig.service.close_partial()
+
+    state = rig.weigh_packs(2)
+
+    assert state.pack_count == 0
+    assert state.message == f"Print the label for {carton.code} first"
+    assert state.printer_error is not None
+    assert state.is_carton_closed
+    assert state.carton_code == carton.code
+    assert rig.store.current_open_carton() is None
+
+    rig.printer.is_broken = False
+    rig.service.reprint_last()
+    assert rig.service.tick().message is None
+    assert rig.weigh_pack().pack_count == 1
+    assert rig.service.tick().printer_error is None
+
+
+def test_restart_in_unprinted_state_still_blocks_packing(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(1)
+    carton = rig.service.close_partial()
+
+    restarted = rig.build_service()
+    rig.service = restarted
+    state = rig.weigh_packs(1)
+
+    assert state.pack_count == 0
+    assert state.message == f"Print the label for {carton.code} first"
+    assert state.carton_code == carton.code
+    assert rig.store.current_open_carton() is None
+
+
+def test_oldest_unprinted_carton_is_reprinted_first(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(1)
+    first = rig.service.close_partial()
+    second = rig.store.open_carton("ITEM-1", 1000, 20, 10)
+    rig.store.add_pack(second.id, 1000)
+    rig.store.close_carton(second.id, is_partial=True)
+    rig.service = rig.build_service()
+    rig.printer.is_broken = False
+
+    assert rig.service.tick().carton_code == first.code
+    rig.service.reprint_last()
+    assert first.code in rig.printer.sent[0].decode("ascii")
+    assert rig.service.tick().printer_error == f"Label not printed for {second.code}"
+    assert rig.weigh_packs(1).pack_count == 0
+
+    rig.service.reprint_last()
+    assert second.code in rig.printer.sent[1].decode("ascii")
+    assert rig.service.tick().printer_error is None
+    assert rig.weigh_pack().pack_count == 1
+
+
+def test_pack_left_on_platform_during_reprint_must_be_removed(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.weigh_packs(1)
     rig.service.close_partial()
-
-    state = rig.weigh_packs(1)
-
-    assert state.pack_count == 1
-    assert state.printer_error is not None
+    rig.scale.set_weight(1000)
+    rig.service.tick()
     rig.printer.is_broken = False
     rig.service.reprint_last()
-    assert rig.service.tick().printer_error is None
+
+    rig.service.tick()
+    rig.clock.advance(5)
+
+    assert rig.service.tick().pack_count == 0
 
 
 def test_failed_add_pack_rebuilds_counter_from_store(rig, monkeypatch):

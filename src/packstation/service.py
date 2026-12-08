@@ -96,18 +96,31 @@ class StationService:
         self._lock = threading.RLock()
         self._open = store.current_open_carton()
         self._last_closed = store.last_closed_carton()
-        self._printer_error = self._unprinted_error(self._last_closed)
+        self._printer_error: str | None = None
+        self._pending = store.oldest_unprinted_carton()
         self._counter: PackCounter | None = None
         self._counter_key: tuple | None = None
         self._last_weight: int | None = None
         self._reset_weight: tuple[int | None] | None = None
         self._last_state: StationState | None = None
 
-    @staticmethod
-    def _unprinted_error(carton: CartonRecord | None) -> str | None:
-        if carton is None or carton.printed_at is not None:
+    def _unprinted_error(self) -> str | None:
+        if self._pending is None:
             return None
-        return f"Label not printed for {carton.code}"
+        return f"Label not printed for {self._pending.code}"
+
+    def _refresh_pending(self) -> None:
+        """Track the oldest unprinted carton; weighing restarts clean once none remains."""
+        was_blocked = self._pending is not None
+        self._pending = self._store.oldest_unprinted_carton()
+        if was_blocked and self._pending is None:
+            self._reset_weight = (self._last_weight,)
+            self._counter_key = None
+
+    def _blocked_state(self, item_config: dict | None) -> StationState:
+        """Packs are refused until the oldest unprinted label has been printed."""
+        message = f"Print the label for {self._pending.code} first"
+        return self._state(self._idle_verdict(), item_config, message)
 
     def tick(self) -> StationState:
         """One polling step; a failing step yields an error state instead of raising."""
@@ -122,6 +135,8 @@ class StationService:
         reading = self._scale.read()
         self._last_weight = reading.weight_g if reading else None
         item_config = self._store.get_item_config()
+        if self._pending is not None:
+            return self._blocked_state(item_config)
         counter = self._counter_for(item_config)
         if counter is None:
             return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
@@ -158,6 +173,7 @@ class StationService:
             self._finish_open_carton()
             self._last_closed = closed
             self._print_label(closed)
+            self._refresh_pending()
             return self._last_closed
 
     def close_partial(self) -> CartonRecord:
@@ -175,9 +191,10 @@ class StationService:
         """Print the last closed carton again with the same code and log the reprint."""
         with self._lock:
             self._last_closed = self._last_closed or self._store.last_closed_carton()
-            if self._last_closed is None:
+            target = self._pending or self._last_closed
+            if target is None:
                 raise ValueError("No closed carton to reprint")
-            self._print_label(self._last_closed)
+            self._print_label(target)
             if self._printer_error is not None:
                 raise PrinterError(self._printer_error)
 
@@ -281,6 +298,7 @@ class StationService:
         else:
             self._store.mark_reprinted(carton.id)
         self._last_closed = self._store.last_closed_carton()
+        self._refresh_pending()
 
     def _render(self, carton: CartonRecord) -> bytes:
         item_config = self._store.get_item_config() or {}
@@ -302,7 +320,7 @@ class StationService:
     def _state(
         self, verdict: Verdict, item_config: dict | None, message: str | None = None
     ) -> StationState:
-        shown = self._open or self._last_closed
+        shown = self._open or self._pending or self._last_closed
         values = self._carton_values(self._open) if self._open else self._config_values(item_config)
         target_g, tolerance_g, packs_per_carton = values or (None, None, 0)
         return StationState(
@@ -320,6 +338,6 @@ class StationService:
             sync_pending=len(self._store.unsynced_cartons()),
             sync_failed=len(self._store.failed_cartons()),
             is_online=self._online_probe(),
-            printer_error=self._printer_error,
+            printer_error=self._printer_error or self._unprinted_error(),
             message=message,
         )

@@ -221,3 +221,18 @@ def test_last_closed_carton_reports_print_state(tmp_path):
     assert store.last_closed_carton().printed_at is None
     store.mark_printed(second.id)
     assert store.last_closed_carton().printed_at is not None
+
+
+def test_oldest_unprinted_carton_skips_printed_and_open(tmp_path):
+    store = CartonStore(tmp_path / "old.db", station_code="S1")
+    assert store.oldest_unprinted_carton() is None
+    codes = []
+    for _ in range(3):
+        carton = store.open_carton("ITEM", 1000, 10, 2)
+        store.add_pack(carton.id, 1000)
+        store.close_carton(carton.id, is_partial=True)
+        codes.append((carton.id, carton.code))
+    store.open_carton("ITEM", 1000, 10, 2)
+    store.mark_printed(codes[0][0])
+
+    assert store.oldest_unprinted_carton().code == codes[1][1]
