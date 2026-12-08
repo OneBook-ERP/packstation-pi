@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from rig import FailingPrinter, Rig
+from rig import ITEM_CONFIG, FailingPrinter, Rig
 
 from packstation.ipc import IpcServer
 from packstation.printing.transport import PrinterError
@@ -547,3 +547,73 @@ def test_unstable_scale_never_completes_a_hold_and_is_not_a_scale_fault(rig):
     rig.service.tick()
     rig.clock.advance(1.1)
     assert rig.service.tick().verdict == "accepted"
+
+
+def test_label_names_the_item_the_carton_was_opened_with(rig):
+    rig.weigh_packs(2)
+    rig.store.save_item_config({**ITEM_CONFIG, "item": "ITEM-2", "item_name": "Plain Rice"})
+
+    carton = rig.service.close_partial()
+    rig.service.reprint_last()
+
+    assert carton.item == "ITEM-1"
+    assert all(b"Masala Peanuts" in label and b"Plain Rice" not in label
+               for label in rig.printer.sent)
+    assert len(rig.printer.sent) == 2
+
+
+def test_label_of_a_carton_without_a_name_snapshot_uses_its_item_code(rig):
+    carton = rig.store.open_carton("OLD-ITEM", 1000, 20, 1)
+    rig.store.add_pack(carton.id, 1000)
+    rig.store.close_carton(carton.id, is_partial=False)
+    service = rig.new_service()
+    service.tick()
+
+    service.reprint_last()
+
+    assert b"OLD-ITEM" in rig.printer.sent[-1]
+
+
+def populate_unsynced(store, count):
+    """Queue closed, printed, unsynced cartons with ten packs each, bypassing the store API."""
+    import sqlite3
+
+    path = store._connection.execute("PRAGMA database_list").fetchone()[2]
+    connection = sqlite3.connect(path)
+    for number in range(count):
+        carton_id = connection.execute(
+            "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton, status,"
+            " opened_at, closed_at, printed_at) VALUES (?, 'I', 1000, 20, 10, 'closed', 'now',"
+            " 'now', 'now')", (f"BULK-{number}",)).lastrowid
+        connection.executemany(
+            "INSERT INTO packs (carton_id, weight_g, weighed_at) VALUES (?, 1000, 'now')",
+            [(carton_id,)] * 10)
+    connection.commit()
+    connection.close()
+
+
+def test_the_tick_never_loads_whole_cartons_for_the_sync_counts(rig, monkeypatch):
+    def forbidden(*_arguments):
+        raise AssertionError("the tick must count, not load")
+
+    monkeypatch.setattr(rig.store, "unsynced_cartons", forbidden)
+    monkeypatch.setattr(rig.store, "failed_cartons", forbidden)
+
+    state = rig.service.tick()
+    assert (state.sync_pending, state.message) == (0, None)
+
+
+def test_tick_time_does_not_grow_with_the_offline_backlog(rig):
+    import time
+
+    def tick_seconds():
+        started = time.perf_counter()
+        for _ in range(5):
+            rig.service.tick()
+        return (time.perf_counter() - started) / 5
+
+    small = tick_seconds()
+    populate_unsynced(rig.store, 2000)
+    assert rig.service.tick().sync_pending == 2000
+
+    assert tick_seconds() < max(5 * small, 0.02)

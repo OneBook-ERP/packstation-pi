@@ -446,3 +446,13 @@ def test_last_attempt_succeeded_is_none_then_follows_outcome(erp, store, tmp_pat
     erp.config_status = 500
     assert worker.pull_config() is None
     assert worker.last_attempt_succeeded is False
+
+
+def test_payload_carries_the_item_name_snapshot(erp, store, tmp_path):
+    carton = store.open_carton("ITEM", 1000, 5, 1, item_name="Round 500ML T/T")
+    store.add_pack(carton.id, 1000)
+    closed = store.close_carton(carton.id, is_partial=False)
+
+    from packstation.sync import carton_payload
+
+    assert carton_payload(closed, make_config(tmp_path, erp.url))["item_name"] == "Round 500ML T/T"

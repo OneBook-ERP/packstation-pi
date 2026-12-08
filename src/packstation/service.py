@@ -310,6 +310,7 @@ class StationService:
                 item_config["target_g"],
                 item_config["tolerance_g"],
                 item_config["packs_per_carton"],
+                item_config["item_name"],
             )
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
@@ -329,10 +330,9 @@ class StationService:
         self._refresh_pending()
 
     def _render(self, carton: CartonRecord) -> bytes:
-        item_config = self._store.get_item_config() or {}
         content = LabelContent(
             carton_code=carton.code,
-            item_name=item_config.get("item_name", carton.item),
+            item_name=carton.item_name or carton.item,
             pack_count=len(carton.packs),
             total_weight_g=round(sum(pack.weight_g for pack in carton.packs)),
             closed_at=datetime.fromisoformat(carton.closed_at),
@@ -363,8 +363,8 @@ class StationService:
             target_g=target_g,
             tolerance_g=tolerance_g,
             is_carton_closed=self._is_closed_screen(),
-            sync_pending=len(self._store.unsynced_cartons()),
-            sync_failed=len(self._store.failed_cartons()),
+            sync_pending=self._store.count_unsynced(),
+            sync_failed=self._store.count_failed(),
             is_online=self._online_probe(),
             printer_error=self._printer_error or self._unprinted_error(),
             message=message,

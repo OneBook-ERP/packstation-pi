@@ -44,7 +44,20 @@ CREATE TABLE IF NOT EXISTS item_config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+ADDED_COLUMNS = (
+    ("sync_failed_status", "INTEGER"),
+    ("sync_failed_body", "TEXT"),
+    ("item_name", "TEXT"),
+    ("label_skipped_reason", "TEXT"),
+    ("label_skipped_at", "TEXT"),
+)
+PACKS_INDEX = "CREATE INDEX IF NOT EXISTS packs_by_carton ON packs (carton_id)"
+UNSYNCED_FILTER = "status = 'closed' AND synced = 0 AND sync_failed_status IS NULL"
 
 
 @dataclass(frozen=True)
@@ -74,6 +87,9 @@ class CartonRecord:
     reprint_count: int
     packs: list[PackRecord] = field(default_factory=list)
     printed_at: str | None = None
+    item_name: str | None = None
+    label_skipped_reason: str | None = None
+    label_skipped_at: str | None = None
 
 
 def utc_now() -> datetime:
@@ -98,10 +114,15 @@ class CartonStore:
         self._connection.execute("PRAGMA synchronous=FULL")
         with self._connection:
             self._connection.executescript(SCHEMA)
-            self._add_missing_sync_failure_columns()
+            self._upgrade_schema()
 
     def open_carton(
-        self, item: str, target_g: float, tolerance_g: float, packs_per_carton: int
+        self,
+        item: str,
+        target_g: float,
+        tolerance_g: float,
+        packs_per_carton: int,
+        item_name: str | None = None,
     ) -> CartonRecord:
         """Start a new carton with a fresh code; only one may be open."""
         with self._lock, self._connection:
@@ -109,9 +130,9 @@ class CartonStore:
                 raise ValueError("A carton is already open")
             cursor = self._connection.execute(
                 "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton,"
-                " opened_at) VALUES (?, ?, ?, ?, ?, ?)",
+                " opened_at, item_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (generate_carton_code(self._station_code), item, target_g, tolerance_g,
-                 packs_per_carton, self._timestamp()),
+                 packs_per_carton, self._timestamp(), item_name),
             )
             return self._load(cursor.lastrowid)
 
@@ -179,6 +200,16 @@ class CartonStore:
                 (self._timestamp(), carton_id),
             )
 
+    def skip_label(self, carton_id: int, reason: str) -> None:
+        """Count a carton as printed because a supervisor handled the label by hand."""
+        with self._lock, self._connection:
+            now = self._timestamp()
+            self._connection.execute(
+                "UPDATE cartons SET printed_at = ?, label_skipped_reason = ?,"
+                " label_skipped_at = ? WHERE id = ?",
+                (now, reason, now, carton_id),
+            )
+
     def mark_reprinted(self, carton_id: int) -> int:
         """Log a reprint of the same code and return the new reprint count."""
         with self._lock, self._connection:
@@ -196,10 +227,21 @@ class CartonStore:
         """Closed cartons not yet confirmed by the ERP, oldest first."""
         with self._lock:
             rows = self._connection.execute(
-                "SELECT id FROM cartons WHERE status = 'closed' AND synced = 0"
-                " AND sync_failed_status IS NULL ORDER BY id"
+                f"SELECT id FROM cartons WHERE {UNSYNCED_FILTER} ORDER BY id"
             ).fetchall()
             return [self._load(row["id"]) for row in rows]
+
+    def count_unsynced(self) -> int:
+        """How many closed cartons still wait for the ERP, without loading them."""
+        with self._lock:
+            sql = f"SELECT COUNT(*) FROM cartons WHERE {UNSYNCED_FILTER}"
+            return self._connection.execute(sql).fetchone()[0]
+
+    def count_failed(self) -> int:
+        """How many cartons the ERP rejected, without loading them."""
+        with self._lock:
+            sql = "SELECT COUNT(*) FROM cartons WHERE sync_failed_status IS NOT NULL"
+            return self._connection.execute(sql).fetchone()[0]
 
     def mark_synced(self, code: str) -> None:
         with self._lock, self._connection:
@@ -250,12 +292,29 @@ class CartonStore:
             return None
         return {name: json.loads(stored[name]) for name in ITEM_CONFIG_FIELDS}
 
-    def _add_missing_sync_failure_columns(self) -> None:
-        """Migrate databases created before sync quarantine existed."""
+    def get_metadata(self, key: str) -> str | None:
+        """A station-level setting such as the printer mode, or None when never set."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value FROM metadata WHERE key = ?", (key,)
+            ).fetchone()
+        return row["value"] if row else None
+
+    def set_metadata(self, key: str, value: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO metadata (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def _upgrade_schema(self) -> None:
+        """Additive migration: add whatever an older database lacks, then the indexes."""
         existing = {row["name"] for row in self._connection.execute("PRAGMA table_info(cartons)")}
-        for name, kind in (("sync_failed_status", "INTEGER"), ("sync_failed_body", "TEXT")):
+        for name, kind in ADDED_COLUMNS:
             if name not in existing:
                 self._connection.execute(f"ALTER TABLE cartons ADD COLUMN {name} {kind}")
+        self._connection.execute(PACKS_INDEX)
 
     def _check_can_close(self, carton: CartonRecord, is_partial: bool) -> None:
         if carton.status != "open":
@@ -289,5 +348,8 @@ class CartonStore:
             reprint_count=row["reprint_count"],
             packs=[PackRecord(pack["weight_g"], pack["weighed_at"]) for pack in pack_rows],
             printed_at=row["printed_at"],
+            item_name=row["item_name"],
+            label_skipped_reason=row["label_skipped_reason"],
+            label_skipped_at=row["label_skipped_at"],
         )
 

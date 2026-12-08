@@ -236,3 +236,92 @@ def test_oldest_unprinted_carton_skips_printed_and_open(tmp_path):
     store.mark_printed(codes[0][0])
 
     assert store.oldest_unprinted_carton().code == codes[1][1]
+
+
+PRE_WAVE_SCHEMA = """
+CREATE TABLE cartons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE, item TEXT NOT NULL,
+    target_g REAL NOT NULL, tolerance_g REAL NOT NULL, packs_per_carton INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open', is_partial INTEGER NOT NULL DEFAULT 0,
+    opened_at TEXT NOT NULL, closed_at TEXT, printed_at TEXT,
+    reprint_count INTEGER NOT NULL DEFAULT 0, synced INTEGER NOT NULL DEFAULT 0,
+    sync_failed_status INTEGER, sync_failed_body TEXT);
+CREATE TABLE packs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, carton_id INTEGER NOT NULL REFERENCES cartons(id),
+    weight_g REAL NOT NULL, weighed_at TEXT NOT NULL);
+CREATE TABLE reprints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, carton_id INTEGER NOT NULL REFERENCES cartons(id),
+    reprinted_at TEXT NOT NULL);
+CREATE TABLE item_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton, status, opened_at,
+    closed_at) VALUES ('OLD-1', 'RICE', 500, 5, 1, 'closed', 'now', 'now');
+INSERT INTO packs (carton_id, weight_g, weighed_at) VALUES (1, 500, 'now');
+INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton, status, opened_at)
+    VALUES ('OLD-2', 'RICE', 500, 5, 2, 'open', 'now');
+"""
+
+
+@pytest.fixture
+def pre_wave_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "pre-wave.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(PRE_WAVE_SCHEMA)
+    connection.commit()
+    connection.close()
+    return path
+
+
+def test_pre_wave_database_is_upgraded_in_place(pre_wave_database):
+    store = CartonStore(pre_wave_database, station_code="S1")
+
+    old = store.current_open_carton()
+    assert (old.code, old.item_name, old.label_skipped_reason) == ("OLD-2", None, None)
+    assert [carton.code for carton in store.unsynced_cartons()] == ["OLD-1"]
+    assert store.count_unsynced() == 1
+    indexes = {row[1] for row in store._connection.execute("PRAGMA index_list(packs)")}
+    assert "packs_by_carton" in indexes
+    CartonStore(pre_wave_database, station_code="S1")
+    store._connection.close()
+
+
+def test_item_name_is_snapshotted_when_the_carton_opens(store):
+    carton = store.open_carton("ITEM-1", 500, 5, 2, item_name="Round 500ML T/T")
+
+    assert carton.item_name == "Round 500ML T/T"
+    assert store.current_open_carton().item_name == "Round 500ML T/T"
+
+
+def test_counts_match_the_lists_without_loading_cartons(store):
+    for _ in range(3):
+        carton = open_carton(store, packs_per_carton=1)
+        fill(store, carton, 1)
+        store.close_carton(carton.id, is_partial=False)
+    first, second, _third = store.unsynced_cartons()
+    store.mark_synced(first.code)
+    store.mark_sync_failed(second.code, 400, "bad")
+
+    assert (store.count_unsynced(), store.count_failed()) == (1, 1)
+    assert store.count_unsynced() == len(store.unsynced_cartons())
+    assert store.count_failed() == len(store.failed_cartons())
+
+
+def test_skipping_a_label_records_the_reason_and_counts_as_printed(store):
+    carton = open_carton(store, packs_per_carton=1)
+    fill(store, carton, 1)
+    closed = store.close_carton(carton.id, is_partial=False)
+
+    store.skip_label(closed.id, "printer broken, label written by hand")
+
+    skipped = store.last_closed_carton()
+    assert skipped.printed_at is not None
+    assert skipped.label_skipped_reason == "printer broken, label written by hand"
+    assert skipped.label_skipped_at is not None
+    assert store.oldest_unprinted_carton() is None
+
+
+def test_metadata_round_trips(store):
+    assert store.get_metadata("printer_mode") is None
+    store.set_metadata("printer_mode", "real")
+    assert store.get_metadata("printer_mode") == "real"

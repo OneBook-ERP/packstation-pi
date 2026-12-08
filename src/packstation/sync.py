@@ -189,6 +189,7 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "carton_code": carton.code,
         "station_code": config.station_code,
         "item": carton.item,
+        "item_name": carton.item_name or carton.item,
         "pack_count": len(carton.packs),
         "total_weight_grams": sum(weights),
         "target_weight_grams": round(carton.target_g),
