@@ -30,6 +30,11 @@ class StationClient(QObject):
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._connect)
 
+    @property
+    def retry_delay_ms(self) -> int:
+        """Delay of the most recently scheduled reconnect attempt."""
+        return self._retry_timer.interval()
+
     def start(self) -> None:
         """Connect now and keep reconnecting until stopped."""
         self._is_stopped = False
@@ -56,12 +61,11 @@ class StationClient(QObject):
         self.connection_changed.emit(True)
 
     def _on_lost(self, *_unused) -> None:
+        if not self._is_stopped and not self._retry_timer.isActive():
+            index = min(self._failed_attempts, len(self._retry_delays_ms) - 1)
+            self._failed_attempts += 1
+            self._retry_timer.start(self._retry_delays_ms[index])
         self.connection_changed.emit(False)
-        if self._is_stopped or self._retry_timer.isActive():
-            return
-        index = min(self._failed_attempts, len(self._retry_delays_ms) - 1)
-        self._failed_attempts += 1
-        self._retry_timer.start(self._retry_delays_ms[index])
 
     def _read_lines(self) -> None:
         while self._socket.canReadLine():

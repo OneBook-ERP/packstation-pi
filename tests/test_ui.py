@@ -179,11 +179,103 @@ def test_close_early_disabled_when_carton_full(window, client):
 def test_closed_carton_shows_code_and_reprint(window, client):
     show(client, is_carton_closed=True, carton_code="CTN-ABC123")
 
-    assert window.background == theme.BLUE
+    assert window.background == theme.CLOSED
     assert "CTN-ABC123" in window.status_label.text()
+    assert "Remove the last pack, then start the next carton" in window.status_label.text()
     assert window.reprint_button.isVisible()
     window.reprint_button.click()
     assert client.commands == ["reprint"]
+
+
+def test_scale_fault_wins_over_closed_carton(window, client):
+    show(
+        client,
+        verdict="scale_unavailable",
+        weight_g=None,
+        is_carton_closed=True,
+        carton_code="CTN-1",
+        message="Serial port lost",
+    )
+
+    assert window.background == theme.SCALE_FAULT
+    assert window.status_label.text() == "Scale not connected - Serial port lost"
+    assert window.reprint_button.isEnabled()
+    assert "off until the scale" in window.range_label.text()
+
+
+def test_printer_error_shown_while_packing_with_reprint(window, client):
+    show(client, verdict="too_light", delta_g=350, pack_count=2, printer_error="Out of paper")
+
+    assert "Out of paper" in window.status_label.text()
+    assert window.reprint_button.isVisible()
+
+
+def test_double_tap_on_reprint_sends_one_command(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+    window.reprint_button.click()
+    window.reprint_button.click()
+
+    assert client.commands == ["reprint"]
+    assert not window.reprint_button.isEnabled()
+
+
+def test_tap_after_confirming_void_does_not_reopen_confirmation(window, client):
+    show(client, pack_count=4)
+    window.void_button.click()
+    window.confirm_button.click()
+    window.void_button.click()
+
+    assert client.commands == ["void"]
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_buttons_return_after_state_push_and_delay(window, client, qtbot):
+    window.busy_milliseconds = 30
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+    window.reprint_button.click()
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+    assert not window.reprint_button.isEnabled()
+    qtbot.waitUntil(window.reprint_button.isEnabled, timeout=2000)
+    window.reprint_button.click()
+
+    assert client.commands == ["reprint", "reprint"]
+
+
+def test_buttons_wait_for_state_even_after_delay(window, client, qtbot):
+    window.busy_milliseconds = 20
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+    window.reprint_button.click()
+    qtbot.wait(80)
+    assert not window.reprint_button.isEnabled()
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+
+    assert window.reprint_button.isEnabled()
+
+
+def test_failure_notice_survives_state_push_then_expires(window, client, qtbot):
+    window.notice_milliseconds = 60
+    show(client)
+    client.command_failed.emit("Printer offline")
+    show(client)
+    assert "Printer offline" in window.notice_label.text()
+    qtbot.waitUntil(lambda: window.notice_label.text() == "", timeout=2000)
+
+
+def test_stale_state_dismisses_confirmation_with_notice(window, client):
+    show(client, pack_count=4)
+    window.void_button.click()
+    show(client, pack_count=0, is_carton_closed=True, carton_code="CTN-1")
+
+    assert not window.confirmation_overlay.isVisible()
+    assert "no longer available" in window.notice_label.text()
+
+
+def test_open_confirmation_shows_updated_count(window, client):
+    show(client, pack_count=4)
+    window.close_early_button.click()
+    show(client, pack_count=5)
+
+    assert "5 of 10" in window.confirmation_text.text()
 
 
 def test_reprint_hidden_while_packing(window, client):
@@ -324,6 +416,42 @@ def test_client_reconnects_after_server_restart(qtbot):
             second.stop()
     finally:
         client.stop()
+
+
+def test_client_assembles_line_split_across_reads(qtbot):
+    path = socket_directory() / "s.sock"
+    line = replace(BASE_STATE, pack_count=8).to_json().encode() + b"\n"
+    local_server = QLocalServer()
+    connections = []
+    local_server.newConnection.connect(
+        lambda: connections.append(local_server.nextPendingConnection())
+    )
+    local_server.listen(str(path))
+    client = StationClient(path, retry_delays_ms=(20,))
+    try:
+        client.start()
+        qtbot.waitUntil(lambda: bool(connections), timeout=3000)
+        connections[0].write(line[:30])
+        connections[0].flush()
+        qtbot.wait(50)
+        with qtbot.waitSignal(client.state_received, timeout=3000) as received:
+            connections[0].write(line[30:])
+        assert received.args[0].pack_count == 8
+    finally:
+        client.stop()
+        local_server.close()
+
+
+def test_client_backoff_grows_to_the_cap(qtbot):
+    client = StationClient(socket_directory() / "s.sock", retry_delays_ms=(10, 20, 40))
+    delays = []
+    client.connection_changed.connect(lambda _connected: delays.append(client.retry_delay_ms))
+    client.start()
+    qtbot.waitUntil(lambda: len(delays) >= 6, timeout=3000)
+    client.stop()
+
+    assert delays[:3] == [10, 20, 40]
+    assert max(delays) == 40
 
 
 def test_client_retries_while_server_is_absent_and_ignores_bad_lines(qtbot):

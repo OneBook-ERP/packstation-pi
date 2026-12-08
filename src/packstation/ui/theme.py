@@ -3,6 +3,7 @@ RED = "#d64545"
 AMBER = "#e0a21b"
 BLUE = "#2b6cb0"
 GREY = "#2d3138"
+CLOSED = "#1f8a8a"
 SCALE_FAULT = "#5a3d42"
 
 TOUCH_HEIGHT = 56
