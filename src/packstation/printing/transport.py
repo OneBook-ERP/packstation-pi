@@ -1,6 +1,8 @@
 import os
 import select
+import socket
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 import serial
@@ -71,6 +73,49 @@ class SerialPrinter:
                 connection.flush()
         except (serial.SerialException, OSError) as error:
             raise PrinterError(f"Cannot write to printer port {self.port}: {error}") from error
+
+
+RFCOMM_CHANNEL = 1
+
+
+def rfcomm_socket() -> socket.socket:
+    """A Bluetooth serial (RFCOMM) socket; plain sockets, so no rfcomm bind and no sudo."""
+    family = getattr(socket, "AF_BLUETOOTH", None)
+    if family is None:
+        raise OSError("Bluetooth sockets are not available on this system")
+    return socket.socket(family, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+
+
+class BluetoothPrinter:
+    """Sends the label over a Bluetooth serial connection to a paired printer."""
+
+    def __init__(
+        self,
+        address: str,
+        channel: int = RFCOMM_CHANNEL,
+        timeout_seconds: float = 5.0,
+        socket_factory: Callable[[], socket.socket] = rfcomm_socket,
+    ):
+        self.address = address
+        self.channel = channel
+        self.timeout_seconds = timeout_seconds
+        self._socket_factory = socket_factory
+
+    def send(self, data: bytes) -> None:
+        try:
+            with self._socket_factory() as connection:
+                connection.settimeout(self.timeout_seconds)
+                connection.connect((self.address, self.channel))
+                connection.sendall(data)
+        except OSError as error:
+            raise PrinterError(f"Cannot send to Bluetooth printer {self.address}: {error}") from error
+
+
+class UnconfiguredPrinter:
+    """Stands in until a printer is chosen in the Devices dialog."""
+
+    def send(self, data: bytes) -> None:
+        raise PrinterError("No printer chosen - open Devices to connect one")
 
 
 class SimulatedPrinter:

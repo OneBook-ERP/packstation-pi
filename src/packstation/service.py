@@ -15,11 +15,27 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 
 from packstation.config import StationConfig
+from packstation.devices import (
+    KINDS,
+    PRINTER,
+    SCALE,
+    SCAN_SECONDS,
+    DeviceChoice,
+    DeviceSetup,
+    describe,
+    list_ports,
+    make_test_label,
+    printer_status,
+    save_choice,
+    scale_status,
+    validate_choice,
+)
 from packstation.printing.label import LabelContent
-from packstation.printing.transport import PrinterError, PrinterTransport
+from packstation.printing.transport import PrinterError, PrinterTransport, SimulatedPrinter
 from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
+from packstation.scale.simulated import SimulatedScale
 from packstation.store import CartonRecord, CartonStore, complete_item_config
 from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict
 
@@ -30,6 +46,8 @@ SKIP_REASON_LIMIT = 200
 SWITCH_REFUSED_MESSAGE = "Finish the open carton first"
 SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
 SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
+DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"})
+NO_SCALE_READING = "No reading from the scale"
 CounterFactory = Callable[[float, float, int], PackCounter]
 
 
@@ -63,6 +81,9 @@ class StationState:
     active_item is the item new cartons are opened with. item_switch_blocked says why a switch
     is not possible now (a carton is open or a label is waiting), None when it is.
     item_notice says why the station changed the active item on its own.
+
+    devices holds one status per device (scale, printer): kind, port, state (connected,
+    searching, not_found, error or simulated) and the reason when it is not connected.
     """
 
     verdict: str
@@ -92,6 +113,7 @@ class StationState:
     active_item: str = ""
     item_switch_blocked: str | None = None
     item_notice: str | None = None
+    devices: list[dict] = field(default_factory=list)
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -121,6 +143,7 @@ class StationService:
         online_probe: Callable[[], bool] = lambda: False,
         config_refresher: Callable[[], bool] | None = None,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        devices: DeviceSetup | None = None,
     ):
         self._config = config
         self._scale = scale
@@ -147,6 +170,10 @@ class StationService:
         self._closed_platform_loaded: bool | None = None if self._last_closed is None else True
         self._items: list[dict] = []
         self._item_notice = store.get_item_notice()
+        self._devices = devices or default_device_setup(scale, printer)
+        self._allow_simulation = options.allow_simulation
+        self._printer_fault: str | None = None
+        self._printer_ok: bool | None = None
 
     def _unprinted_error(self) -> str | None:
         if self._pending is None or self._is_printing:
@@ -364,12 +391,22 @@ class StationService:
         return None
 
     def handle_command(self, request: dict) -> dict:
-        """Run one interface command and return the reply line."""
+        """Run one interface command and return the reply line.
+
+        Replies to device commands name the command (and device), so the Devices dialog can
+        tell them apart; those commands are answered out of order by the socket server.
+        """
+        name = request.get("cmd")
+        echo = {}
+        if name in DEVICE_COMMANDS:
+            echo = {"cmd": name}
+            if "device" in request:
+                echo["device"] = request["device"]
         try:
-            extra = self._dispatch(request.get("cmd"), request)
+            extra = self._dispatch(name, request)
         except (ValueError, PrinterError) as error:
-            return {"ok": False, "error": str(error)}
-        return {"ok": True, **(extra or {})}
+            return {"ok": False, "error": str(error), **echo}
+        return {"ok": True, **echo, **(extra or {})}
 
     def retry_failed(self) -> dict:
         """Return every quarantined carton to the sync queue."""
@@ -411,10 +448,186 @@ class StationService:
         if name == "select_item":
             self.select_item(request.get("item"))
             return None
-        if name == "sim_weight" and self._options.allow_simulation:
+        if name == "devices":
+            return self.device_overview()
+        if name == "test_device":
+            return self.test_device(request.get("device"))
+        if name == "set_device":
+            return self.set_device(request.get("device"), request.get("kind"), request.get("port"))
+        if name == "scan_devices":
+            return self.scan_devices(request.get("bluetooth", True))
+        if name == "sim_weight" and self._allow_simulation:
             self._scale.set_weight(int(request["grams"]))
             return None
         raise ValueError(f"Unknown command: {name}")
+
+    # --- devices -------------------------------------------------------------------------------
+
+    def device_overview(self) -> dict:
+        """Status of both devices, the ports that could be chosen and whether Bluetooth works."""
+        with self._lock:
+            statuses = self._device_statuses()
+        bluetooth = self._devices.bluetooth
+        problem = (
+            {"reason": "Bluetooth is not set up for this station", "command": None}
+            if bluetooth is None
+            else bluetooth.problem()
+        )
+        return {
+            "devices": statuses,
+            "ports": self._devices.list_ports(),
+            "bluetooth": {
+                "available": problem is None,
+                "reason": problem["reason"] if problem else None,
+                "command": problem["command"] if problem else None,
+            },
+            "kinds": {device: list(kinds) for device, kinds in KINDS.items()},
+        }
+
+    def scan_devices(self, with_bluetooth: bool = True) -> dict:
+        """Ports, and named Bluetooth devices nearby; nothing is paired by a scan."""
+        result = {"ports": self._devices.list_ports(), "bluetooth": [],
+                  "bluetooth_error": None, "bluetooth_command": None}
+        if not with_bluetooth:
+            return result
+        bluetooth = self._devices.bluetooth
+        problem = (
+            {"reason": "Bluetooth is not set up for this station", "command": None}
+            if bluetooth is None
+            else bluetooth.problem()
+        )
+        if problem:
+            result["bluetooth_error"] = problem["reason"]
+            result["bluetooth_command"] = problem["command"]
+            return result
+        try:
+            result["bluetooth"] = bluetooth.scan(SCAN_SECONDS)
+        except ValueError as error:
+            result["bluetooth_error"] = str(error)
+        return result
+
+    def test_device(self, device: str | None) -> dict:
+        """Scale: the reading now. Printer: a test label through the real label path."""
+        if device == SCALE:
+            with self._lock:
+                reading = self._scale.read()
+            if reading is None:
+                raise ValueError(NO_SCALE_READING)
+            return {"device": SCALE, "weight_g": reading.weight_g, "is_stable": reading.is_stable}
+        if device == PRINTER:
+            self.print_test_label()
+            return {"device": PRINTER, "printed": True}
+        raise ValueError(f"Unknown device: {device}")
+
+    def print_test_label(self) -> None:
+        """Print a label marked TEST; it is not a carton, so nothing is stored or counted.
+
+        It goes through the same renderer, label size and printer transport as a carton label,
+        and is refused while a carton label waits or another label is printing.
+        """
+        with self._lock:
+            if self._pending is not None:
+                raise ValueError(f"Print the label for {self._pending.code} first")
+            if not self._print_lock.acquire(blocking=False):
+                raise ValueError(PRINTER_BUSY_MESSAGE)
+            self._is_printing = True
+            try:
+                content = make_test_label(
+                    self._config.station_code, self._wall_clock().astimezone()
+                )
+                data = self._render_content(content)
+            except Exception:
+                self._end_print()
+                raise
+        try:
+            error = self._send_label(data)
+        finally:
+            self._end_print()
+        with self._lock:
+            self._note_printer_result(error)
+        if error is not None:
+            raise PrinterError(error)
+        LOGGER.info("Test label printed on %s", describe(self._devices.printer))
+
+    def set_device(self, device: object, kind: object, port: object) -> dict:
+        """Check, save and apply a device choice; the station keeps running throughout.
+
+        The choice is written to the config file first (atomically), then the new transport
+        replaces the old one. A scale of another kind waits for the open carton; a change
+        between a real and a simulated printer waits for unprinted labels (as at start-up).
+        A Bluetooth address is paired first (only that device).
+        """
+        choice = validate_choice(device, kind, port)
+        setup = self._devices
+        if setup.config_path is None or setup.build_scale is None or setup.build_printer is None:
+            raise ValueError("Device changes need the station config file")
+        with self._lock:
+            self._check_device_change(device, choice)
+        if choice.is_address and setup.bluetooth is not None:
+            setup.bluetooth.pair(choice.port)
+        built = setup.build_scale(choice) if device == SCALE else setup.build_printer(choice)
+        try:
+            with self._lock:
+                self._check_device_change(device, choice)
+                try:
+                    save_choice(setup.config_path, device, choice)
+                except (OSError, ValueError) as error:
+                    raise ValueError(f"Could not save the device setting: {error}") from error
+                replaced = self._apply_device(device, choice, built)
+        except Exception:
+            _close(built)
+            raise
+        _close(replaced)
+        LOGGER.info("%s set to %s", device.capitalize(), describe(choice))
+        return {"device": device, "kind": choice.kind, "port": choice.port}
+
+    def _check_device_change(self, device: str, choice: DeviceChoice) -> None:
+        if device == SCALE:
+            if choice.kind != self._devices.scale.kind and self._open is not None:
+                raise ValueError(SWITCH_REFUSED_MESSAGE)
+            return
+        if self._is_printing:
+            raise ValueError(PRINTER_BUSY_MESSAGE)
+        is_mode_change = choice.is_simulated != self._devices.printer.is_simulated
+        if is_mode_change and self._store.oldest_unprinted_carton() is not None:
+            mode = "simulated" if choice.is_simulated else "real"
+            raise ValueError(
+                f"Refusing to change to a {mode} printer: carton labels are still unprinted."
+                " Print or skip those labels first."
+            )
+
+    def _apply_device(self, device: str, choice: DeviceChoice, built: object) -> object:
+        """Swap in the new transport and return the old one."""
+        if device == SCALE:
+            replaced, self._scale = self._scale, built
+            self._devices.scale = choice
+            self._allow_simulation = choice.is_simulated
+            self._reset_weight = (EMPTY_BELOW_G,)
+            self._counter_key = None
+            return replaced
+        replaced, self._printer = self._printer, built
+        self._devices.printer = choice
+        self._printer_fault = None
+        self._printer_ok = None
+        self._store.set_metadata("printer_mode", "simulated" if choice.is_simulated else "real")
+        return replaced
+
+    def _note_printer_result(self, error: str | None) -> None:
+        self._printer_fault = error
+        self._printer_ok = error is None
+
+    def _device_statuses(self) -> list[dict]:
+        setup = self._devices
+        return [
+            scale_status(
+                setup.scale, self._last_weight, getattr(self._scale, "last_error", None),
+                exists=setup.exists,
+            ),
+            printer_status(
+                setup.printer, self._printer_fault, self._printer_ok,
+                exists=setup.exists, writable=setup.writable,
+            ),
+        ]
 
     def _require_open(self) -> CartonRecord:
         if self._open is None:
@@ -516,6 +729,7 @@ class StationService:
 
     def _record_print_result(self, carton: CartonRecord, error: str | None) -> None:
         self._printer_error = error
+        self._note_printer_result(error)
         if error is not None:
             return
         if carton.printed_at is None:
@@ -526,7 +740,14 @@ class StationService:
         self._refresh_pending()
 
     def _render(self, carton: CartonRecord) -> bytes:
-        content = LabelContent(
+        return self._render_content(self._label_content(carton))
+
+    def _render_content(self, content: LabelContent) -> bytes:
+        render = render_tspl if self._options.label_language == "tspl" else render_zpl
+        return render(content, self._config.label_size)
+
+    def _label_content(self, carton: CartonRecord) -> LabelContent:
+        return LabelContent(
             carton_code=carton.code,
             item_name=carton.item_name or carton.item,
             pack_count=len(carton.packs),
@@ -537,8 +758,6 @@ class StationService:
             items_per_pack=carton.items_per_pack,
             qty=carton.qty,
         )
-        render = render_tspl if self._options.label_language == "tspl" else render_zpl
-        return render(content, self._config.label_size)
 
     def _idle_verdict(self) -> Verdict:
         return Verdict(State.SCALE_UNAVAILABLE if self._last_weight is None else State.EMPTY)
@@ -581,6 +800,7 @@ class StationService:
             active_item=(item_config or {}).get("item", ""),
             item_switch_blocked=self._switch_blocked_reason(),
             item_notice=self._item_notice,
+            devices=self._device_statuses(),
         )
 
     def _shown_item_name(self, item_config: dict | None) -> str:
@@ -599,3 +819,31 @@ class StationService:
         if self._is_printing:
             return None
         return self._printer_error or self._unprinted_error()
+
+
+def default_device_setup(scale: Scale, printer: PrinterTransport) -> DeviceSetup:
+    """Device choices guessed from the transports when the service was given none (tests, tools).
+
+    Without a config file and builders, device changes are refused.
+    """
+    scale_choice = (
+        DeviceChoice("simulated")
+        if isinstance(scale, SimulatedScale)
+        else DeviceChoice("serial", getattr(scale, "_port", None))
+    )
+    printer_port = getattr(printer, "path", None) or getattr(printer, "port", None)
+    printer_choice = (
+        DeviceChoice("simulated")
+        if isinstance(printer, SimulatedPrinter)
+        else DeviceChoice("usb", printer_port)
+    )
+    return DeviceSetup(scale=scale_choice, printer=printer_choice, list_ports=list_ports)
+
+
+def _close(transport: object) -> None:
+    close = getattr(transport, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            LOGGER.exception("Closing the replaced device failed")

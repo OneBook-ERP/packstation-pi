@@ -119,6 +119,41 @@ needs a service started with `--simulate-scale` (or `--simulate`) and a socket p
 
 (this counts real packs into the live carton; point it at a throwaway service for a clean test).
 
+## Connecting the scale and the printer (Devices)
+
+Tap the scale or printer icon in the top bar (or "Connect device", shown when a real device is
+missing) to open Devices. Each row shows the state (Connected, Searching, Not found, Error,
+Simulated), the connection in use and the reason or the live reading, with three buttons:
+
+- Test: the scale shows its reading now; the printer prints a label marked
+  "*** TEST LABEL - NOT A CARTON ***" with the code TEST-NOT-A-CARTON. It goes through the same
+  renderer, label size and printer connection as a carton label, but is never stored, synced or
+  counted. It is refused while a carton label waits ("Print the label for <code> first").
+- Reconnect: opens the same connection again.
+- Change: Scale = USB serial (RS-232) | Bluetooth | Simulated; Printer = USB | Bluetooth |
+  Simulated. USB lists the ports found (`/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/serial/by-id/*`,
+  `/dev/usb/lp*`); Bluetooth scans for about 10 s and lists device names only; "Use this" pairs
+  only the device chosen (`bluetoothctl --agent NoInputNoOutput pair`, then `trust`) and talks to
+  it over RFCOMM channel 1 without `rfcomm bind`.
+
+The choice is applied at once (no restart) and saved in `config.json` as `scale_kind` /
+`printer_kind` plus `scale_port` / `printer_path` or `printer_port` (written atomically, mode
+kept). A saved kind wins over the installer's `--simulate` flags; delete the `*_kind` keys to go
+back to the flags. Refused: a scale of another kind while a carton is open, any printer change
+while a label prints, and a change between a real and a simulated printer while labels are
+unprinted. Ports must look like a serial, USB printer or Bluetooth device; anything else is
+refused. Over the socket: `{"cmd": "devices"}`, `{"cmd": "scan_devices"}`,
+`{"cmd": "test_device", "device": "scale"}`,
+`{"cmd": "set_device", "device": "printer", "kind": "usb", "port": "/dev/usb/lp0"}`.
+
+At start the operator app opens Devices by itself when a configured real device is missing; it
+never does in simulation. Bluetooth works for the `pi` user without sudo on Raspberry Pi OS
+(trixie). If it does not, the Bluetooth page shows the one-time command for the installer, for
+example `sudo apt-get install -y bluez`, `sudo rfkill unblock bluetooth && sudo systemctl enable
+--now bluetooth` or `sudo usermod -aG bluetooth pi` (then log in again). A device that needs a
+PIN cannot be paired from the screen: pair it once by hand with `bluetoothctl` (agent on,
+`pair <address>`, `trust <address>`), then choose it in Devices.
+
 ## Scale readings
 
 The service only accepts a pack while readings keep arriving and are marked stable for the whole

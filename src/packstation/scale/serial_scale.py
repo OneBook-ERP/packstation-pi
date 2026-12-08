@@ -1,10 +1,12 @@
 import logging
+import socket
 import threading
 import time
 from collections.abc import Callable
 
 import serial
 
+from packstation.printing.transport import RFCOMM_CHANNEL, rfcomm_socket
 from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS, ScaleReading
 
 LOGGER = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ class SerialScale:
         self._clock = clock
         self._next_parser_log_at = 0.0
         self._latest: tuple[ScaleReading, float] | None = None
+        self.last_error: str | None = None
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -57,8 +60,9 @@ class SerialScale:
         while not self._stopped.is_set():
             try:
                 self._read_lines()
-            except (serial.SerialException, OSError):
+            except (serial.SerialException, OSError) as error:
                 self._latest = None
+                self.last_error = str(error) or type(error).__name__
                 self._stopped.wait(RECONNECT_DELAY_SECONDS)
 
     def _read_lines(self) -> None:
@@ -75,6 +79,7 @@ class SerialScale:
             self._log_parser_failure(line, error)
             return
         if reading is not None:
+            self.last_error = None
             self._latest = (reading, self._clock())
 
     def _log_parser_failure(self, line: bytes, error: Exception) -> None:
@@ -89,3 +94,54 @@ class SerialScale:
             error,
             line[:LOGGED_LINE_LIMIT],
         )
+
+
+LINE_BUFFER_LIMIT = 4096
+
+
+class BluetoothScale(SerialScale):
+    """Scale on a Bluetooth serial (RFCOMM) connection to a paired device, read line by line."""
+
+    def __init__(
+        self,
+        address: str,
+        parser: Parser,
+        channel: int = RFCOMM_CHANNEL,
+        stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        socket_factory: Callable[[], socket.socket] = rfcomm_socket,
+    ) -> None:
+        self._address = address
+        self._channel = channel
+        self._socket_factory = socket_factory
+        super().__init__(address, 0, parser, stale_after_seconds, clock)
+
+    def _read_lines(self) -> None:
+        with self._socket_factory() as connection:
+            connection.settimeout(5)
+            connection.connect((self._address, self._channel))
+            connection.settimeout(0.2)
+            buffer = b""
+            while not self._stopped.is_set():
+                try:
+                    chunk = connection.recv(256)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    raise OSError("The Bluetooth scale closed the connection")
+                *lines, buffer = (buffer + chunk).split(b"\n")
+                buffer = buffer[-LINE_BUFFER_LIMIT:]
+                for line in lines:
+                    self._accept(line + b"\n")
+
+
+class UnconfiguredScale:
+    """Stands in until a scale port is chosen in the Devices dialog."""
+
+    last_error = "No port chosen"
+
+    def read(self) -> None:
+        return None
+
+    def close(self) -> None:
+        pass

@@ -1,6 +1,6 @@
 """Painted device status icons for the top bar; no icon font or image files needed."""
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
@@ -10,7 +10,9 @@ ICON_SIZE = (44, 34)
 
 
 class DeviceIcon(QWidget):
-    """A scale or printer drawn in white, or in the fault colour on a dark pill."""
+    """A scale or printer drawn in white, or in the fault colour on a dark pill; tap for Devices."""
+
+    clicked = Signal()
 
     def __init__(self, kind: str):
         super().__init__()
@@ -18,6 +20,13 @@ class DeviceIcon(QWidget):
         self.is_fault = False
         self.setFixedSize(*ICON_SIZE)
         self.setAccessibleName(kind)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
     def colour(self) -> str:
         return theme.ICON_FAULT if self.is_fault else theme.ICON_OK

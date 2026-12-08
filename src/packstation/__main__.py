@@ -9,15 +9,29 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from packstation.config import StationConfig
+from packstation.devices import (
+    BLUETOOTH,
+    KINDS,
+    PRINTER,
+    SCALE,
+    SIMULATED,
+    BluetoothControl,
+    DeviceChoice,
+    DeviceSetup,
+    is_serial_path,
+    validate_choice,
+)
 from packstation.ipc import IpcServer
 from packstation.printing.transport import (
+    BluetoothPrinter,
     PrinterTransport,
     RawDevicePrinter,
     SerialPrinter,
     SimulatedPrinter,
+    UnconfiguredPrinter,
 )
 from packstation.scale.base import Scale, ScaleReading
-from packstation.scale.serial_scale import SerialScale
+from packstation.scale.serial_scale import BluetoothScale, SerialScale, UnconfiguredScale
 from packstation.scale.simulated import SimulatedScale
 from packstation.service import RuntimeOptions, StationService
 from packstation.store import CartonStore
@@ -31,10 +45,12 @@ WEIGHT_PATTERN = re.compile(rb"(-?\d+(?:\.\d+)?)\s*(kg|g)\b", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class DeviceOptions:
+    scale_kind: str | None = None
     scale_port: str | None = None
     scale_baud: int = 9600
     printer_path: str | None = None
     printer_port: str | None = None
+    printer_kind: str | None = None
     label_language: str = "zpl"
     socket_path: str = DEFAULT_SOCKET_PATH
 
@@ -55,29 +71,81 @@ def parse_weight_line(line: bytes) -> ScaleReading | None:
     return ScaleReading(round(grams), b"US" not in line, time.monotonic())
 
 
-def build_scale(
-    options: DeviceOptions, simulate: bool, stale_after_seconds: float
-) -> Scale:
-    if simulate:
-        return SimulatedScale()
-    if not options.scale_port:
-        raise SystemExit("scale_port is required in the configuration file")
-    return SerialScale(
-        options.scale_port,
-        options.scale_baud,
-        parse_weight_line,
-        stale_after_seconds=stale_after_seconds,
+def resolve_devices(
+    options: DeviceOptions, simulate_scale: bool, simulate_printer: bool
+) -> tuple[DeviceChoice, DeviceChoice]:
+    """The scale and printer choices: a kind saved by the Devices dialog wins over the flags.
+
+    Without a saved kind the installer flags decide (simulated), else the configured port; a
+    Bluetooth address or /dev/rfcomm port means Bluetooth. A real device without a port starts
+    as "not found", so the Devices dialog can be used to choose one.
+    """
+    return (
+        _resolve(SCALE, options.scale_kind, simulate_scale, options.scale_port, "serial"),
+        _resolve(
+            PRINTER,
+            options.printer_kind,
+            simulate_printer,
+            options.printer_path or options.printer_port,
+            "usb",
+        ),
     )
 
 
-def build_printer(options: DeviceOptions, simulate: bool) -> PrinterTransport:
-    if simulate:
+def _resolve(
+    device: str, kind: str | None, simulate: bool, port: str | None, wired: str
+) -> DeviceChoice:
+    if kind is None:
+        if simulate:
+            return DeviceChoice(SIMULATED)
+        if not port:
+            return DeviceChoice(wired, None)
+        is_bluetooth = DeviceChoice(BLUETOOTH, port.upper()).is_address or port.startswith(
+            "/dev/rfcomm"
+        )
+        # A port written by hand before the Devices dialog existed is used as it is.
+        return DeviceChoice(BLUETOOTH if is_bluetooth else wired, port)
+    if kind in KINDS[device] and kind != SIMULATED and not port:
+        return DeviceChoice(kind, None)
+    try:
+        return validate_choice(device, kind, port)
+    except ValueError as error:
+        raise SystemExit(f"Invalid {device} setting in the configuration file: {error}") from error
+
+
+def build_scale_for(choice: DeviceChoice, baud: int, stale_after_seconds: float) -> Scale:
+    if choice.is_simulated:
+        return SimulatedScale()
+    if not choice.port:
+        return UnconfiguredScale()
+    if choice.is_address:
+        return BluetoothScale(choice.port, parse_weight_line, stale_after_seconds=stale_after_seconds)
+    return SerialScale(
+        choice.port, baud, parse_weight_line, stale_after_seconds=stale_after_seconds
+    )
+
+
+def build_printer_for(choice: DeviceChoice) -> PrinterTransport:
+    if choice.is_simulated:
         return SimulatedPrinter()
-    if options.printer_path:
-        return RawDevicePrinter(options.printer_path)
-    if options.printer_port:
-        return SerialPrinter(options.printer_port)
-    raise SystemExit("printer_path or printer_port is required in the configuration file")
+    if not choice.port:
+        return UnconfiguredPrinter()
+    if choice.is_address:
+        return BluetoothPrinter(choice.port)
+    if is_serial_path(choice.port):
+        return SerialPrinter(choice.port)
+    return RawDevicePrinter(choice.port)
+
+
+def build_scale(
+    options: DeviceOptions, simulate: bool, stale_after_seconds: float
+) -> Scale:
+    choice = resolve_devices(options, simulate, True)[0]
+    return build_scale_for(choice, options.scale_baud, stale_after_seconds)
+
+
+def build_printer(options: DeviceOptions, simulate: bool) -> PrinterTransport:
+    return build_printer_for(resolve_devices(options, True, simulate)[1])
 
 
 def run_tick_loop(service: StationService, server: IpcServer, stop: threading.Event) -> None:
@@ -133,18 +201,32 @@ def main(arguments: list[str] | None = None) -> None:
     except ValueError as error:
         raise SystemExit(f"Invalid configuration: {error}") from error
     devices = DeviceOptions.from_file(args.config)
-    simulate_scale, simulate_printer = simulation_modes(args)
+    scale_choice, printer_choice = resolve_devices(devices, *simulation_modes(args))
     store = CartonStore(config.db_path, station_code=config.station_code)
-    ensure_printer_mode(store, simulate_printer)
+    ensure_printer_mode(store, printer_choice.is_simulated)
     worker = SyncWorker(store, config)
+
+    def make_scale(choice: DeviceChoice) -> Scale:
+        return build_scale_for(choice, devices.scale_baud, config.scale_stale_after_s)
+
     service = StationService(
         config,
-        build_scale(devices, simulate_scale, config.scale_stale_after_s),
-        build_printer(devices, simulate_printer),
+        make_scale(scale_choice),
+        build_printer_for(printer_choice),
         store,
-        options=RuntimeOptions(devices.label_language, allow_simulation=simulate_scale),
+        options=RuntimeOptions(
+            devices.label_language, allow_simulation=scale_choice.is_simulated
+        ),
         online_probe=lambda: worker.last_attempt_succeeded is not False,
         config_refresher=worker.pull_config_now,
+        devices=DeviceSetup(
+            scale=scale_choice,
+            printer=printer_choice,
+            build_scale=make_scale,
+            build_printer=build_printer_for,
+            config_path=args.config,
+            bluetooth=BluetoothControl(),
+        ),
     )
     server = IpcServer(args.socket or Path(devices.socket_path), service.handle_command)
     stop = threading.Event()

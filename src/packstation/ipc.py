@@ -10,9 +10,11 @@ from pathlib import Path
 
 Handler = Callable[[dict], dict]
 MAXIMUM_BUFFERED_BYTES = 1_000_000
-# Commands that may wait on the network; they are answered alongside the client's later
+# Commands that may wait on the network or a device (Bluetooth scan and pairing, a printer); they are answered alongside the client's later
 # commands instead of holding them up. Replies are not ordered; the client needs no order.
-BACKGROUND_COMMANDS = frozenset({"refresh_config"})
+BACKGROUND_COMMANDS = frozenset(
+    {"refresh_config", "devices", "test_device", "set_device", "scan_devices"}
+)
 
 
 class IpcServer:

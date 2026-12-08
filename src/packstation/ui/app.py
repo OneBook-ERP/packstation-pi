@@ -1,18 +1,17 @@
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
-    QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
-    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from packstation.service import StationState
+from packstation.service import DEVICE_COMMANDS, StationState
 from packstation.ui import theme
+from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
 from packstation.ui.icons import DeviceIcon
 from packstation.ui.items import (
     CHANGE_HINT,
@@ -22,6 +21,7 @@ from packstation.ui.items import (
     target_text,
 )
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
+from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
 
 BACKGROUNDS = {
     "empty": theme.GREY,
@@ -168,60 +168,6 @@ def waiting_text(state: StationState) -> str:
     return "Scale not connected" if state.verdict == "scale_unavailable" else WAITING_TEXT
 
 
-def make_label(size: int, bold: bool = False) -> QLabel:
-    """Centred label with the station font."""
-    label = QLabel()
-    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    label.setFont(theme.font(size, bold))
-    label.setWordWrap(True)
-    policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-    policy.setHeightForWidth(True)
-    label.setSizePolicy(policy)
-    return label
-
-
-def make_button(text: str, size: int = 16) -> QPushButton:
-    """Touch-sized button."""
-    button = FitButton(text, size)
-    button.setMinimumHeight(theme.TOUCH_HEIGHT)
-    return button
-
-
-class FitButton(QPushButton):
-    """Button that shrinks its font so the text is never clipped and never widens the layout."""
-
-    def __init__(self, text: str, size: int):
-        super().__init__(text)
-        self._size = size
-        self.setFont(theme.font(size, bold=True))
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._fit_font()
-
-    def _fit_font(self) -> None:
-        size = self._size
-        while size > 8:
-            font = theme.font(size, bold=True)
-            if QFontMetrics(font).horizontalAdvance(self.text()) <= self.width() - 24:
-                break
-            size -= 1
-        self.setFont(font)
-
-
-class Overlay(QFrame):
-    """Full-window panel that blocks the screen beneath it."""
-
-    def __init__(self, parent: QWidget):
-        super().__init__(parent)
-        self.setObjectName("overlay")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.layout_ = QVBoxLayout(self)
-        self.layout_.setContentsMargins(40, 30, 40, 30)
-        self.hide()
-
-
 class OperatorWindow(QWidget):
     """Shows the station state and sends operator commands; it holds no weighing logic."""
 
@@ -248,11 +194,13 @@ class OperatorWindow(QWidget):
         self._pending_command: str | None = None
         self._pending_item: str | None = None
         self._listed_items: tuple | None = None
+        self._devices_checked = False
         self.background = theme.GREY
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
         self._build_item_list()
         self._build_confirmation()
+        self.devices_overlay = DevicesOverlay(self, self._client.send_command)
         self._build_stale()
         self._build_connecting()
         self._connect_client()
@@ -269,7 +217,8 @@ class OperatorWindow(QWidget):
         super().resizeEvent(event)
         self._apply_width_mode()
         overlays = (
-            self.item_overlay, self.confirmation_overlay, self.stale_overlay, self.connecting_overlay
+            self.item_overlay, self.confirmation_overlay, self.devices_overlay,
+            self.stale_overlay, self.connecting_overlay,
         )
         for overlay in overlays:
             overlay.setGeometry(self.rect())
@@ -307,6 +256,8 @@ class OperatorWindow(QWidget):
         self.top_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.scale_icon = DeviceIcon("scale")
         self.printer_icon = DeviceIcon("printer")
+        for icon in (self.scale_icon, self.printer_icon):
+            icon.clicked.connect(self._open_devices)
         left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         self.sync_label = FitLabel(12, align=left)
@@ -351,6 +302,9 @@ class OperatorWindow(QWidget):
         self.void_button = make_button("Void carton")
         self.reprint_button = make_button("Reprint label")
         self.skip_label_button = make_button("Label done by hand")
+        self.connect_button = make_button("Connect device")
+        self.connect_button.clicked.connect(self._open_devices)
+        self.connect_button.hide()
         self.close_button.clicked.connect(lambda: self._send("close_carton"))
         self.reprint_button.clicked.connect(lambda: self._send("reprint"))
         self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
@@ -358,6 +312,7 @@ class OperatorWindow(QWidget):
         self.skip_label_button.clicked.connect(lambda: self._ask("skip_label"))
         row = QHBoxLayout()
         for button, stretch in (
+            (self.connect_button, 2),
             (self.close_button, 3),
             (self.close_early_button, 2),
             (self.void_button, 2),
@@ -377,6 +332,7 @@ class OperatorWindow(QWidget):
         self.counter_bar.setVisible(is_wide)
         self.packet_strip.setVisible(not is_wide)
         self.item_button.setFixedWidth(ITEM_BUTTON_WIDTH[is_wide])
+        self.devices_overlay.set_wide(is_wide)
         self._apply_weight_font()
         self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
 
@@ -488,6 +444,7 @@ class OperatorWindow(QWidget):
     def _on_connection_changed(self, is_connected: bool) -> None:
         if not is_connected:
             self.item_overlay.hide()
+            self.devices_overlay.hide()
             self._dismiss_confirmation()
             self._end_refresh()
             self._release_busy()
@@ -500,6 +457,7 @@ class OperatorWindow(QWidget):
         if self.connecting_overlay.isVisible():
             return
         self.item_overlay.hide()
+        self.devices_overlay.hide()
         self._dismiss_confirmation()
         self._is_stale = True
         self.stale_overlay.show()
@@ -528,6 +486,22 @@ class OperatorWindow(QWidget):
         self._fill_labels(state)
         self._update_buttons(state)
         self._refresh_confirmation()
+        self.devices_overlay.update_state(state)
+        self._check_devices_at_start(state)
+
+    def _check_devices_at_start(self, state: StationState) -> None:
+        """Open the Devices dialog once at start when a real device is missing; never in simulation."""
+        if self._devices_checked or not state.devices:
+            return
+        self._devices_checked = True
+        if needs_attention(state.devices):
+            self._open_devices()
+
+    def _open_devices(self) -> None:
+        if self._state is None or self._is_stale or self.connecting_overlay.isVisible():
+            return
+        self.item_overlay.hide()
+        self.devices_overlay.open()
 
     def _background_for(self, state: StationState) -> str:
         if state.verdict == "scale_unavailable":
@@ -594,6 +568,11 @@ class OperatorWindow(QWidget):
         self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
         self.refresh_button.setText("Refreshing..." if self._is_refreshing else "Refresh")
         self._update_item_button(state, is_idle)
+        is_missing = needs_attention(state.devices) or (
+            state.verdict == "scale_unavailable" and scale_is_real(state.devices)
+        )
+        self.connect_button.setVisible(is_missing)
+        self.connect_button.setEnabled(not self._is_stale)
 
     def _refresh_config(self) -> None:
         """Ask the station to pull the item config now; weighing never waits for it."""
@@ -611,7 +590,13 @@ class OperatorWindow(QWidget):
             self._update_buttons(self._state)
 
     def _on_reply(self, reply: dict) -> None:
-        """A refresh ends with its own reply, or with a refusal when nothing else was sent."""
+        """A refresh ends with its own reply, or with a refusal when nothing else was sent.
+
+        Device command replies go to the Devices dialog.
+        """
+        if reply.get("cmd") in DEVICE_COMMANDS:
+            self.devices_overlay.handle_reply(reply)
+            return
         if not self._is_refreshing:
             return
         if reply.get("ok") and "refreshed" in reply:

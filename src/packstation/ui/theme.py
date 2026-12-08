@@ -11,6 +11,12 @@ ICON_OK = "#ffffff"
 ICON_FAULT = "#ff3b3b"
 ICON_FAULT_FILL = "#1a1d21"
 
+# Top bar buttons: enabled = solid white with dark text (contrast about 16:1); disabled = no fill,
+# dashed outline and dim text, so the two never look alike on any background colour.
+BAR_ENABLED_BACKGROUND = "#ffffff"
+BAR_ENABLED_TEXT = "#1a1d21"
+BAR_ENABLED_HINT = "#3b414a"
+
 TOUCH_HEIGHT = 56
 BAR_BUTTON_HEIGHT = 44
 WIDE_BREAKPOINT = 900
@@ -44,13 +50,24 @@ def stylesheet(background: str) -> str:
         "QLabel[row=\"later\"]{color:rgba(255,255,255,140);}"
         "QWidget#packetPanel{background:rgba(0,0,0,60);border-radius:10px;}"
         "QWidget#topBar{background:rgba(0,0,0,70);border-radius:8px;}"
-        "QPushButton#barButton{background:rgba(255,255,255,40);color:white;"
-        "border:1px solid rgba(255,255,255,160);}"
-        "QPushButton#barButton:disabled{color:rgba(255,255,255,130);}"
+        f"QPushButton#barButton{{background:{BAR_ENABLED_BACKGROUND};color:{BAR_ENABLED_TEXT};"
+        "border:none;}"
+        "QPushButton#barButton:disabled{background:rgba(0,0,0,40);color:rgba(255,255,255,120);"
+        "border:1px dashed rgba(255,255,255,90);}"
         "QFrame#overlay{background:rgba(15,17,20,235);}"
         "QFrame#overlay QPushButton#cancel{background:#4a5059;color:white;}"
-        "QPushButton#barButton QLabel#hint{color:rgba(255,255,255,190);}"
-        "QPushButton#barButton:disabled QLabel{color:rgba(255,255,255,150);}"
+        f"QPushButton#barButton QLabel{{color:{BAR_ENABLED_TEXT};}}"
+        f"QPushButton#barButton QLabel#hint{{color:{BAR_ENABLED_HINT};}}"
+        "QPushButton#barButton QLabel:disabled, QPushButton#barButton QLabel#hint:disabled"
+        "{color:rgba(255,255,255,125);}"
+        "QFrame#deviceRow{background:rgba(255,255,255,22);border:1px solid rgba(255,255,255,70);"
+        "border-radius:10px;}"
+        "QPushButton#kindChoice:checked, QPushButton#portChoice:checked{background:#ffffff;"
+        "color:#1a1d21;border:3px solid #6ee7a0;}"
+        "QPushButton#kindChoice:!checked{background:rgba(255,255,255,40);color:white;"
+        "border:1px solid rgba(255,255,255,140);}"
+        "QPushButton#portChoice{background:rgba(255,255,255,28);color:white;text-align:left;"
+        "padding:0 14px;border:1px solid rgba(255,255,255,120);border-radius:10px;}"
         "QScrollArea#itemList, QWidget#itemColumn{background:transparent;border:none;}"
         "QPushButton#itemChoice{background:rgba(255,255,255,28);border:1px solid"
         " rgba(255,255,255,120);border-radius:10px;}"
