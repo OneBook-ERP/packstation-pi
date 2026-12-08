@@ -1,13 +1,26 @@
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
+
+
+class State(StrEnum):
+    """Verdict states shown to the operator."""
+
+    EMPTY = "empty"
+    TOO_LIGHT = "too_light"
+    TOO_HEAVY = "too_heavy"
+    IN_RANGE = "in_range"
+    ACCEPTED = "accepted"
+    CARTON_FULL = "carton_full"
+    SCALE_UNAVAILABLE = "scale_unavailable"
 
 
 @dataclass(frozen=True)
 class Verdict:
     """Outcome of one scale reading."""
 
-    state: str
+    state: State
     delta_g: int = 0
     hold_remaining_ms: int = 0
     accepted_weight_g: int | None = None
@@ -31,38 +44,43 @@ class PackCounter:
         self._hold_ms = hold_ms
         self._empty_below_g = empty_below_g
         self._clock = clock
-        self.reset()
+        self._accepted_packs: list[int] = []
+        self._hold_started_at: float | None = None
+        self._awaiting_empty = False
+        self._platform_loaded = False
 
     @property
     def accepted_packs(self) -> list[int]:
         return list(self._accepted_packs)
 
     def reset(self) -> None:
-        """Start a new carton."""
-        self._accepted_packs: list[int] = []
-        self._hold_started_at: float | None = None
-        self._awaiting_empty = False
+        """Start a new carton; a pack still on the platform must be removed first."""
+        self._accepted_packs = []
+        self._hold_started_at = None
+        self._awaiting_empty = self._platform_loaded
 
     def feed(self, weight_g: int | None) -> Verdict:
         """Process one reading; None means the scale is unavailable."""
         if weight_g is None:
             self._hold_started_at = None
-            return Verdict("scale_unavailable")
+            return Verdict(State.SCALE_UNAVAILABLE)
+        self._platform_loaded = weight_g >= self._empty_below_g
         if len(self._accepted_packs) >= self._packs_per_carton:
-            return Verdict("carton_full")
-        if weight_g < self._empty_below_g:
+            return Verdict(State.CARTON_FULL)
+        if not self._platform_loaded:
             self._hold_started_at = None
             self._awaiting_empty = False
-            return Verdict("empty")
+            return Verdict(State.EMPTY)
         return self._judge(weight_g)
 
     def _judge(self, weight_g: int) -> Verdict:
         delta_g = self._target_g - weight_g
         if abs(delta_g) > self._tolerance_g:
             self._hold_started_at = None
-            return Verdict("too_light" if delta_g > 0 else "too_heavy", delta_g)
+            state = State.TOO_LIGHT if delta_g > 0 else State.TOO_HEAVY
+            return Verdict(state, delta_g)
         if self._awaiting_empty:
-            return Verdict("in_range")
+            return Verdict(State.IN_RANGE)
         return self._hold(weight_g)
 
     def _hold(self, weight_g: int) -> Verdict:
@@ -71,11 +89,12 @@ class PackCounter:
             self._hold_started_at = now
         held_ms = (now - self._hold_started_at) * 1000
         if held_ms < self._hold_ms:
-            return Verdict("in_range", hold_remaining_ms=round(self._hold_ms - held_ms))
+            remaining_ms = round(self._hold_ms - held_ms)
+            return Verdict(State.IN_RANGE, hold_remaining_ms=remaining_ms)
         return self._accept(weight_g)
 
     def _accept(self, weight_g: int) -> Verdict:
         self._accepted_packs.append(weight_g)
         self._hold_started_at = None
         self._awaiting_empty = True
-        return Verdict("accepted", accepted_weight_g=weight_g)
+        return Verdict(State.ACCEPTED, accepted_weight_g=weight_g)

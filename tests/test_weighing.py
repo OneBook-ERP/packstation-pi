@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from packstation.weighing import PackCounter
@@ -140,8 +142,6 @@ def test_reset_starts_new_carton(counter, clock):
 
 
 def test_uses_injected_clock_not_wall_clock(counter, clock, monkeypatch):
-    import time
-
     monkeypatch.setattr(time, "monotonic", lambda: 10**9)
     monkeypatch.setattr(time, "time", lambda: 10**9)
     counter.feed(4500)
@@ -158,3 +158,32 @@ def test_master_data_comes_from_constructor(clock):
     clock.advance_ms(500)
     assert counter.feed(1019).state == "accepted"
     assert counter.feed(1021).state == "too_heavy"
+
+
+def test_reset_with_last_pack_still_on_platform_does_not_double_count(counter, clock):
+    for _ in range(9):
+        accept_pack(counter, clock)
+        remove_pack(counter)
+    accept_pack(counter, clock)
+    counter.reset()
+    clock.advance_ms(5000)
+    assert counter.feed(4510).state != "accepted"
+    clock.advance_ms(5000)
+    assert counter.feed(4510).state != "accepted"
+    assert counter.accepted_packs == []
+    assert counter.feed(49).state == "empty"
+    assert accept_pack(counter, clock, 4490).state == "accepted"
+    assert counter.accepted_packs == [4490]
+
+
+def test_reset_after_full_carton_removed_does_not_block(counter, clock):
+    for _ in range(10):
+        accept_pack(counter, clock)
+        remove_pack(counter)
+    counter.reset()
+    assert accept_pack(counter, clock).state == "accepted"
+
+
+def test_reset_on_fresh_counter_does_not_block(counter, clock):
+    counter.reset()
+    assert accept_pack(counter, clock).state == "accepted"
