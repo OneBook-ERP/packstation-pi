@@ -8,6 +8,8 @@ class PrinterError(Exception):
 
 
 class PrinterTransport(Protocol):
+    """Anything that can deliver a finished label program to a printer."""
+
     def send(self, data: bytes) -> None: ...
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -76,3 +77,51 @@ def test_raw_device_printer_missing_device_raises_printer_error(tmp_path):
 def test_serial_printer_wraps_serial_errors():
     with pytest.raises(PrinterError, match="no-such-port"):
         SerialPrinter("no-such-port").send(b"x")
+
+
+def test_zpl_has_weight_closed_time_and_station():
+    output = render_zpl(make_content()).decode("ascii")
+    assert "WEIGHT: 4.520 kg" in output
+    assert "CLOSED 2026-12-08 14:30" in output
+    assert "STATION: ST01" in output
+
+
+def test_tspl_partial_label_shows_real_count():
+    output = render_tspl(make_content(pack_count=7, is_partial=True)).decode("ascii")
+    assert "PACKS: 7" in output
+    assert "PACKS: 10" not in output
+
+
+def test_zpl_hostile_text_cannot_inject_commands():
+    hostile = make_content(item_name='Box ^XZ ~JA "A"', carton_code="C^XZ-1")
+    output = render_zpl(hostile).decode("ascii")
+    assert output.count("^XA") == 1
+    assert output.count("^XZ") == 1
+    assert "~" not in output
+
+
+def test_tspl_hostile_text_has_no_stray_quotes():
+    output = render_tspl(make_content(item_name='Box "A"', carton_code='C"1')).decode("ascii")
+    for line in output.splitlines():
+        assert line.count('"') % 2 == 0
+    assert "Box A" in output
+
+
+def test_long_item_name_is_truncated_to_fit_label():
+    output = render_zpl(make_content(item_name="X" * 60)).decode("ascii")
+    assert "X" * 20 + "..." in output
+    assert "X" * 24 not in output
+
+
+def test_non_ascii_text_prints_as_question_marks():
+    output = render_zpl(make_content(item_name="Caf\u00e9")).decode("ascii")
+    assert "Caf?" in output
+
+
+def test_serial_printer_writes_and_flushes():
+    connection = MagicMock()
+    with patch("serial.Serial") as serial_class:
+        serial_class.return_value.__enter__.return_value = connection
+        SerialPrinter("/dev/rfcomm0").send(b"^XA^XZ")
+    connection.write.assert_called_once_with(b"^XA^XZ")
+    connection.flush.assert_called_once()
