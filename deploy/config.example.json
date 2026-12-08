@@ -10,5 +10,8 @@
   "printer_path": "/dev/usb/lp0",
   "label_language": "zpl",
   "label_width_mm": 100,
-  "label_height_mm": 75
+  "label_height_mm": 75,
+  "login_required": true,
+  "auto_lock_minutes": 15,
+  "label_show_operator": false
 }

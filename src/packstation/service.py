@@ -11,6 +11,7 @@ import itertools
 import json
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -32,6 +33,7 @@ from packstation.devices import (
     scale_status,
     validate_choice,
 )
+from packstation.operators import CachedOperator, LoginManager, LoginRefused
 from packstation.printing.label import LabelContent
 from packstation.printing.transport import PrinterError, PrinterTransport, SimulatedPrinter
 from packstation.printing.tspl import render_tspl
@@ -49,6 +51,16 @@ SWITCH_REFUSED_MESSAGE = "Finish the open carton first"
 SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
 SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
 DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"})
+LOGIN_COMMANDS = frozenset({"login", "login_badge", "logout"})
+# What works on the login screen: logging in, looking at the devices, and pulling the operators.
+COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
+    {"activity", "devices", "scan_devices", "refresh_config", "sim_weight"}
+)
+LOG_IN_FIRST = "Log in first"
+LOGIN_MESSAGE = "Log in to start packing - packs are not counted"
+NO_OPERATORS_MESSAGE = "No operators loaded - connect to ERP once"
+NO_OPERATORS_HERE_MESSAGE = "No operators are set up for this station in ERPNext"
+SUPERVISOR_NEEDED = "A supervisor must confirm this"
 NO_SCALE_READING = "No reading from the scale"
 LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
 LABEL_NOT_MADE = "The label could not be made"
@@ -100,6 +112,13 @@ class StationState:
     It is None until a carton label is printed, and after a restart unless a label is unprinted.
     It only describes; is_label_unprinted stays what blocks packing. reduce_motion asks the
     screen for still pictures instead of movement (station config).
+
+    Operator login (login_required): operator is who is logged in (id, name, role), None when
+    nobody is; locked holds while login is required and nobody is logged in, and then no pack is
+    counted. operators lists the login tiles (id, name, supervisor; never a hash); lockouts gives
+    the seconds left for each operator locked out after wrong PINs; login_message says why
+    nobody can log in (no operators cached yet). carton_operator is who opened the open carton
+    (it stays theirs across a lock until another operator takes it over).
     """
 
     verdict: str
@@ -132,6 +151,13 @@ class StationState:
     devices: list[dict] = field(default_factory=list)
     label_job: dict | None = None
     reduce_motion: bool = False
+    login_required: bool = False
+    operator: dict | None = None
+    locked: bool = False
+    operators: list[dict] = field(default_factory=list)
+    lockouts: dict = field(default_factory=dict)
+    login_message: str | None = None
+    carton_operator: dict | None = None
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -167,6 +193,7 @@ class StationService:
         config_refresher: Callable[[], bool] | None = None,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         devices: DeviceSetup | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         self._config = config
         self._scale = scale
@@ -200,6 +227,13 @@ class StationService:
         self._job_prefix = uuid.uuid4().hex[:8]
         self._job_numbers = itertools.count(1)
         self._label_job: dict | None = None
+        self._login = LoginManager(
+            store,
+            required=config.login_required,
+            auto_lock_s=config.auto_lock_minutes * 60,
+            wall_clock=wall_clock,
+            monotonic=monotonic,
+        )
         if self._pending is not None:
             self._label_job = self._new_job(
                 self._pending, "print", LABEL_FAILED, f"Label not printed for {self._pending.code}"
@@ -236,6 +270,8 @@ class StationService:
             return self._last_state
 
     def _poll(self) -> StationState:
+        self._login.reload()
+        self._login.lock_if_idle()
         reading = self._scale.read()
         self._last_weight = reading.weight_g if reading else None
         self._last_is_stable = reading.is_stable if reading else True
@@ -243,6 +279,9 @@ class StationService:
         item_config = self._active_item_config()
         if self._pending is not None:
             return self._blocked_state(item_config)
+        if self._login.is_locked:
+            # The weight is shown, but nothing is counted until someone logs in.
+            return self._state(self._idle_verdict(), item_config, LOGIN_MESSAGE)
         counter = self._counter_for(item_config)
         if counter is None:
             return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
@@ -294,7 +333,7 @@ class StationService:
         with self._lock:
             carton = self._require_open()
             is_partial = partial and len(carton.packs) < carton.packs_per_carton
-            closed = self._store.close_carton(carton.id, is_partial)
+            closed = self._store.close_carton(carton.id, is_partial, self._operator_id())
             self._finish_open_carton()
             self._last_closed = closed
             self._begin_closed_screen()
@@ -322,13 +361,16 @@ class StationService:
             target = self._pending or self._last_closed
             if target is None:
                 raise ValueError("No closed carton to reprint")
-        self._print_label(target)
+            operator_id = self._operator_id()
+        self._print_label(target, operator_id)
         with self._lock:
             if self._printer_error is not None:
                 raise PrinterError(self._printer_error)
 
-    def skip_label(self, reason: str | None) -> None:
-        """Supervisor action: count the oldest unprinted carton as labelled by hand."""
+    def skip_label(self, reason: str | None, skipped_by: str | None = None) -> None:
+        """Supervisor action: count the oldest unprinted carton as labelled by hand.
+
+        skipped_by is the supervisor who confirmed it (None when login is off)."""
         reason = (reason or "").strip()[:SKIP_REASON_LIMIT]
         if not reason:
             raise ValueError("A reason is required to skip a label")
@@ -337,16 +379,23 @@ class StationService:
                 raise ValueError(PRINTER_BUSY_MESSAGE)
             if self._pending is None:
                 raise ValueError("No unprinted label to skip")
-            self._store.skip_label(self._pending.id, reason)
-            LOGGER.warning("Label for %s skipped by a supervisor: %s", self._pending.code, reason)
+            self._store.skip_label(self._pending.id, reason, skipped_by)
+            if skipped_by is not None:
+                self._store.add_event("skip_label", skipped_by, self._pending.code, reason)
+            LOGGER.warning(
+                "Label for %s skipped by supervisor %s: %s",
+                self._pending.code, skipped_by or "(login off)", reason,
+            )
             if self._label_job is not None and self._label_job["code"] == self._pending.code:
                 self._label_job = {**self._label_job, "phase": LABEL_SKIPPED}
             self._printer_error = None
             self._last_closed = self._store.last_closed_carton()
             self._refresh_pending()
 
-    def select_item(self, item: str | None) -> None:
-        """Make another listed item active; only between cartons, never with a label waiting."""
+    def select_item(self, item: str | None, switched_by: str | None = None) -> None:
+        """Make another listed item active; only between cartons, never with a label waiting.
+
+        switched_by is the supervisor who confirmed the switch (None when login is off)."""
         with self._lock:
             if self._open is not None:
                 raise ValueError(SWITCH_REFUSED_MESSAGE)
@@ -357,17 +406,23 @@ class StationService:
             if chosen is None:
                 raise ValueError(f"Item {item} is not set up for this station")
             self._set_item_notice(None)
-            self._make_active(chosen)
+            self._make_active(chosen, switched_by)
 
-    def _make_active(self, item_config: dict) -> None:
+    def _make_active(self, item_config: dict, switched_by: str | None = None) -> None:
         """Persist and log the active item; a new item rebuilds the counter for its target."""
         previous = self._store.get_active_item()
         if previous == item_config:
             return
-        self._store.set_active_item(item_config)
+        self._store.set_active_item(item_config, switched_by)
         old_item = previous["item"] if previous else None
         if old_item == item_config["item"]:
             return
+        if switched_by is not None:
+            current = self._operator_id()
+            detail = f"{old_item} -> {item_config['item']}"
+            if current not in (None, switched_by):
+                detail += f" (for {current})"
+            self._store.add_event("item_switch", switched_by, None, detail)
         LOGGER.info("Active item changed from %s to %s", old_item, item_config["item"])
         self._reset_weight = (self._last_weight,)
         self._counter_key = None
@@ -430,12 +485,14 @@ class StationService:
         """
         name = request.get("cmd")
         echo = {}
-        if name in DEVICE_COMMANDS:
+        if name in DEVICE_COMMANDS or name in LOGIN_COMMANDS:
             echo = {"cmd": name}
             if "device" in request:
                 echo["device"] = request["device"]
         try:
             extra = self._dispatch(name, request)
+        except LoginRefused as error:
+            return {"ok": False, **echo, "error": str(error), **error.details}
         except (ValueError, PrinterError) as error:
             return {"ok": False, "error": str(error), **echo}
         return {"ok": True, **echo, **(extra or {})}
@@ -463,6 +520,11 @@ class StationService:
         return {"refreshed": refreshed}
 
     def _dispatch(self, name: str | None, request: dict) -> dict | None:
+        if self._login.is_locked and name not in COMMANDS_WHILE_LOCKED:
+            raise ValueError(LOG_IN_FIRST)
+        self._login.touch()
+        if name in LOGIN_COMMANDS or name == "activity":
+            return self._dispatch_login(name, request)
         commands = {
             "close_carton": self.close_carton,
             "close_partial": self.close_partial,
@@ -475,10 +537,10 @@ class StationService:
             result = commands[name]()
             return result if isinstance(result, dict) else None
         if name == "skip_label":
-            self.skip_label(request.get("reason"))
+            self.skip_label(request.get("reason"), self._authorize_supervisor(request))
             return None
         if name == "select_item":
-            self.select_item(request.get("item"))
+            self.select_item(request.get("item"), self._authorize_supervisor(request))
             return None
         if name == "devices":
             return self.device_overview()
@@ -492,6 +554,61 @@ class StationService:
             self._scale.set_weight(int(request["grams"]))
             return None
         raise ValueError(f"Unknown command: {name}")
+
+    # --- operator login ------------------------------------------------------------------------
+
+    def _dispatch_login(self, name: str, request: dict) -> None:
+        """Log in, out, or note a touch; a PIN is checked outside the service lock."""
+        if name == "login":
+            self._after_login(self._login.login(request.get("operator_id"), request.get("pin")))
+        elif name == "login_badge":
+            self._after_login(self._login.login_badge(request.get("code")))
+        elif name == "logout":
+            self._login.logout()
+
+    def _after_login(self, operator: CachedOperator) -> None:
+        """A pack already on the scale must be lifted first; taking over an open carton is journalled."""
+        with self._lock:
+            self._reset_weight = (self._last_weight,)
+            self._counter_key = None
+            carton = self._open
+            if carton is not None and carton.operator_id != operator.operator_id:
+                self._store.add_event(
+                    "handover", operator.operator_id, carton.code,
+                    f"from {carton.operator_id or 'nobody'}",
+                )
+                LOGGER.info("Carton %s taken over by %s", carton.code, operator.operator_id)
+
+    def _authorize_supervisor(self, request: dict) -> str | None:
+        """Who confirms a supervisor action: the logged-in supervisor, or a supervisor's PIN or
+        badge sent with the command. None when login is off (the action works as before)."""
+        if not self._login.required:
+            return None
+        current = self._login.current
+        if current is not None and current.is_supervisor:
+            return current.operator_id
+        supervisor_id, pin = request.get("supervisor_id"), request.get("supervisor_pin")
+        badge = request.get("supervisor_badge")
+        if not badge and not (supervisor_id and pin):
+            raise LoginRefused(SUPERVISOR_NEEDED, supervisor_needed=True)
+        return self._login.confirm_supervisor(supervisor_id, pin, badge).operator_id
+
+    def _operator_id(self) -> str | None:
+        current = self._login.current
+        return current.operator_id if current else None
+
+    def _login_message(self) -> str | None:
+        if not self._login.required or self._login.has_operators:
+            return None
+        if self._store.operators_pulled_at() is None:
+            return NO_OPERATORS_MESSAGE
+        return NO_OPERATORS_HERE_MESSAGE
+
+    def _carton_operator(self) -> dict | None:
+        carton = self._open
+        if carton is None or carton.operator_id is None:
+            return None
+        return {"id": carton.operator_id, "name": carton.operator_name or carton.operator_id}
 
     # --- devices -------------------------------------------------------------------------------
 
@@ -708,7 +825,9 @@ class StationService:
         return item_config["target_g"], item_config["tolerance_g"], item_config["packs_per_carton"]
 
     def _record_pack(self, weight_g: int, item_config: dict) -> None:
+        self._login.touch()
         if self._open is None:
+            current = self._login.current
             self._open = self._store.open_carton(
                 item_config["item"],
                 item_config["target_g"],
@@ -716,15 +835,17 @@ class StationService:
                 item_config["packs_per_carton"],
                 item_config["item_name"],
                 item_config.get("items_per_pack", 1),
+                operator_id=current.operator_id if current else None,
+                operator_name=current.full_name if current else None,
             )
             self._set_item_notice(None)
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
 
-    def _print_label(self, carton: CartonRecord) -> None:
+    def _print_label(self, carton: CartonRecord, operator_id: str | None = None) -> None:
         with self._lock:
             data = self._begin_print(carton, "print" if carton.printed_at is None else "reprint")
-        self._complete_print(carton, data)
+        self._complete_print(carton, data, operator_id)
 
     def _begin_print(self, carton: CartonRecord, kind: str) -> bytes | None:
         """Mark the printer busy and render; None when another print is already running.
@@ -772,7 +893,9 @@ class StationService:
         timeout = getattr(self._printer, "timeout_seconds", None)
         return PRINT_DEADLINE_S if timeout is None else 2 * timeout
 
-    def _complete_print(self, carton: CartonRecord, data: bytes | None) -> None:
+    def _complete_print(
+        self, carton: CartonRecord, data: bytes | None, operator_id: str | None = None
+    ) -> None:
         """Send the label without holding the service lock, so a hung printer blocks nothing.
 
         Whatever happens, the job ends (never left "printing") and the printer is freed in the
@@ -786,7 +909,7 @@ class StationService:
         finally:
             with self._lock:
                 try:
-                    self._record_print_result(carton, error)
+                    self._record_print_result(carton, error, operator_id)
                 finally:
                     if self._label_job is not None and self._label_job["phase"] == LABEL_PRINTING:
                         self._label_job = {**self._label_job, "phase": LABEL_FAILED,
@@ -808,7 +931,9 @@ class StationService:
             return f"{LABEL_NOT_SENT} ({type(error).__name__}: {error})"
         return None
 
-    def _record_print_result(self, carton: CartonRecord, error: str | None) -> None:
+    def _record_print_result(
+        self, carton: CartonRecord, error: str | None, operator_id: str | None = None
+    ) -> None:
         self._printer_error = error
         self._note_printer_result(error)
         if error is not None:
@@ -818,7 +943,7 @@ class StationService:
         if carton.printed_at is None:
             self._store.mark_printed(carton.id)
         else:
-            self._store.mark_reprinted(carton.id)
+            self._store.mark_reprinted(carton.id, operator_id)
         if self._label_job is not None:
             self._label_job = {**self._label_job, "phase": LABEL_PRINTED, "error": None}
         self._last_closed = self._store.last_closed_carton()
@@ -842,6 +967,7 @@ class StationService:
             is_partial=carton.is_partial,
             items_per_pack=carton.items_per_pack,
             qty=carton.qty,
+            operator_name=carton.operator_name if self._config.label_show_operator else None,
         )
 
     def _idle_verdict(self) -> Verdict:
@@ -888,6 +1014,13 @@ class StationService:
             devices=self._device_statuses(),
             label_job=self._label_job,
             reduce_motion=self._config.reduce_motion,
+            login_required=self._login.required,
+            operator=self._login.current.public() if self._login.current else None,
+            locked=self._login.is_locked,
+            operators=self._login.tiles() if self._login.required else [],
+            lockouts=self._login.lockouts() if self._login.required else {},
+            login_message=self._login_message(),
+            carton_operator=self._carton_operator(),
         )
 
     def _shown_item_name(self, item_config: dict | None) -> str:

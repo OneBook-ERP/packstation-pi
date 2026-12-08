@@ -1,3 +1,5 @@
+from operator_fixtures import seed_team
+
 from packstation.config import StationConfig
 from packstation.printing.transport import PrinterError, SimulatedPrinter
 from packstation.scale.simulated import SimulatedScale
@@ -37,7 +39,14 @@ class FailingPrinter(SimulatedPrinter):
 
 
 class Rig:
-    def __init__(self, tmp_path, printer=None, options=None, with_config=True, store_clock=None):
+    """A service on a simulated scale and printer.
+
+    Login is off unless login=True (the flows before operator login keep working unchanged);
+    with login=True the test team is cached and nobody is logged in yet.
+    """
+
+    def __init__(self, tmp_path, printer=None, options=None, with_config=True, store_clock=None,
+                 login=False, **config_values):
         self.clock = FakeClock()
         self.scale = SimulatedScale()
         self.printer = printer or SimulatedPrinter()
@@ -46,7 +55,10 @@ class Rig:
         )
         if with_config:
             self.store.save_item_config(ITEM_CONFIG)
-        self.config = StationConfig("PS-1", "http://erp", "key", "secret", tmp_path / "station.db")
+        if login:
+            seed_team(self.store)
+        self.config = StationConfig("PS-1", "http://erp", "key", "secret", tmp_path / "station.db",
+                                    login_required=login, **config_values)
         self.options = options or RuntimeOptions()
         self.service = self.build_service()
 
@@ -64,6 +76,7 @@ class Rig:
             counter_factory=self.make_counter,
             options=self.options,
             online_probe=online_probe,
+            monotonic=self.clock,
             **extra,
         )
 

@@ -1,8 +1,10 @@
 import logging
+import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -23,6 +25,7 @@ from packstation.ui.items import (
     target_text,
 )
 from packstation.ui.labelanim import LabelOverlay
+from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
 
@@ -143,6 +146,10 @@ def sync_text(state: StationState) -> str:
 REFRESH_FAILED = "Config not refreshed - using the saved config"
 NO_LONGER_AVAILABLE = "That action is no longer available"
 ITEM_BUTTON_WIDTH = {False: 210, True: 300}
+OPERATOR_BUTTON_WIDTH = {False: 150, True: 170}
+LOG_OUT_HINT = "Log out"
+SUPERVISOR_LOG_OUT_HINT = "Supervisor - Log out"
+SUPERVISOR_COMMANDS = ("select_item", "skip_label")
 
 
 def switch_text(entry: dict) -> str:
@@ -180,9 +187,11 @@ class OperatorWindow(QWidget):
     stale_milliseconds = 3000
     refresh_milliseconds = 30000
 
-    def __init__(self, client):
+    def __init__(self, client, clock=time.monotonic):
         super().__init__()
         self._client = client
+        self._clock = clock
+        self._activity = ActivityThrottle(clock)
         self._is_busy = False
         self._is_awaiting_state = False
         self._is_stale = False
@@ -212,11 +221,19 @@ class OperatorWindow(QWidget):
         )
         self._build_confirmation()
         self.devices_overlay = DevicesOverlay(self, self._client.send_command)
+        self.supervisor_overlay = SupervisorOverlay(self, self._supervisor_confirmed)
+        self.login_overlay = LoginOverlay(self, self._log_in, self._refresh_config)
         self._build_stale()
         self._build_connecting()
         self._connect_client()
         self._apply_background(theme.GREY)
         self._apply_width_mode()
+        self.input_watcher = InputWatcher(self, clock)
+        self.input_watcher.badge_scanned.connect(self._on_badge)
+        self.input_watcher.touched.connect(self._on_touch)
+        application = QApplication.instance()
+        if application is not None:
+            application.installEventFilter(self.input_watcher)
 
     def _single_shot_timer(self, callback) -> QTimer:
         timer = QTimer(self)
@@ -229,7 +246,7 @@ class OperatorWindow(QWidget):
         self._apply_width_mode()
         overlays = (
             self.item_overlay, self.label_overlay, self.confirmation_overlay, self.devices_overlay,
-            self.stale_overlay, self.connecting_overlay,
+            self.supervisor_overlay, self.login_overlay, self.stale_overlay, self.connecting_overlay,
         )
         for overlay in overlays:
             overlay.setGeometry(self.rect())
@@ -282,6 +299,9 @@ class OperatorWindow(QWidget):
         self.item_button = ItemPickerButton()
         self.item_button.clicked.connect(self._open_item_list)
         self.item_button.hide()
+        self.operator_button = ItemPickerButton()
+        self.operator_button.clicked.connect(self._log_out)
+        self.operator_button.hide()
         row = QHBoxLayout(self.top_bar)
         row.setContentsMargins(6, 0, 0, 0)
         row.setSpacing(6)
@@ -291,6 +311,7 @@ class OperatorWindow(QWidget):
         row.addWidget(self.sync_label, 5)
         row.addWidget(self.config_label, 4)
         row.addWidget(self.refresh_button)
+        row.addWidget(self.operator_button)
         return self.top_bar
 
     def _build_counter_row(self) -> QWidget:
@@ -343,6 +364,7 @@ class OperatorWindow(QWidget):
         self.counter_bar.setVisible(is_wide)
         self.packet_strip.setVisible(not is_wide)
         self.item_button.setFixedWidth(ITEM_BUTTON_WIDTH[is_wide])
+        self.operator_button.setFixedWidth(OPERATOR_BUTTON_WIDTH[is_wide])
         self.devices_overlay.set_wide(is_wide)
         self._apply_weight_font()
         self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
@@ -455,6 +477,8 @@ class OperatorWindow(QWidget):
     def _on_connection_changed(self, is_connected: bool) -> None:
         if not is_connected:
             self.label_overlay.reset()
+            self.login_overlay.reset()
+            self.supervisor_overlay.hide()
             self.item_overlay.hide()
             self.devices_overlay.hide()
             self._dismiss_confirmation()
@@ -470,6 +494,7 @@ class OperatorWindow(QWidget):
             return
         self.item_overlay.hide()
         self.devices_overlay.hide()
+        self.supervisor_overlay.hide()
         self._dismiss_confirmation()
         self._is_stale = True
         self.stale_overlay.show()
@@ -506,7 +531,102 @@ class OperatorWindow(QWidget):
             self.item_overlay.hide()
         self._refresh_confirmation()
         self.devices_overlay.update_state(state)
+        self._update_login(state)
         self._check_devices_at_start(state)
+
+    # --- operator login ------------------------------------------------------------------------
+
+    def _update_login(self, state: StationState) -> None:
+        """Login screen while nobody is logged in; the operator chip and Log out otherwise."""
+        is_locked = state.login_required and state.locked
+        self.login_overlay.update_state(state)
+        if is_locked:
+            if not self.login_overlay.isVisible():
+                self.item_overlay.hide()
+                self.devices_overlay.hide()
+                self.supervisor_overlay.hide()
+                self._dismiss_confirmation()
+                self.login_overlay.reset()
+                self.login_overlay.show()
+            self.login_overlay.raise_()
+        elif self.login_overlay.isVisible():
+            self.login_overlay.hide()
+            self.login_overlay.reset()
+        operator = state.operator if state.login_required else None
+        self.operator_button.setVisible(operator is not None)
+        # 800 px wide: the operator chip takes the config age's place (Refresh stays).
+        self.config_label.setVisible(operator is None or bool(self.is_wide))
+        if operator is not None:
+            is_supervisor = operator.get("role") == "Supervisor"
+            self.operator_button.set_item(
+                operator.get("name", ""), SUPERVISOR_LOG_OUT_HINT if is_supervisor else LOG_OUT_HINT
+            )
+            self.operator_button.setEnabled(not self._is_stale)
+        if self.supervisor_overlay.isVisible():
+            if self._supervisor_action_allowed(state):
+                self.supervisor_overlay.update_state(state)
+            else:
+                self.supervisor_overlay.hide()
+                self._show_notice(NO_LONGER_AVAILABLE)
+
+    def _is_locked(self) -> bool:
+        state = self._state
+        return state is not None and state.login_required and state.locked
+
+    def _log_in(self, operator_id: str, pin: str) -> None:
+        self._client.send_command("login", operator_id=operator_id, pin=pin)
+
+    def _log_out(self) -> None:
+        self._client.send_command("logout")
+
+    def _on_badge(self, code: str) -> None:
+        """A scanned badge confirms a pending supervisor action, or logs its owner in."""
+        state = self._state
+        if state is None or not state.login_required:
+            return
+        overlay = self.supervisor_overlay
+        if overlay.isVisible() and overlay.command:
+            command, fields = overlay.command, overlay.fields
+            overlay.hide()
+            self._send(command, **fields, supervisor_badge=code)
+            return
+        self._client.send_command("login_badge", code=code)
+
+    def _on_touch(self) -> None:
+        state = self._state
+        if state is not None and state.login_required and state.operator and self._activity.is_due():
+            self._client.send_command("activity")
+
+    def _needs_supervisor(self) -> bool:
+        state = self._state
+        if state is None or not state.login_required:
+            return False
+        return not (state.operator and state.operator.get("role") == "Supervisor")
+
+    def _supervisor_action_allowed(self, state: StationState) -> bool:
+        command = self.supervisor_overlay.command
+        if command not in SUPERVISOR_COMMANDS or not self._allowed_actions(state)[command]:
+            return False
+        if command == "select_item":
+            item = self.supervisor_overlay.fields.get("item")
+            return any(entry["item"] == item for entry in state.items)
+        return True
+
+    def _ask_supervisor(self, command: str, fields: dict) -> None:
+        state = self._state
+        if command == "select_item":
+            entry = next((e for e in state.items if e["item"] == fields.get("item")), None)
+            title = f"Switch to {(entry or {}).get('item_name') or fields.get('item')}"
+        else:
+            title = f"Skip the label for {unbroken(state.carton_code)}"
+        self.supervisor_overlay.open(command, fields, title, state)
+
+    def _supervisor_confirmed(self, operator_id: str, pin: str) -> None:
+        overlay = self.supervisor_overlay
+        command, fields = overlay.command, overlay.fields
+        overlay.hide()
+        if command:
+            self._send(command, **fields, supervisor_id=operator_id, supervisor_pin=pin)
 
     def _check_devices_at_start(self, state: StationState) -> None:
         """Open the Devices dialog once at start when a real device is missing; never in simulation."""
@@ -517,6 +637,8 @@ class OperatorWindow(QWidget):
 
     def _open_devices(self) -> bool:
         if self._state is None or self._is_stale or self.connecting_overlay.isVisible():
+            return False
+        if self._is_locked():
             return False
         self.item_overlay.hide()
         self.devices_overlay.open()
@@ -591,6 +713,7 @@ class OperatorWindow(QWidget):
         self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
         self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
         self.refresh_button.setText("Refreshing..." if self._is_refreshing else "Refresh")
+        self.login_overlay.set_refreshing(self._is_refreshing, enabled=not self._is_busy)
         self._update_item_button(state, is_idle)
         is_missing = needs_attention(state.devices) or (
             state.verdict == "scale_unavailable" and scale_is_real(state.devices)
@@ -624,15 +747,21 @@ class OperatorWindow(QWidget):
         if reply.get("cmd") in DEVICE_COMMANDS:
             self.devices_overlay.handle_reply(reply)
             return
+        if reply.get("cmd") in ("login", "login_badge"):
+            if self.login_overlay.isVisible():
+                self.login_overlay.handle_reply(reply)
+            return
         if not self._is_refreshing:
             return
         if reply.get("ok") and "refreshed" in reply:
             self._end_refresh()
             if not reply["refreshed"]:
                 self._show_notice(REFRESH_FAILED)
+                self.login_overlay.show_refresh_failed()
         elif not reply.get("ok") and self._refresh_is_alone:
             self._end_refresh()
             self._show_notice(f"Config not refreshed - {reply.get('error', 'Command failed')}")
+            self.login_overlay.show_refresh_failed()
 
     def _send(self, command: str, **fields) -> None:
         if self._is_busy:
@@ -688,10 +817,11 @@ class OperatorWindow(QWidget):
             return
         item = self._pending_item
         self._dismiss_confirmation()
-        if command == "select_item":
-            self._send(command, item=item)
+        fields = {"item": item} if command == "select_item" else COMMAND_FIELDS.get(command, {})
+        if command in SUPERVISOR_COMMANDS and self._needs_supervisor():
+            self._ask_supervisor(command, fields)
         elif command:
-            self._send(command, **COMMAND_FIELDS.get(command, {}))
+            self._send(command, **fields)
 
     def _dismiss_confirmation(self) -> None:
         self._pending_command = None

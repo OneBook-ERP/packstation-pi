@@ -33,6 +33,7 @@ class StubErp:
         self.cartons: dict[str, dict] = {}
         self.posts: list[str] = []
         self.config = CONFIG_REPLY
+        self.operators = None  # the get_station_operators reply, when the ERP app has it
         self._port = port
         self._server = None
         self.start()
@@ -60,6 +61,8 @@ class StubErp:
                 pass
 
             def do_GET(self):
+                if self.path.endswith("get_station_operators") and erp.operators is not None:
+                    return self._reply({"message": erp.operators})
                 self._reply({"message": erp.config})
 
             def do_POST(self):
@@ -103,12 +106,13 @@ class SwitchablePrinter(SimulatedPrinter):
 class Station:
     """The real service, store, sync worker and socket server wired to a stub ERP."""
 
-    def __init__(self, directory: Path, erp: StubErp):
+    def __init__(self, directory: Path, erp: StubErp, login: bool = False):
         self.clock = FakeClock()
         self.scale = SimulatedScale()
         self.printer = SwitchablePrinter()
         self.directory = directory
-        self.config = StationConfig("S01", erp.url, "demo", "demo", directory / "station.db")
+        self.config = StationConfig("S01", erp.url, "demo", "demo", directory / "station.db",
+                                    login_required=login)
         self.socket_path = directory / "ui.sock"
         self.start_service()
 
@@ -293,3 +297,32 @@ def test_switching_items_between_two_cartons_syncs_each_with_its_own_snapshot(st
     restarted = station.service.tick()
     assert (restarted.active_item, restarted.target_g) == ("BEANS-1000", 1000)
 
+
+
+def test_operators_cached_online_log_in_offline_and_the_erp_learns_who_packed(erp):
+    from operator_fixtures import ASHA_PIN, RAVI_PIN, erp_reply
+
+    erp.operators = erp_reply()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="e2e") as directory:
+        station = Station(Path(directory), erp, login=True)
+        try:
+            assert station.worker.pull_config() is not None
+            erp.stop()  # offline from here on
+            station.stop_service()
+            station.start_service()
+            assert station.weigh_pack().pack_count == 0  # nobody logged in: not counted
+            wrong = station.command(cmd="login", operator_id="OP-ASHA", pin="0000")
+            assert (wrong["ok"], wrong["attempts_left"]) == (False, 4)
+            assert station.command(cmd="login", operator_id="OP-ASHA", pin=ASHA_PIN) == {
+                "ok": True, "cmd": "login"}
+            station.weigh_packs(3)
+            assert station.command(cmd="logout") == {"ok": True, "cmd": "logout"}
+            station.command(cmd="login", operator_id="OP-RAVI", pin=RAVI_PIN)
+            assert station.weigh_pack().pack_count == 4
+            assert station.command(cmd="close_partial") == {"ok": True}
+            erp.start()
+            assert station.worker.push_pending() == 1
+            [carton] = erp.cartons.values()
+            assert (carton["operator_id"], carton["closed_by_id"]) == ("OP-ASHA", "OP-RAVI")
+        finally:
+            station.stop_service()

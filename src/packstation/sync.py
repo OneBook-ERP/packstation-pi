@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import requests
 
 from packstation.config import StationConfig
+from packstation.operators import parse_operator_reply
 from packstation.store import CartonRecord, CartonStore
 
 LOGGER = logging.getLogger(__name__)
@@ -124,8 +125,16 @@ class SyncWorker:
         return self.pull_config() is not None
 
     def _pull_config(self) -> ItemConfig | None:
+        """The item config, then (when the ERP answered at all) the operator list."""
         try:
             reply = self._request("get", "get_station_config", None)
+        except requests.RequestException as error:
+            LOGGER.warning("Config pull failed: %s", self._describe(error))
+            self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
+            self.last_attempt_succeeded = False
+            return None
+        self._pull_operators()
+        try:
             item_config, items = parse_station_config(reply)
         except InvalidMasterData as error:
             LOGGER.error("Ignoring invalid master data from the ERP: %s", error)
@@ -143,6 +152,22 @@ class SyncWorker:
         self._store.save_item_list([vars(item) for item in items])
         self._store.mark_config_pulled()
         return item_config
+
+    def _pull_operators(self) -> None:
+        """Cache the operators allowed at this station; any failure keeps the cached list.
+
+        An ERP app without get_station_operators (older than operator login) is not an error
+        worth more than a log line: logins then use the cache, or none is possible yet.
+        """
+        try:
+            reply = self._request("get", "get_station_operators", None)
+            if reply.status_code != 200:
+                raise ValueError(f"status {reply.status_code}")
+            operators, hashing = parse_operator_reply(reply.json()["message"])
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            LOGGER.warning("Operator list not pulled: %s", self._describe(error))
+            return
+        self._store.save_operators(operators, hashing)
 
     def run_forever(self, interval_s: float = 10.0) -> None:
         """Sync until stop() is called; push and config pull each keep their own timer."""
@@ -325,6 +350,8 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "is_partial": carton.is_partial,
         "closed_at": carton.closed_at,
         "reprint_count": carton.reprint_count,
+        "operator_id": carton.operator_id,
+        "closed_by_id": carton.closed_by_id,
         "packs": [
             {"sequence": number, "weight_grams": weight, "weighed_at": pack.weighed_at}
             for number, (pack, weight) in enumerate(zip(carton.packs, weights), start=1)

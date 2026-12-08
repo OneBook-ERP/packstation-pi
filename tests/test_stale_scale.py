@@ -22,7 +22,8 @@ class Rig:
         self.scale = SerialScale(pty_pair[1], 9600, parse_test_line, clock=self.clock)
         store = CartonStore(tmp_path / "station.db", station_code="PS-1")
         store.save_item_config(ITEM_CONFIG)
-        config = StationConfig("PS-1", "http://erp", "k", "s", tmp_path / "station.db")
+        config = StationConfig("PS-1", "http://erp", "k", "s", tmp_path / "station.db",
+                               login_required=False)
         self.service = StationService(
             config, self.scale, SimulatedPrinter(), store,
             counter_factory=lambda target, tolerance, packs: PackCounter(

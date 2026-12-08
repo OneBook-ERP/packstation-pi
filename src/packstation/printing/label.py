@@ -57,6 +57,7 @@ class LabelContent:
     is_partial: bool
     items_per_pack: int = 1
     qty: int | None = None
+    operator_name: str | None = None  # printed only when the station config asks for it
 
     @property
     def quantity(self) -> int:
@@ -205,9 +206,9 @@ def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) 
     """Place every field inside the label.
 
     Top to bottom: item name (one or two lines), quantity, packs "by weight check"; then
-    PARTIAL, weight, closed time and station beside the QR code; the carton code along the
-    bottom. When the label is too short for the lines beside the QR code, the station goes
-    first, then the closed time.
+    PARTIAL, weight, closed time, station and (when configured) the operator beside the QR
+    code; the carton code along the bottom. When the label is too short for the lines beside
+    the QR code, the operator goes first, then the station, then the closed time.
     """
     width, height = size.width_dots, size.height_dots
     margin = max(12, round(min(width, height) * 0.04))
@@ -249,6 +250,7 @@ def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) 
         (f"WEIGHT: {format_weight(content.total_weight_g)}", 0.8),
         (f"CLOSED {content.closed_at:%Y-%m-%d %H:%M}", 0.7),
         (f"STATION: {sanitize_text(content.station_code)}", 0.7),
+        (f"PACKED BY: {sanitize_text(content.operator_name)}", 0.7) if content.operator_name else None,
     ]
     column = qr.x - gap - margin
     texts.extend(place_block([line for line in lines if line], fonts, unit, margin, y, column, gap, block_bottom))

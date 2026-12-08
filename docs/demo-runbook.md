@@ -11,7 +11,8 @@ From the Mac, copy the repository and run the installer on the Pi:
 The same two commands upgrade a running station. The installer:
 
 - creates `~/packstation/venv` and installs the package;
-- writes `~/packstation/config.json` only when it is missing (mode 600);
+- writes `~/packstation/config.json` only when it is missing (mode 600), with operator login on
+  (`login_required`, see "Operator login");
 - installs the user units `packstation.service` (the weighing service, enabled) and
   `packstation-ui.service` (the operator app, `Restart=always`, restarts within 2 s of a crash);
 - adds ONE line to `~/.config/labwc/autostart`, `systemctl --user start packstation-ui.service`
@@ -118,6 +119,48 @@ needs a service started with `--simulate-scale` (or `--simulate`) and a socket p
         --socket /run/user/1000/packstation/ui.sock
 
 (this counts real packs into the live carton; point it at a throwaway service for a clean test).
+
+## Operator login
+
+Every new station requires a login (`"login_required": true`, the default and what the installer
+writes). Operators are Pack Operators in ERPNext (operator id, name, Operator or Supervisor, all
+stations or a list, enabled); set each PIN (4 to 6 digits) and, optionally, the ID badge with
+**Set PIN** / **Set Badge** on the operator form. ERPNext keeps only salted PBKDF2 hashes; the
+station pulls them with its item config (every 10 s and on Refresh) and checks logins offline, so
+a station must have reached ERPNext once. A fresh station that never did shows "No operators loaded
+- connect to ERP once" with a "Refresh from ERP" button.
+
+- Log in: tap your name, type the PIN on the keypad on the screen, OK. Or scan your badge (a USB
+  barcode scanner that types the code and Enter; nothing to configure). A badge scanned while
+  someone else is logged in takes over the station.
+- Five wrong PINs in a row lock that operator for 60 s (shown as a countdown; survives a restart).
+- While nobody is logged in the screen shows the weight, but no pack is counted and no carton opens.
+  A pack already on the scale at login must be lifted first.
+- Log out with the name button on the top bar. The screen locks after `auto_lock_minutes` (default
+  15, `0` = never) without a pack or a touch. A service restart also locks.
+- An open carton survives a logout or lock and stays the opener's; the next operator to log in
+  continues it (journalled as a handover). Each carton records who opened it and who closed it, and
+  ERPNext stores both (Packed By, Closed By). Reprints record who asked.
+- Switching items and "Label done by hand" need a Supervisor: a logged-in supervisor does it
+  directly; otherwise a supervisor taps their name and types their PIN (or scans their badge) on the
+  confirmation. The supervisor is recorded. Devices and Refresh work for every logged-in operator
+  (Devices only shows on the login screen once someone is logged in; Refresh works there).
+- `"label_show_operator": true` prints "PACKED BY: <name>" on the label (default off).
+- The journal is the `operator_events` table in `station.db` (logins, logouts, idle locks, wrong
+  PINs, lockouts, handovers, supervisor actions); PINs and badge codes are never stored or logged.
+  `station.db` is made readable by its owner only, because it holds the hashes.
+
+Demo and simulator without operators: set `"login_required": false` in `~/packstation/config.json`
+and restart the service; the station then works exactly as before login existed (cartons carry no
+operator). The installer never changes an existing config, so an upgraded station without the key
+asks for a login; add the key to keep the old behaviour. Over the socket:
+`{"cmd": "login", "operator_id": "<id>", "pin": "<pin>"}`, `{"cmd": "login_badge", "code": "<code>"}`,
+`{"cmd": "logout"}`; while nobody is logged in every carton or device command is refused with
+"Log in first" (`sim_weight` still works).
+
+Upgrading to the login release: upgrade the ERPNext app (`bench migrate`) before or with the
+stations. An older ERPNext app has no operator list: the station logs "Operator list not pulled" and
+keeps its cache, and the older app ignores the new `operator_id` / `closed_by_id` carton fields.
 
 ## Connecting the scale and the printer (Devices)
 

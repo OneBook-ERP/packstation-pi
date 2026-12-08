@@ -1,6 +1,8 @@
 """SQLite store that owns all carton state."""
 
+import contextlib
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -9,12 +11,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from packstation.codes import generate_carton_code
+from packstation.operators import BadgeHashing, CachedOperator
 
 SYNC_EXCERPT_LIMIT = 200
 CONFIG_PULLED_AT = "config_pulled_at"
 ITEM_LIST = "item_list"
 ACTIVE_ITEM = "active_item"
 ITEM_NOTICE = "item_notice"
+BADGE_HASHING = "badge_hashing"
+OPERATORS_PULLED_AT = "operators_pulled_at"
+OPERATOR_COLUMNS = (
+    "operator_id", "full_name", "role", "pin_salt", "pin_iterations", "pin_hash", "badge_hash"
+)
 ITEM_CONFIG_FIELDS = (
     "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack"
 )
@@ -62,16 +70,47 @@ CREATE TABLE IF NOT EXISTS item_switches (
     old_item TEXT,
     new_item TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS operators (
+    operator_id TEXT PRIMARY KEY,
+    position INTEGER NOT NULL,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    pin_salt TEXT,
+    pin_iterations INTEGER,
+    pin_hash TEXT,
+    badge_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS operator_lockouts (
+    operator_id TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL,
+    locked_until TEXT
+);
+CREATE TABLE IF NOT EXISTS operator_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    operator_id TEXT,
+    carton_code TEXT,
+    detail TEXT
+);
 """
-ADDED_COLUMNS = (
-    ("sync_failed_status", "INTEGER"),
-    ("sync_failed_body", "TEXT"),
-    ("item_name", "TEXT"),
-    ("label_skipped_reason", "TEXT"),
-    ("label_skipped_at", "TEXT"),
-    ("reprint_synced_count", "INTEGER"),
-    ("items_per_pack", "INTEGER NOT NULL DEFAULT 1"),
-)
+ADDED_COLUMNS = {
+    "cartons": (
+        ("sync_failed_status", "INTEGER"),
+        ("sync_failed_body", "TEXT"),
+        ("item_name", "TEXT"),
+        ("label_skipped_reason", "TEXT"),
+        ("label_skipped_at", "TEXT"),
+        ("reprint_synced_count", "INTEGER"),
+        ("items_per_pack", "INTEGER NOT NULL DEFAULT 1"),
+        ("operator_id", "TEXT"),
+        ("operator_name", "TEXT"),
+        ("closed_by_id", "TEXT"),
+        ("label_skipped_by", "TEXT"),
+    ),
+    "reprints": (("operator_id", "TEXT"),),
+    "item_switches": (("operator_id", "TEXT"),),
+}
 PACKS_INDEX = "CREATE INDEX IF NOT EXISTS packs_by_carton ON packs (carton_id)"
 METADATA_UPSERT = (
     "INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -110,6 +149,10 @@ class CartonRecord:
     label_skipped_reason: str | None = None
     label_skipped_at: str | None = None
     items_per_pack: int = 1
+    operator_id: str | None = None
+    operator_name: str | None = None
+    closed_by_id: str | None = None
+    label_skipped_by: str | None = None
 
     @property
     def qty(self) -> int:
@@ -134,7 +177,11 @@ def utc_now() -> datetime:
 
 
 class CartonStore:
-    """Durable carton storage: WAL with full synchronous writes."""
+    """Durable carton storage: WAL with full synchronous writes.
+
+    The database also caches the operators' PIN and badge hashes, so it is made readable by its
+    owner only.
+    """
 
     def __init__(
         self,
@@ -145,6 +192,7 @@ class CartonStore:
         self._station_code = station_code
         self._clock = clock
         self._lock = threading.RLock()
+        self.operators_version = 0
         self._connection = sqlite3.connect(db_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
@@ -152,6 +200,7 @@ class CartonStore:
         with self._connection:
             self._connection.executescript(SCHEMA)
             self._upgrade_schema()
+        _make_private(Path(db_path))
 
     def open_carton(
         self,
@@ -161,19 +210,24 @@ class CartonStore:
         packs_per_carton: int,
         item_name: str | None = None,
         items_per_pack: int = 1,
+        operator_id: str | None = None,
+        operator_name: str | None = None,
     ) -> CartonRecord:
         """Start a new carton with a fresh code; only one may be open.
 
-        The item and its settings, items per pack included, are snapshotted on the carton.
+        The item and its settings, items per pack included, are snapshotted on the carton, and
+        so is the operator logged in (who packs it).
         """
         with self._lock, self._connection:
             if self.current_open_carton() is not None:
                 raise ValueError("A carton is already open")
             cursor = self._connection.execute(
                 "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton,"
-                " opened_at, item_name, items_per_pack) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                " opened_at, item_name, items_per_pack, operator_id, operator_name)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (generate_carton_code(self._station_code), item, target_g, tolerance_g,
-                 packs_per_carton, self._timestamp(), item_name, items_per_pack),
+                 packs_per_carton, self._timestamp(), item_name, items_per_pack, operator_id,
+                 operator_name),
             )
             return self._load(cursor.lastrowid)
 
@@ -215,15 +269,17 @@ class CartonStore:
             ).fetchone()
             return self._load(row["id"]) if row else None
 
-    def close_carton(self, carton_id: int, is_partial: bool) -> CartonRecord:
+    def close_carton(
+        self, carton_id: int, is_partial: bool, closed_by_id: str | None = None
+    ) -> CartonRecord:
         """Close a carton; fewer packs than planned requires is_partial."""
         with self._lock, self._connection:
             carton = self._load(carton_id)
             self._check_can_close(carton, is_partial)
             self._connection.execute(
-                "UPDATE cartons SET status = 'closed', is_partial = ?, closed_at = ?"
-                " WHERE id = ?",
-                (int(is_partial), self._timestamp(), carton_id),
+                "UPDATE cartons SET status = 'closed', is_partial = ?, closed_at = ?,"
+                " closed_by_id = ? WHERE id = ?",
+                (int(is_partial), self._timestamp(), closed_by_id, carton_id),
             )
             return self._load(carton_id)
 
@@ -241,28 +297,36 @@ class CartonStore:
                 (self._timestamp(), carton_id),
             )
 
-    def skip_label(self, carton_id: int, reason: str) -> None:
+    def skip_label(self, carton_id: int, reason: str, skipped_by: str | None = None) -> None:
         """Count a carton as printed because a supervisor handled the label by hand."""
         with self._lock, self._connection:
             now = self._timestamp()
             self._connection.execute(
                 "UPDATE cartons SET printed_at = ?, label_skipped_reason = ?,"
-                " label_skipped_at = ? WHERE id = ?",
-                (now, reason, now, carton_id),
+                " label_skipped_at = ?, label_skipped_by = ? WHERE id = ?",
+                (now, reason, now, skipped_by, carton_id),
             )
 
-    def mark_reprinted(self, carton_id: int) -> int:
-        """Log a reprint of the same code and return the new reprint count."""
+    def mark_reprinted(self, carton_id: int, operator_id: str | None = None) -> int:
+        """Log a reprint of the same code (and who asked) and return the new reprint count."""
         with self._lock, self._connection:
             self._connection.execute(
-                "INSERT INTO reprints (carton_id, reprinted_at) VALUES (?, ?)",
-                (carton_id, self._timestamp()),
+                "INSERT INTO reprints (carton_id, reprinted_at, operator_id) VALUES (?, ?, ?)",
+                (carton_id, self._timestamp(), operator_id),
             )
             self._connection.execute(
                 "UPDATE cartons SET reprint_count = reprint_count + 1 WHERE id = ?",
                 (carton_id,),
             )
             return self._load(carton_id).reprint_count
+
+    def reprint_log(self, carton_id: int) -> list[tuple[str | None]]:
+        """Who asked for each reprint of a carton, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT operator_id FROM reprints WHERE carton_id = ? ORDER BY id", (carton_id,)
+            ).fetchall()
+        return [(row[0],) for row in rows]
 
     def unsynced_cartons(self) -> list[CartonRecord]:
         """Closed cartons not yet confirmed by the ERP, oldest first."""
@@ -372,8 +436,9 @@ class CartonStore:
         value = self.get_metadata(ACTIVE_ITEM)
         return complete_item_config(json.loads(value)) if value else None
 
-    def set_active_item(self, item_config: dict) -> None:
-        """Make an item active; a change of item (not of its settings) is logged with the time."""
+    def set_active_item(self, item_config: dict, operator_id: str | None = None) -> None:
+        """Make an item active; a change of item (not of its settings) is logged with the time
+        and who switched (None when the station switched on its own or login is off)."""
         with self._lock, self._connection:
             previous = self.get_active_item()
             old_item = previous["item"] if previous else None
@@ -382,8 +447,9 @@ class CartonStore:
             )
             if old_item != item_config["item"]:
                 self._connection.execute(
-                    "INSERT INTO item_switches (switched_at, old_item, new_item) VALUES (?, ?, ?)",
-                    (self._timestamp(), old_item, item_config["item"]),
+                    "INSERT INTO item_switches (switched_at, old_item, new_item, operator_id)"
+                    " VALUES (?, ?, ?, ?)",
+                    (self._timestamp(), old_item, item_config["item"], operator_id),
                 )
 
     def item_switches(self) -> list[tuple[str, str | None, str]]:
@@ -393,6 +459,96 @@ class CartonStore:
                 "SELECT switched_at, old_item, new_item FROM item_switches ORDER BY id"
             ).fetchall()
         return [(row[0], row[1], row[2]) for row in rows]
+
+    def item_switch_log(self) -> list[tuple[str, str | None, str, str | None]]:
+        """Every change of the active item with who switched, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT switched_at, old_item, new_item, operator_id FROM item_switches ORDER BY id"
+            ).fetchall()
+        return [tuple(row) for row in rows]
+
+    # --- operators ------------------------------------------------------------------------------
+
+    def save_operators(self, operators: list[CachedOperator], hashing: BadgeHashing | None) -> None:
+        """Replace the cached operators with a pull from the ERP; an unchanged list is not rewritten."""
+        with self._lock, self._connection:
+            unchanged = operators == self.get_operators() and hashing == self.get_badge_hashing()
+            self._connection.execute(METADATA_UPSERT, (OPERATORS_PULLED_AT, self._timestamp()))
+            if unchanged:
+                return
+            self._connection.execute("DELETE FROM operators")
+            self._connection.executemany(
+                f"INSERT INTO operators (position, {', '.join(OPERATOR_COLUMNS)})"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(index, *(getattr(operator, name) for name in OPERATOR_COLUMNS))
+                 for index, operator in enumerate(operators)],
+            )
+            value = json.dumps(vars(hashing)) if hashing else ""
+            self._connection.execute(METADATA_UPSERT, (BADGE_HASHING, value))
+            self.operators_version += 1
+
+    def get_operators(self) -> list[CachedOperator]:
+        with self._lock:
+            rows = self._connection.execute(
+                f"SELECT {', '.join(OPERATOR_COLUMNS)} FROM operators ORDER BY position"
+            ).fetchall()
+        return [CachedOperator(*row) for row in rows]
+
+    def get_badge_hashing(self) -> BadgeHashing | None:
+        value = self.get_metadata(BADGE_HASHING)
+        return BadgeHashing(**json.loads(value)) if value else None
+
+    def operators_pulled_at(self) -> datetime | None:
+        """When the operator list last came from the ERP; None if it never did."""
+        value = self.get_metadata(OPERATORS_PULLED_AT)
+        return datetime.fromisoformat(value) if value else None
+
+    def get_lockouts(self) -> dict[str, tuple[int, datetime | None]]:
+        """Wrong-PIN counts and lockout ends, by operator."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT operator_id, failures, locked_until FROM operator_lockouts"
+            ).fetchall()
+        return {row[0]: (row[1], datetime.fromisoformat(row[2]) if row[2] else None) for row in rows}
+
+    def set_lockout(self, operator_id: str, failures: int, locked_until: datetime | None) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO operator_lockouts (operator_id, failures, locked_until) VALUES (?, ?, ?)"
+                " ON CONFLICT(operator_id) DO UPDATE SET failures = excluded.failures,"
+                " locked_until = excluded.locked_until",
+                (operator_id, failures, self._timestamp(locked_until) if locked_until else None),
+            )
+
+    def clear_lockout(self, operator_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "DELETE FROM operator_lockouts WHERE operator_id = ?", (operator_id,)
+            )
+
+    def add_event(
+        self,
+        kind: str,
+        operator_id: str | None,
+        carton_code: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Journal of logins, logouts, locks, handovers and supervisor actions (never a PIN)."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO operator_events (at, kind, operator_id, carton_code, detail)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (self._timestamp(), kind, operator_id, carton_code, detail),
+            )
+
+    def events(self) -> list[tuple]:
+        """The journal as (at, kind, operator_id, carton_code, detail), oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT at, kind, operator_id, carton_code, detail FROM operator_events ORDER BY id"
+            ).fetchall()
+        return [tuple(row) for row in rows]
 
     def get_item_notice(self) -> str | None:
         """Why the station changed the active item on its own, until the operator moves on."""
@@ -424,10 +580,11 @@ class CartonStore:
 
     def _upgrade_schema(self) -> None:
         """Additive migration: add whatever an older database lacks, then the indexes."""
-        existing = {row["name"] for row in self._connection.execute("PRAGMA table_info(cartons)")}
-        for name, kind in ADDED_COLUMNS:
-            if name not in existing:
-                self._connection.execute(f"ALTER TABLE cartons ADD COLUMN {name} {kind}")
+        for table, columns in ADDED_COLUMNS.items():
+            existing = {row["name"] for row in self._connection.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns:
+                if name not in existing:
+                    self._connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         self._connection.execute(PACKS_INDEX)
 
     def _check_can_close(self, carton: CartonRecord, is_partial: bool) -> None:
@@ -466,5 +623,17 @@ class CartonStore:
             label_skipped_reason=row["label_skipped_reason"],
             label_skipped_at=row["label_skipped_at"],
             items_per_pack=row["items_per_pack"],
+            operator_id=row["operator_id"],
+            operator_name=row["operator_name"],
+            closed_by_id=row["closed_by_id"],
+            label_skipped_by=row["label_skipped_by"],
         )
+
+
+def _make_private(path: Path) -> None:
+    """Owner-only access to the database and its WAL files (they hold operator hashes)."""
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        with contextlib.suppress(OSError):
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
 

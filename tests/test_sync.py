@@ -32,6 +32,8 @@ class FakeErp:
         self.carton_replies = {}
         self.reprint_status = 200
         self.reprint_counts = {}
+        self.operators_status = 200
+        self.operators_message = None  # None: an ERP app without get_station_operators (404)
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -59,6 +61,11 @@ class FakeErp:
 
             def do_GET(self):
                 erp.requests.append((self.path, self.headers.get("Authorization"), None))
+                if self.path.endswith("get_station_operators"):
+                    if erp.operators_message is None or erp.operators_status != 200:
+                        return self._reply(erp.operators_status if erp.operators_message else 404,
+                                           {"exc": "no"})
+                    return self._reply(200, {"message": erp.operators_message})
                 if erp.config_status != 200:
                     return self._reply(erp.config_status, {"exc": "boom"})
                 self._reply(200, {"message": erp.config_message})

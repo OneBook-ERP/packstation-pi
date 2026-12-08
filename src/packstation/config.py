@@ -15,6 +15,8 @@ from packstation.weighing import HOLD_MS
 DEFAULT_SCALE_STALE_AFTER_S = DEFAULT_STALE_AFTER_SECONDS
 LABEL_WIDTH_RANGE_MM = (50, 120)
 LABEL_HEIGHT_RANGE_MM = (30, 300)
+DEFAULT_AUTO_LOCK_MINUTES = 15
+AUTO_LOCK_RANGE_MINUTES = (0, 720)  # 0: never lock on idle
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,10 @@ class StationConfig:
     label_width_mm: int = DEFAULT_LABEL_WIDTH_MM
     label_height_mm: int = DEFAULT_LABEL_HEIGHT_MM
     reduce_motion: bool = False
+    # Operator login: on for every new station; false turns the whole login flow off (demo, sim).
+    login_required: bool = True
+    auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES
+    label_show_operator: bool = False
 
     @property
     def label_size(self) -> LabelSize:
@@ -41,9 +47,16 @@ class StationConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError(f"{name} must be a whole number of mm from {low} to {high}, got {value!r}")
-        if not isinstance(self.reduce_motion, bool):
-            raise ValueError(  # noqa: TRY004 - every config error is a ValueError
-                f"reduce_motion must be true or false, got {self.reduce_motion!r}"
+        for name in ("reduce_motion", "login_required", "label_show_operator"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(  # noqa: TRY004 - every config error is a ValueError
+                    f"{name} must be true or false, got {getattr(self, name)!r}"
+                )
+        low, high = AUTO_LOCK_RANGE_MINUTES
+        minutes = self.auto_lock_minutes
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or not low <= minutes <= high:
+            raise ValueError(
+                f"auto_lock_minutes must be a whole number from {low} (never) to {high}, got {minutes!r}"
             )
         if not 0 < self.scale_stale_after_s < HOLD_MS / 1000:
             raise ValueError(
@@ -65,4 +78,7 @@ class StationConfig:
             label_width_mm=values.get("label_width_mm", DEFAULT_LABEL_WIDTH_MM),
             label_height_mm=values.get("label_height_mm", DEFAULT_LABEL_HEIGHT_MM),
             reduce_motion=values.get("reduce_motion", False),
+            login_required=values.get("login_required", True),
+            auto_lock_minutes=values.get("auto_lock_minutes", DEFAULT_AUTO_LOCK_MINUTES),
+            label_show_operator=values.get("label_show_operator", False),
         )
