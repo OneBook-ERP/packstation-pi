@@ -32,6 +32,7 @@ class StubErp:
     def __init__(self, port: int = 0):
         self.cartons: dict[str, dict] = {}
         self.posts: list[str] = []
+        self.config = CONFIG_REPLY
         self._port = port
         self._server = None
         self.start()
@@ -59,7 +60,7 @@ class StubErp:
                 pass
 
             def do_GET(self):
-                self._reply({"message": CONFIG_REPLY})
+                self._reply({"message": erp.config})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -246,3 +247,49 @@ def test_unprinted_carton_blocks_packing_until_it_is_reprinted(station, erp):
     station.command(cmd="sim_weight", grams=0)
     station.service.tick()
     assert station.weigh_pack().pack_count == 1
+
+
+BEANS_ROW = {
+    "item": "BEANS-1000",
+    "item_name": "Kidney Beans 1 kg",
+    "target_weight_grams": 1000,
+    "tolerance_grams": 20,
+    "packs_per_carton": 4,
+    "items_per_pack": 12,
+}
+
+
+def test_switching_items_between_two_cartons_syncs_each_with_its_own_snapshot(station, erp):
+    default = {key: value for key, value in CONFIG_REPLY.items() if key != "station_code"}
+    erp.config = {**CONFIG_REPLY, "default_item": "RICE-4500", "items": [default, BEANS_ROW]}
+    assert station.worker.pull_config() is not None
+    state = station.service.tick()
+    assert [entry["item"] for entry in state.items] == ["RICE-4500", "BEANS-1000"]
+
+    station.weigh_packs(3)
+    assert station.command(cmd="select_item", item="BEANS-1000") == {
+        "ok": False, "error": "Finish the open carton first"
+    }
+    assert station.command(cmd="close_partial") == {"ok": True}
+    assert station.command(cmd="select_item", item="BEANS-1000") == {"ok": True}
+    assert station.weigh_pack(4500).pack_count == 0
+    for _ in range(4):
+        assert station.weigh_pack(1000).verdict == "accepted"
+    assert station.command(cmd="close_carton") == {"ok": True}
+
+    assert station.worker.push_pending() == 2
+    rice, beans = erp.cartons.values()
+    snapshot = ("item", "item_name", "target_weight_grams", "tolerance_grams", "packs_per_carton",
+                "items_per_pack", "pack_count", "qty", "is_partial")
+    assert [rice[key] for key in snapshot] == [
+        "RICE-4500", "Basmati 4.5 kg", 4500, 100, 10, 1, 3, 3, True]
+    assert [beans[key] for key in snapshot] == [
+        "BEANS-1000", "Kidney Beans 1 kg", 1000, 20, 4, 12, 4, 48, False]
+    assert station.worker.push_pending() == 0
+    assert len(erp.posts) == 2
+
+    station.stop_service()
+    station.start_service()
+    restarted = station.service.tick()
+    assert (restarted.active_item, restarted.target_g) == ("BEANS-1000", 1000)
+

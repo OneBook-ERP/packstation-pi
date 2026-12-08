@@ -20,13 +20,16 @@ from packstation.printing.transport import PrinterError, PrinterTransport
 from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
-from packstation.store import CartonRecord, CartonStore
+from packstation.store import CartonRecord, CartonStore, complete_item_config
 from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict
 
 LOGGER = logging.getLogger(__name__)
 NO_CONFIGURATION_MESSAGE = "No station configuration yet"
 PRINTER_BUSY_MESSAGE = "Printer is busy"
 SKIP_REASON_LIMIT = 200
+SWITCH_REFUSED_MESSAGE = "Finish the open carton first"
+SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
+SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
 CounterFactory = Callable[[float, float, int], PackCounter]
 
 
@@ -55,6 +58,11 @@ class StationState:
     the ERP (None if it never did). items_per_pack belongs to the listed carton (snapshotted
     when it opened) or, with none listed, to the item config; qty is the pieces of the listed
     packs (packs times items per pack).
+
+    items lists every item the operator may switch to (item config fields, the default first);
+    active_item is the item new cartons are opened with. item_switch_blocked says why a switch
+    is not possible now (a carton is open or a label is waiting), None when it is.
+    item_notice says why the station changed the active item on its own.
     """
 
     verdict: str
@@ -80,6 +88,10 @@ class StationState:
     config_age_s: int | None = None
     items_per_pack: int = 1
     qty: int = 0
+    items: list[dict] = field(default_factory=list)
+    active_item: str = ""
+    item_switch_blocked: str | None = None
+    item_notice: str | None = None
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -133,6 +145,8 @@ class StationService:
         self._reset_weight: tuple[int | None] | None = None
         self._last_state: StationState | None = None
         self._closed_platform_loaded: bool | None = None if self._last_closed is None else True
+        self._items: list[dict] = []
+        self._item_notice = store.get_item_notice()
 
     def _unprinted_error(self) -> str | None:
         if self._pending is None or self._is_printing:
@@ -169,7 +183,7 @@ class StationService:
         self._last_weight = reading.weight_g if reading else None
         self._last_is_stable = reading.is_stable if reading else True
         self._update_closed_screen()
-        item_config = self._store.get_item_config()
+        item_config = self._active_item_config()
         if self._pending is not None:
             return self._blocked_state(item_config)
         counter = self._counter_for(item_config)
@@ -272,6 +286,83 @@ class StationService:
             self._last_closed = self._store.last_closed_carton()
             self._refresh_pending()
 
+    def select_item(self, item: str | None) -> None:
+        """Make another listed item active; only between cartons, never with a label waiting."""
+        with self._lock:
+            if self._open is not None:
+                raise ValueError(SWITCH_REFUSED_MESSAGE)
+            if self._pending is not None:
+                raise ValueError(f"Print the label for {self._pending.code} first")
+            items = self._item_list(self._store.get_item_config())
+            chosen = next((entry for entry in items if entry["item"] == item), None)
+            if chosen is None:
+                raise ValueError(f"Item {item} is not set up for this station")
+            self._set_item_notice(None)
+            self._make_active(chosen)
+
+    def _make_active(self, item_config: dict) -> None:
+        """Persist and log the active item; a new item rebuilds the counter for its target."""
+        previous = self._store.get_active_item()
+        if previous == item_config:
+            return
+        self._store.set_active_item(item_config)
+        old_item = previous["item"] if previous else None
+        if old_item == item_config["item"]:
+            return
+        LOGGER.info("Active item changed from %s to %s", old_item, item_config["item"])
+        self._reset_weight = (self._last_weight,)
+        self._counter_key = None
+
+    def _item_list(self, default: dict | None) -> list[dict]:
+        """The cached items, with the default item's own config taking its place (or first)."""
+        items = self._store.get_item_list()
+        if default is None:
+            return items
+        default = complete_item_config(default)
+        if not any(entry["item"] == default["item"] for entry in items):
+            return [default, *items]
+        return [default if entry["item"] == default["item"] else entry for entry in items]
+
+    def _active_item_config(self) -> dict | None:
+        """The item to weigh against, refreshed with its latest settings.
+
+        A config refresh never changes the chosen item. An item no longer listed stays active
+        while a carton is open or a label waits; at the next carton boundary the default takes
+        over and item_notice says so.
+        """
+        default = self._store.get_item_config()
+        self._items = self._item_list(default)
+        active = self._store.get_active_item()
+        if active is None:
+            if default is not None:
+                self._make_active(complete_item_config(default))
+            return default
+        listed = next((entry for entry in self._items if entry["item"] == active["item"]), None)
+        if listed is not None:
+            self._make_active(listed)
+            return listed
+        if default is None or self._open is not None or self._pending is not None:
+            return active
+        default = complete_item_config(default)
+        self._set_item_notice(
+            f"{active['item_name']} is no longer set up - now packing {default['item_name']}"
+        )
+        LOGGER.warning("Item %s is no longer listed for this station", active["item"])
+        self._make_active(default)
+        return default
+
+    def _set_item_notice(self, text: str | None) -> None:
+        if text != self._item_notice:
+            self._store.set_item_notice(text)
+            self._item_notice = text
+
+    def _switch_blocked_reason(self) -> str | None:
+        if self._open is not None:
+            return SWITCH_BLOCKED_BY_CARTON
+        if self._pending is not None:
+            return SWITCH_BLOCKED_BY_LABEL
+        return None
+
     def handle_command(self, request: dict) -> dict:
         """Run one interface command and return the reply line."""
         try:
@@ -316,6 +407,9 @@ class StationService:
             return result if isinstance(result, dict) else None
         if name == "skip_label":
             self.skip_label(request.get("reason"))
+            return None
+        if name == "select_item":
+            self.select_item(request.get("item"))
             return None
         if name == "sim_weight" and self._options.allow_simulation:
             self._scale.set_weight(int(request["grams"]))
@@ -377,6 +471,7 @@ class StationService:
                 item_config["item_name"],
                 item_config.get("items_per_pack", 1),
             )
+            self._set_item_notice(None)
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
 
@@ -466,7 +561,7 @@ class StationService:
             pack_count=len(self._open.packs) if self._open else 0,
             packs_per_carton=packs_per_carton,
             carton_code=shown.code if shown else None,
-            item_name=(item_config or {}).get("item_name", ""),
+            item_name=self._shown_item_name(item_config),
             target_g=target_g,
             tolerance_g=tolerance_g,
             is_carton_closed=is_closed_screen,
@@ -482,7 +577,17 @@ class StationService:
             config_age_s=self._config_age_s(),
             items_per_pack=items_per_pack,
             qty=listed.qty if listed else 0,
+            items=self._items,
+            active_item=(item_config or {}).get("item", ""),
+            item_switch_blocked=self._switch_blocked_reason(),
+            item_notice=self._item_notice,
         )
+
+    def _shown_item_name(self, item_config: dict | None) -> str:
+        """The open carton's own item name, otherwise the active item's."""
+        if self._open is not None:
+            return self._open.item_name or self._open.item
+        return (item_config or {}).get("item_name", "")
 
     def _config_age_s(self) -> int | None:
         pulled_at = self._store.config_pulled_at()

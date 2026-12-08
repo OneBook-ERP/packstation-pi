@@ -718,3 +718,95 @@ def test_payload_carries_items_per_pack_and_quantity(store, tmp_path):
     payload = carton_payload(closed, make_config(tmp_path, "http://erp"))
 
     assert (payload["pack_count"], payload["items_per_pack"], payload["qty"]) == (3, 100, 300)
+
+
+BEANS_REPLY = {
+    "item": "BEANS-1KG",
+    "item_name": "Beans 1kg",
+    "target_weight_grams": 1000,
+    "tolerance_grams": 20,
+    "packs_per_carton": 6,
+    "items_per_pack": 24,
+}
+RICE_CACHED = {"item": "RICE-1KG", "item_name": "Rice 1kg", "target_g": 1000.0, "tolerance_g": 5.0,
+               "packs_per_carton": 2, "items_per_pack": 1}
+BEANS_CACHED = {"item": "BEANS-1KG", "item_name": "Beans 1kg", "target_g": 1000, "tolerance_g": 20,
+                "packs_per_carton": 6, "items_per_pack": 24}
+
+
+def listing(*rows):
+    default = {key: CONFIG_REPLY[key] for key in CONFIG_REPLY if key != "station_code"}
+    return {**CONFIG_REPLY, "default_item": "RICE-1KG", "items": [default, *rows]}
+
+
+def test_pull_config_caches_the_item_list_with_the_default_first(erp, store, tmp_path):
+    erp.config_message = listing(BEANS_REPLY)
+
+    default = SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert default.item == "RICE-1KG"
+    assert store.get_item_config() == RICE_CACHED
+    assert store.get_item_list() == [RICE_CACHED, BEANS_CACHED]
+
+
+def test_an_erp_without_an_item_list_lists_only_its_item(erp, store, tmp_path):
+    SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert store.get_item_list() == [RICE_CACHED]
+
+
+def test_the_default_item_is_listed_first_even_when_the_erp_lists_it_later(erp, store, tmp_path):
+    message = listing(BEANS_REPLY)
+    message["items"] = list(reversed(message["items"]))
+    erp.config_message = message
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert [entry["item"] for entry in store.get_item_list()] == ["RICE-1KG", "BEANS-1KG"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"target_weight_grams": 0}, {"tolerance_grams": -1}, {"packs_per_carton": 0},
+    {"items_per_pack": 2.5}, {"item": ""}, {"packs_per_carton": "6"},
+])
+def test_an_invalid_extra_item_is_left_out_and_the_rest_kept(erp, store, tmp_path, bad, caplog):
+    erp.config_message = listing({**BEANS_REPLY, "item": "BAD", **bad}, BEANS_REPLY)
+
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is not None
+
+    assert store.get_item_list() == [RICE_CACHED, BEANS_CACHED]
+    assert "invalid master data" in caplog.text
+
+
+def test_a_repeated_item_is_listed_once(erp, store, tmp_path):
+    erp.config_message = listing(BEANS_REPLY, {**BEANS_REPLY, "target_weight_grams": 2000})
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert store.get_item_list() == [RICE_CACHED, BEANS_CACHED]
+
+
+def test_a_malformed_item_list_keeps_the_cached_config(erp, store, tmp_path):
+    erp.config_message = listing(BEANS_REPLY)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.pull_config()
+    erp.config_message = {**CONFIG_REPLY, "items": "not a list"}
+
+    assert worker.pull_config() is None
+    assert store.get_item_list() == [RICE_CACHED, BEANS_CACHED]
+
+
+def test_payload_carries_the_cartons_own_settings_snapshot(store, tmp_path):
+    from packstation.sync import carton_payload
+
+    carton = store.open_carton("BEANS-1KG", 1000.0, 20.0, 6, item_name="Beans 1kg", items_per_pack=24)
+    store.add_pack(carton.id, 1001.0)
+    closed = store.close_carton(carton.id, is_partial=True)
+
+    payload = carton_payload(closed, make_config(tmp_path, "http://erp"))
+
+    assert {key: payload[key] for key in (
+        "item", "item_name", "target_weight_grams", "tolerance_grams", "packs_per_carton",
+        "items_per_pack", "qty")} == {
+        "item": "BEANS-1KG", "item_name": "Beans 1kg", "target_weight_grams": 1000,
+        "tolerance_grams": 20, "packs_per_carton": 6, "items_per_pack": 24, "qty": 24}

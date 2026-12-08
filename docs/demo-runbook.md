@@ -69,6 +69,30 @@ cartons without `items_per_pack` and `qty`; the station queues and retries them)
 open carton first: a carton opened before the upgrade counts 1 item per pack, so if the product
 really holds more per pack its quantity would be too low (ERPNext adds a review note when the
 station's Items per Pack differs). Cartons closed before the upgrade also count 1 per pack.
+
+### Several items (product switching)
+
+A Pack Station's item and settings are its default. Further items go in the Pack Station's
+"Items" table (item, target, tolerance, packs per carton, items per pack, enabled); each row is
+checked like the station itself (target above 0, tolerance above 0 and below the target, counts
+above 0, each item once, the Item must exist). Without ERPNext, list a second item with `--add`
+(the default stays; seeding without `--add` replaces the default and keeps the added items):
+
+    venv/bin/python -m packstation.seed --config config.json --add --code "<ERPNext item code>" \
+        --item "Plastic Container Rect 750ML W/T" --target 3800 --tolerance 80 --packs 12 \
+        --items-per-pack 50
+
+With more than one item the top bar shows the active item; tap it, pick an item, confirm
+"Switch to <item>? Target 3.800 kg +- 0.080". Switching works only between cartons: while a carton is
+open or a label waits, the button says "Finish the carton to switch" / "Print the label to switch".
+The choice survives a restart and each switch is logged (journal line "Active item changed from
+X to Y", and the `item_switches` table: time, old item, new item). Every carton keeps the item and
+settings it was opened with. A config refresh never changes the chosen item; if the item is
+removed or disabled in ERPNext, the station keeps it until the carton boundary, then falls back to
+the default and says so under the target line. Over the socket: `{"cmd": "select_item", "item": "<code>"}`.
+
+After seeding, restart the service:
+
     systemctl --user restart packstation.service
     systemctl --user status packstation.service packstation-ui.service
 

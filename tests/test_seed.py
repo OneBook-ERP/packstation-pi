@@ -48,3 +48,37 @@ def test_seed_refuses_zero_items_per_pack(tmp_path, capsys):
               "--target", "500", "--tolerance", "10", "--packs", "10", "--items-per-pack", "0"])
 
     assert "--items-per-pack" in capsys.readouterr().err
+
+
+def seed(tmp_path, *extra):
+    main(["--config", str(write_config(tmp_path)), *extra])
+
+
+def test_seed_lists_the_default_item(tmp_path):
+    seed(tmp_path, "--code", "RO-500", "--item", "Round", "--target", "500", "--tolerance", "10",
+         "--packs", "24")
+
+    assert [entry["item"] for entry in CartonStore(tmp_path / "station.db").get_item_list()] == ["RO-500"]
+
+
+def test_seed_add_lists_another_item_and_keeps_the_default(tmp_path, capsys):
+    seed(tmp_path, "--code", "RO-500", "--item", "Round", "--target", "500", "--tolerance", "10",
+         "--packs", "24")
+    seed(tmp_path, "--add", "--code", "SQ-750", "--item", "Square", "--target", "750",
+         "--tolerance", "15", "--packs", "12", "--items-per-pack", "50")
+    seed(tmp_path, "--code", "RO-500", "--item", "Round", "--target", "520", "--tolerance", "10",
+         "--packs", "24")
+
+    store = CartonStore(tmp_path / "station.db")
+    assert store.get_item_config()["item"] == "RO-500"
+    assert [(entry["item"], entry["target_g"], entry["items_per_pack"])
+            for entry in store.get_item_list()] == [("RO-500", 520.0, 1), ("SQ-750", 750.0, 50)]
+    assert "Added Square (SQ-750)" in capsys.readouterr().out
+
+
+def test_seed_add_before_a_default_is_refused(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        seed(tmp_path, "--add", "--code", "SQ-750", "--item", "Square", "--target", "750",
+             "--tolerance", "15", "--packs", "12")
+
+    assert "seed the default item first" in capsys.readouterr().err

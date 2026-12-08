@@ -126,7 +126,7 @@ class SyncWorker:
     def _pull_config(self) -> ItemConfig | None:
         try:
             reply = self._request("get", "get_station_config", None)
-            item_config = parse_item_config(reply)
+            item_config, items = parse_station_config(reply)
         except InvalidMasterData as error:
             LOGGER.error("Ignoring invalid master data from the ERP: %s", error)
             self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
@@ -140,6 +140,7 @@ class SyncWorker:
         self.config_retry_delay_s = 0
         self.last_attempt_succeeded = True
         self._store.save_item_config(vars(item_config))
+        self._store.save_item_list([vars(item) for item in items])
         self._store.mark_config_pulled()
         return item_config
 
@@ -216,12 +217,38 @@ class SyncWorker:
         )
 
 
-def parse_item_config(reply) -> ItemConfig:
-    """Read the config reply; any shape problem raises ValueError/KeyError/TypeError."""
+def parse_station_config(reply) -> tuple[ItemConfig, list[ItemConfig]]:
+    """The default item and every item the station may pack (the default first).
+
+    Any shape problem raises ValueError/KeyError/TypeError.
+    An invalid default refuses the whole reply (InvalidMasterData); an invalid or repeated
+    extra item is left out and logged, so one bad row never stops the station. An ERP without
+    an item list lists only its item.
+    """
     if reply.status_code != 200:
         raise ValueError(f"status {reply.status_code}")
     message = reply.json()["message"]
-    item_config = ItemConfig(
+    default = read_item_config(message)
+    require_valid_master_data(default)
+    rows = message.get("items", [])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("items must be a list of objects")
+    items = [default]
+    for row in rows:
+        item_config = read_item_config(row)
+        if any(item_config.item == listed.item for listed in items):
+            continue
+        try:
+            require_valid_master_data(item_config)
+        except InvalidMasterData as error:
+            LOGGER.error("Leaving out item %r: %s", item_config.item, error)
+            continue
+        items.append(item_config)
+    return default, items
+
+
+def read_item_config(message: dict) -> ItemConfig:
+    return ItemConfig(
         item=message["item"],
         item_name=message["item_name"],
         target_g=message["target_weight_grams"],
@@ -229,8 +256,6 @@ def parse_item_config(reply) -> ItemConfig:
         packs_per_carton=message["packs_per_carton"],
         items_per_pack=message.get("items_per_pack", 1),
     )
-    require_valid_master_data(item_config)
-    return item_config
 
 
 def is_number(value) -> bool:
@@ -291,6 +316,7 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "item": carton.item,
         "item_name": carton.item_name or carton.item,
         "pack_count": len(carton.packs),
+        "packs_per_carton": carton.packs_per_carton,
         "items_per_pack": carton.items_per_pack,
         "qty": carton.qty,
         "total_weight_grams": sum(weights),

@@ -389,3 +389,78 @@ def test_every_payload_carries_items_per_pack_and_qty(store, tmp_path):
 
     assert {"items_per_pack", "qty"} <= set(payload)
     assert isinstance(payload["items_per_pack"], int) and isinstance(payload["qty"], int)
+
+
+RICE = {"item": "RICE", "item_name": "Rice", "target_g": 4500.0, "tolerance_g": 100.0,
+        "packs_per_carton": 10, "items_per_pack": 1}
+BEANS = {"item": "BEANS", "item_name": "Beans", "target_g": 1000.0, "tolerance_g": 20.0,
+         "packs_per_carton": 6, "items_per_pack": 24}
+
+
+def test_item_list_is_empty_before_the_first_pull(store):
+    assert store.get_item_list() == []
+
+
+def test_item_list_round_trips_in_order_and_survives_reopen(tmp_path):
+    path = tmp_path / "station.db"
+    CartonStore(path).save_item_list([RICE, BEANS])
+
+    assert CartonStore(path).get_item_list() == [RICE, BEANS]
+
+
+def test_item_list_entries_without_items_per_pack_read_one(store):
+    store.save_item_list([{key: value for key, value in RICE.items() if key != "items_per_pack"}])
+
+    assert store.get_item_list() == [RICE]
+
+
+def test_saving_the_item_list_replaces_the_previous_one(store):
+    store.save_item_list([RICE, BEANS])
+    store.save_item_list([RICE])
+
+    assert store.get_item_list() == [RICE]
+
+
+def test_active_item_survives_reopen_and_each_change_is_logged(tmp_path):
+    path = tmp_path / "station.db"
+    clock = iter([NOON, NOON + timedelta(minutes=5), NOON + timedelta(minutes=9)])
+    first = CartonStore(path, clock=lambda: next(clock))
+    assert first.get_active_item() is None
+    first.set_active_item(RICE)
+    first.set_active_item(BEANS)
+
+    reopened = CartonStore(path)
+    assert reopened.get_active_item() == BEANS
+    assert reopened.item_switches() == [
+        (NOON.isoformat(), None, "RICE"),
+        ((NOON + timedelta(minutes=5)).isoformat(), "RICE", "BEANS"),
+    ]
+
+
+def test_new_settings_of_the_same_active_item_are_not_logged_as_a_switch(store):
+    store.set_active_item(RICE)
+    store.set_active_item({**RICE, "target_g": 4600.0})
+
+    assert store.get_active_item()["target_g"] == 4600.0
+    assert [switch[1:] for switch in store.item_switches()] == [(None, "RICE")]
+
+
+def test_item_notice_is_kept_until_cleared(tmp_path):
+    path = tmp_path / "station.db"
+    CartonStore(path).set_item_notice("Beans is no longer set up - now packing Rice")
+
+    store = CartonStore(path)
+    assert store.get_item_notice() == "Beans is no longer set up - now packing Rice"
+    store.set_item_notice(None)
+    assert store.get_item_notice() is None
+
+
+def test_a_carton_keeps_every_setting_it_was_opened_with(store):
+    carton = store.open_carton("BEANS", 1000.0, 20.0, 6, item_name="Beans", items_per_pack=24)
+    store.set_active_item(RICE)
+
+    reloaded = store.current_open_carton()
+    assert (reloaded.item, reloaded.item_name, reloaded.target_g, reloaded.tolerance_g,
+            reloaded.packs_per_carton, reloaded.items_per_pack) == (
+        "BEANS", "Beans", 1000.0, 20.0, 6, 24)
+    assert reloaded.code == carton.code

@@ -14,6 +14,13 @@ from PySide6.QtWidgets import (
 from packstation.service import StationState
 from packstation.ui import theme
 from packstation.ui.icons import DeviceIcon
+from packstation.ui.items import (
+    CHANGE_HINT,
+    ItemList,
+    ItemPickerButton,
+    elide_keeping_end,
+    target_text,
+)
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 
 BACKGROUNDS = {
@@ -130,6 +137,17 @@ def sync_text(state: StationState) -> str:
 
 
 REFRESH_FAILED = "Config not refreshed - using the saved config"
+NO_LONGER_AVAILABLE = "That action is no longer available"
+ITEM_BUTTON_WIDTH = {False: 210, True: 300}
+
+
+def switch_text(entry: dict) -> str:
+    """Question before the next cartons are packed as another item."""
+    return f"Switch to {entry['item_name'] or entry['item']}?\n{target_text(entry)}"
+
+
+def active_entry(state: StationState) -> dict | None:
+    return next((entry for entry in state.items if entry["item"] == state.active_item), None)
 
 
 def config_age_text(age_s: int | None) -> str:
@@ -228,9 +246,12 @@ class OperatorWindow(QWidget):
         self.refresh_timer = self._single_shot_timer(self._end_refresh)
         self._state: StationState | None = None
         self._pending_command: str | None = None
+        self._pending_item: str | None = None
+        self._listed_items: tuple | None = None
         self.background = theme.GREY
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
+        self._build_item_list()
         self._build_confirmation()
         self._build_stale()
         self._build_connecting()
@@ -247,7 +268,10 @@ class OperatorWindow(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._apply_width_mode()
-        for overlay in (self.confirmation_overlay, self.stale_overlay, self.connecting_overlay):
+        overlays = (
+            self.item_overlay, self.confirmation_overlay, self.stale_overlay, self.connecting_overlay
+        )
+        for overlay in overlays:
             overlay.setGeometry(self.rect())
 
     def _build_main(self) -> None:
@@ -293,11 +317,15 @@ class OperatorWindow(QWidget):
         self.refresh_button.setFixedWidth(130)
         self.refresh_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.refresh_button.clicked.connect(self._refresh_config)
+        self.item_button = ItemPickerButton()
+        self.item_button.clicked.connect(self._open_item_list)
+        self.item_button.hide()
         row = QHBoxLayout(self.top_bar)
         row.setContentsMargins(6, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(self.scale_icon)
         row.addWidget(self.printer_icon)
+        row.addWidget(self.item_button)
         row.addWidget(self.sync_label, 5)
         row.addWidget(self.config_label, 4)
         row.addWidget(self.refresh_button)
@@ -348,6 +376,7 @@ class OperatorWindow(QWidget):
         self.packet_table.setVisible(is_wide)
         self.counter_bar.setVisible(is_wide)
         self.packet_strip.setVisible(not is_wide)
+        self.item_button.setFixedWidth(ITEM_BUTTON_WIDTH[is_wide])
         self._apply_weight_font()
         self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
 
@@ -376,6 +405,67 @@ class OperatorWindow(QWidget):
         buttons.addWidget(self.confirm_button)
         layout.addLayout(buttons)
 
+    def _build_item_list(self) -> None:
+        """Touch list of the station's items; a choice still needs a confirmation."""
+        self.item_overlay = Overlay(self)
+        self.item_overlay.layout_.setContentsMargins(24, 12, 24, 12)
+        title = make_label(20, bold=True)
+        title.setText("Choose the item for the next carton")
+        self.item_list = ItemList()
+        self.item_cancel_button = make_button("Cancel", 18)
+        self.item_cancel_button.setObjectName("cancel")
+        self.item_cancel_button.clicked.connect(self.item_overlay.hide)
+        layout = self.item_overlay.layout_
+        layout.setSpacing(8)
+        layout.addWidget(title)
+        layout.addWidget(self.item_list, 1)
+        layout.addWidget(self.item_cancel_button)
+
+    @property
+    def item_choices(self):
+        return self.item_list.choices
+
+    def _open_item_list(self) -> None:
+        state = self._state
+        if state is None or not self._allowed_actions(state)["select_item"] or self._is_busy:
+            return
+        self._fill_item_list(state)
+        self.item_overlay.show()
+        self.item_overlay.raise_()
+        self.item_list.verticalScrollBar().setValue(0)
+
+    def _fill_item_list(self, state: StationState) -> None:
+        listed = (tuple(tuple(sorted(entry.items())) for entry in state.items), state.active_item)
+        if listed != self._listed_items:
+            self._listed_items = listed
+            self.item_list.set_items(state.items, state.active_item, self._choose_item)
+
+    def _choose_item(self, item: str) -> None:
+        self.item_overlay.hide()
+        if self._state is None or item == self._state.active_item:
+            return
+        self._pending_item = item
+        self._ask("select_item")
+
+    def _update_item_button(self, state: StationState, is_idle: bool) -> None:
+        """Shown only when the station has more than one item; off while a carton is open."""
+        is_shown = len(state.items) > 1
+        self.item_button.setVisible(is_shown)
+        if not is_shown:
+            self.item_overlay.hide()
+            return
+        entry = active_entry(state)
+        name = (entry["item_name"] or entry["item"]) if entry else state.item_name
+        self.item_button.set_item(name, state.item_switch_blocked or CHANGE_HINT)
+        allowed = self._allowed_actions(state)["select_item"]
+        self.item_button.setEnabled(allowed and is_idle)
+        if self.item_overlay.isVisible():
+            if allowed and not self._is_stale:
+                self._fill_item_list(state)
+            else:
+                self.item_overlay.hide()
+                self._show_notice(NO_LONGER_AVAILABLE)
+
     def _build_stale(self) -> None:
         self.stale_overlay = Overlay(self)
         self.stale_text = make_label(28, bold=True)
@@ -397,6 +487,7 @@ class OperatorWindow(QWidget):
 
     def _on_connection_changed(self, is_connected: bool) -> None:
         if not is_connected:
+            self.item_overlay.hide()
             self._dismiss_confirmation()
             self._end_refresh()
             self._release_busy()
@@ -408,6 +499,7 @@ class OperatorWindow(QWidget):
         """No state line for stale_milliseconds: block the screen rather than show old data."""
         if self.connecting_overlay.isVisible():
             return
+        self.item_overlay.hide()
         self._dismiss_confirmation()
         self._is_stale = True
         self.stale_overlay.show()
@@ -453,7 +545,10 @@ class OperatorWindow(QWidget):
         self.weight_label.setText(kilograms(state.weight_g))
         self.range_label.setText(range_text(state))
         self.sync_label.setText(sync_text(state))
+        self.sync_label.setVisible(bool(self.sync_label.text()))
         self.config_label.setText(config_age_text(state.config_age_s))
+        if not self.notice_timer.isActive():
+            self.notice_label.setText(self._one_line(self.notice_label, state.item_notice or ""))
         self.scale_icon.set_fault(state.verdict == "scale_unavailable")
         self.printer_icon.set_fault(bool(state.printer_error))
         for packets in (self.packet_table, self.packet_strip):
@@ -466,6 +561,11 @@ class OperatorWindow(QWidget):
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
         self.progress_bar.setValue(shown_count)
 
+    def _one_line(self, label: QLabel, text: str) -> str:
+        """Text shortened to one line of the label, keeping its end ("... now packing X")."""
+        width = (label.width() if label.width() > 1 else self.width()) - 8
+        return elide_keeping_end(text, QFontMetrics(label.font()), max(width, 100))
+
     def _allowed_actions(self, state: StationState) -> dict[str, bool]:
         has_scale = state.verdict != "scale_unavailable"
         is_open = state.pack_count > 0 and not state.is_carton_closed and has_scale
@@ -476,6 +576,7 @@ class OperatorWindow(QWidget):
             "void": is_open,
             "reprint": state.is_carton_closed or state.can_reprint or bool(state.printer_error),
             "skip_label": state.is_label_unprinted,
+            "select_item": len(state.items) > 1 and state.item_switch_blocked is None,
         }
 
     def _update_buttons(self, state: StationState) -> None:
@@ -492,6 +593,7 @@ class OperatorWindow(QWidget):
         self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
         self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
         self.refresh_button.setText("Refreshing..." if self._is_refreshing else "Refresh")
+        self._update_item_button(state, is_idle)
 
     def _refresh_config(self) -> None:
         """Ask the station to pull the item config now; weighing never waits for it."""
@@ -552,13 +654,17 @@ class OperatorWindow(QWidget):
         state = self._state
         if self._pending_command is None or state is None:
             return
-        if not self._allowed_actions(state)[self._pending_command]:
+        chosen = next((entry for entry in state.items if entry["item"] == self._pending_item), None)
+        is_gone = self._pending_command == "select_item" and chosen is None
+        if not self._allowed_actions(state)[self._pending_command] or is_gone:
             self._dismiss_confirmation()
-            self._show_notice("That action is no longer available")
+            self._show_notice(NO_LONGER_AVAILABLE)
             return
-        self.confirmation_text.setText(
-            confirmation_text(self._pending_command, state, self._confirmation_step)
-        )
+        if self._pending_command == "select_item":
+            text = switch_text(chosen)
+        else:
+            text = confirmation_text(self._pending_command, state, self._confirmation_step)
+        self.confirmation_text.setText(text)
         self.confirmation_overlay.show()
         self.confirmation_overlay.raise_()
 
@@ -568,12 +674,16 @@ class OperatorWindow(QWidget):
             self._confirmation_step = 2
             self._refresh_confirmation()
             return
+        item = self._pending_item
         self._dismiss_confirmation()
-        if command:
+        if command == "select_item":
+            self._send(command, item=item)
+        elif command:
             self._send(command, **COMMAND_FIELDS.get(command, {}))
 
     def _dismiss_confirmation(self) -> None:
         self._pending_command = None
+        self._pending_item = None
         self._confirmation_step = 1
         self.confirmation_overlay.hide()
 

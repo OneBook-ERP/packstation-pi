@@ -12,6 +12,9 @@ from packstation.codes import generate_carton_code
 
 SYNC_EXCERPT_LIMIT = 200
 CONFIG_PULLED_AT = "config_pulled_at"
+ITEM_LIST = "item_list"
+ACTIVE_ITEM = "active_item"
+ITEM_NOTICE = "item_notice"
 ITEM_CONFIG_FIELDS = (
     "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack"
 )
@@ -53,6 +56,12 @@ CREATE TABLE IF NOT EXISTS metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS item_switches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    switched_at TEXT NOT NULL,
+    old_item TEXT,
+    new_item TEXT NOT NULL
+);
 """
 ADDED_COLUMNS = (
     ("sync_failed_status", "INTEGER"),
@@ -64,6 +73,9 @@ ADDED_COLUMNS = (
     ("items_per_pack", "INTEGER NOT NULL DEFAULT 1"),
 )
 PACKS_INDEX = "CREATE INDEX IF NOT EXISTS packs_by_carton ON packs (carton_id)"
+METADATA_UPSERT = (
+    "INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+)
 UNSYNCED_FILTER = "status = 'closed' AND synced = 0 AND sync_failed_status IS NULL"
 
 
@@ -110,6 +122,11 @@ def config_value(item_config: dict, name: str):
     if name in ITEM_CONFIG_DEFAULTS:
         return item_config.get(name, ITEM_CONFIG_DEFAULTS[name])
     return item_config[name]
+
+
+def complete_item_config(item_config: dict) -> dict:
+    """The item config fields in their fixed order, defaults filled in."""
+    return {name: config_value(item_config, name) for name in ITEM_CONFIG_FIELDS}
 
 
 def utc_now() -> datetime:
@@ -341,6 +358,49 @@ class CartonStore:
             for name in ITEM_CONFIG_FIELDS
         }
 
+    def save_item_list(self, items: list[dict]) -> None:
+        """Cache every item the station may pack, in the ERP's order (the default first)."""
+        self.set_metadata(ITEM_LIST, json.dumps([complete_item_config(item) for item in items]))
+
+    def get_item_list(self) -> list[dict]:
+        """The cached items the operator may switch to; empty before the first pull."""
+        value = self.get_metadata(ITEM_LIST)
+        return [complete_item_config(item) for item in json.loads(value)] if value else []
+
+    def get_active_item(self) -> dict | None:
+        """The item config new cartons are opened with; None until one is chosen."""
+        value = self.get_metadata(ACTIVE_ITEM)
+        return complete_item_config(json.loads(value)) if value else None
+
+    def set_active_item(self, item_config: dict) -> None:
+        """Make an item active; a change of item (not of its settings) is logged with the time."""
+        with self._lock, self._connection:
+            previous = self.get_active_item()
+            old_item = previous["item"] if previous else None
+            self._connection.execute(
+                METADATA_UPSERT, (ACTIVE_ITEM, json.dumps(complete_item_config(item_config)))
+            )
+            if old_item != item_config["item"]:
+                self._connection.execute(
+                    "INSERT INTO item_switches (switched_at, old_item, new_item) VALUES (?, ?, ?)",
+                    (self._timestamp(), old_item, item_config["item"]),
+                )
+
+    def item_switches(self) -> list[tuple[str, str | None, str]]:
+        """Every change of the active item as (time, old item, new item), oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT switched_at, old_item, new_item FROM item_switches ORDER BY id"
+            ).fetchall()
+        return [(row[0], row[1], row[2]) for row in rows]
+
+    def get_item_notice(self) -> str | None:
+        """Why the station changed the active item on its own, until the operator moves on."""
+        return self.get_metadata(ITEM_NOTICE) or None
+
+    def set_item_notice(self, text: str | None) -> None:
+        self.set_metadata(ITEM_NOTICE, text or "")
+
     def mark_config_pulled(self) -> None:
         """Remember when the item config last came from the ERP."""
         self.set_metadata(CONFIG_PULLED_AT, self._timestamp())
@@ -360,11 +420,7 @@ class CartonStore:
 
     def set_metadata(self, key: str, value: str) -> None:
         with self._lock, self._connection:
-            self._connection.execute(
-                "INSERT INTO metadata (key, value) VALUES (?, ?)"
-                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            self._connection.execute(METADATA_UPSERT, (key, value))
 
     def _upgrade_schema(self) -> None:
         """Additive migration: add whatever an older database lacks, then the indexes."""
