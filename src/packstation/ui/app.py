@@ -20,6 +20,7 @@ from packstation.ui.items import (
     elide_keeping_end,
     target_text,
 )
+from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
 
@@ -196,9 +197,16 @@ class OperatorWindow(QWidget):
         self._listed_items: tuple | None = None
         self._devices_checked = False
         self.background = theme.GREY
+        self._styled_background: str | None = None
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
         self._build_item_list()
+        self.label_overlay = LabelOverlay(
+            self,
+            retry=lambda: self._send("reprint"),
+            skip=lambda: self._ask("skip_label"),
+            devices=self._open_devices,
+        )
         self._build_confirmation()
         self.devices_overlay = DevicesOverlay(self, self._client.send_command)
         self._build_stale()
@@ -217,7 +225,7 @@ class OperatorWindow(QWidget):
         super().resizeEvent(event)
         self._apply_width_mode()
         overlays = (
-            self.item_overlay, self.confirmation_overlay, self.devices_overlay,
+            self.item_overlay, self.label_overlay, self.confirmation_overlay, self.devices_overlay,
             self.stale_overlay, self.connecting_overlay,
         )
         for overlay in overlays:
@@ -443,6 +451,7 @@ class OperatorWindow(QWidget):
 
     def _on_connection_changed(self, is_connected: bool) -> None:
         if not is_connected:
+            self.label_overlay.reset()
             self.item_overlay.hide()
             self.devices_overlay.hide()
             self._dismiss_confirmation()
@@ -485,6 +494,9 @@ class OperatorWindow(QWidget):
         self._apply_background(self._background_for(state))
         self._fill_labels(state)
         self._update_buttons(state)
+        self.label_overlay.apply(state)
+        if self.label_overlay.isVisible():
+            self.item_overlay.hide()
         self._refresh_confirmation()
         self.devices_overlay.update_state(state)
         self._check_devices_at_start(state)
@@ -493,15 +505,15 @@ class OperatorWindow(QWidget):
         """Open the Devices dialog once at start when a real device is missing; never in simulation."""
         if self._devices_checked or not state.devices:
             return
-        self._devices_checked = True
-        if needs_attention(state.devices):
-            self._open_devices()
+        # Only a dialog that really opened uses up the one automatic opening.
+        self._devices_checked = not needs_attention(state.devices) or self._open_devices()
 
-    def _open_devices(self) -> None:
+    def _open_devices(self) -> bool:
         if self._state is None or self._is_stale or self.connecting_overlay.isVisible():
-            return
+            return False
         self.item_overlay.hide()
         self.devices_overlay.open()
+        return True
 
     def _background_for(self, state: StationState) -> str:
         if state.verdict == "scale_unavailable":
@@ -511,7 +523,12 @@ class OperatorWindow(QWidget):
         return BACKGROUNDS.get(state.verdict, theme.GREY)
 
     def _apply_background(self, colour: str) -> None:
+        """Restyle only when the colour changes: a restyle redraws the whole window (slow on
+        the Pi), and a state arrives ten times a second."""
         self.background = colour
+        if colour == self._styled_background:
+            return
+        self._styled_background = colour
         self.setStyleSheet(theme.stylesheet(colour))
 
     def _fill_labels(self, state: StationState) -> None:
@@ -573,6 +590,9 @@ class OperatorWindow(QWidget):
         )
         self.connect_button.setVisible(is_missing)
         self.connect_button.setEnabled(not self._is_stale)
+        self.label_overlay.set_actions(
+            can_retry=allowed["reprint"] and is_idle, can_skip=allowed["skip_label"] and is_idle
+        )
 
     def _refresh_config(self) -> None:
         """Ask the station to pull the item config now; weighing never waits for it."""

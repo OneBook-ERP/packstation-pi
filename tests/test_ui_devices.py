@@ -184,6 +184,15 @@ def test_testing_the_printer_prints_a_test_label(window, client):
     assert dialog.result_text == "Test label sent to the printer"
 
 
+def test_a_simulated_printer_test_says_nothing_was_printed(window, client):
+    dialog = open_dialog(window, client)
+
+    dialog.rows["printer"].test_button.click()
+    reply(client, ok=True, cmd="test_device", device="printer", printed=True, simulated=True)
+
+    assert dialog.result_text == "Simulated printer: nothing printed"
+
+
 def test_a_failed_test_shows_the_reason(window, client):
     dialog = open_dialog(window, client)
 

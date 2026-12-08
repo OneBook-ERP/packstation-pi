@@ -377,7 +377,7 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
             "can_reprint", "is_label_unprinted", "pack_weights_g", "total_weight_g",
         "config_age_s", "items_per_pack", "qty", "items", "active_item", "item_switch_blocked",
-        "item_notice", "devices",
+        "item_notice", "devices", "label_job", "reduce_motion",
     ]
     assert StationState.from_json(text) == state
 

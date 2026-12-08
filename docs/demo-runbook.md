@@ -182,6 +182,32 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 - Changing between a real and a simulated printer is refused while any closed carton is still
   unprinted. Print or skip those labels first, or start from a fresh database.
 
+### Close and print animation
+
+- When a carton closes (full or early) the screen plays "Closing carton" (packs drop in, the lid
+  closes), then "Printing label" (the label card, showing code, item, packs and pieces, weight
+  and closed time, slides out of the printer slot), then "Label printed - stick it on the
+  carton" with the code in large text. "Reprint label" plays the slide-out as "Reprint n".
+- The stages follow the station: "Printing label" stays until the printer reports done; each
+  stage shows at least 1.2 s. Packing is never held up by the animation: the printed card closes
+  on a tap, after 6 s, or as soon as the next pack goes on the scale.
+- If the label fails the screen shows the printer error with "Retry print", "Printer setup" and
+  (for a carton label) the supervisor "Label done by hand". A failed reprint has "Close" instead.
+- A restarted or reconnected screen continues from the station state (printing or an unprinted
+  label), it never replays a finished label.
+- Still pictures instead of movement: set `"reduce_motion": true` in `config.json` and restart the
+  service.
+- Frame rate: `deploy/measure_animation.py` plays the animations for 5 s full screen and prints
+  frames per second (stop nothing; it opens its own window over the operator screen):
+
+      WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 QT_QPA_PLATFORM=wayland \
+          ~/packstation/venv/bin/python ~/packstation/source/deploy/measure_animation.py
+
+  Measured on the Pi 4 at 800x480: about 61 frames per second per animation (the display rate),
+  2 ms to draw a frame. Below 25 frames per second the screen switches itself to a light
+  animation (a few steps) and logs "Label animation too slow" in
+  `journalctl --user -u packstation-ui.service`.
+
 ## Boot behaviour
 
 The Pi logs in to the desktop automatically, so the user service and the app start with the

@@ -521,6 +521,7 @@ def test_device_flow_over_the_socket_with_the_real_builders(tmp_path):
     assert refused["ok"] is False
     assert back["ok"] is True
     assert state.pack_count == 1
-    assert printed == {"ok": True, "cmd": "test_device", "device": "printer", "printed": True}
+    assert printed == {"ok": True, "cmd": "test_device", "device": "printer", "printed": True,
+                       "simulated": True}
     assert rig.saved()["scale_kind"] == "simulated"
     assert rig.saved()["scale_port"] == "/dev/ttyUSB7"

@@ -10,6 +10,7 @@ SCALE_FAULT = "#5a3d42"
 ICON_OK = "#ffffff"
 ICON_FAULT = "#ff3b3b"
 ICON_FAULT_FILL = "#1a1d21"
+OVERLAY = "#0f1114"  # opaque: nothing of the operator screen shows through a dialog
 
 # Top bar buttons: enabled = solid white with dark text (contrast about 16:1); disabled = no fill,
 # dashed outline and dim text, so the two never look alike on any background colour.
@@ -54,7 +55,7 @@ def stylesheet(background: str) -> str:
         "border:none;}"
         "QPushButton#barButton:disabled{background:rgba(0,0,0,40);color:rgba(255,255,255,120);"
         "border:1px dashed rgba(255,255,255,90);}"
-        "QFrame#overlay{background:rgba(15,17,20,235);}"
+        f"QFrame#overlay{{background:{OVERLAY};}}"
         "QFrame#overlay QPushButton#cancel{background:#4a5059;color:white;}"
         f"QPushButton#barButton QLabel{{color:{BAR_ENABLED_TEXT};}}"
         f"QPushButton#barButton QLabel#hint{{color:{BAR_ENABLED_HINT};}}"

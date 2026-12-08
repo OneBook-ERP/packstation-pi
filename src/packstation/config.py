@@ -27,6 +27,7 @@ class StationConfig:
     scale_stale_after_s: float = DEFAULT_SCALE_STALE_AFTER_S
     label_width_mm: int = DEFAULT_LABEL_WIDTH_MM
     label_height_mm: int = DEFAULT_LABEL_HEIGHT_MM
+    reduce_motion: bool = False
 
     @property
     def label_size(self) -> LabelSize:
@@ -40,6 +41,10 @@ class StationConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError(f"{name} must be a whole number of mm from {low} to {high}, got {value!r}")
+        if not isinstance(self.reduce_motion, bool):
+            raise ValueError(  # noqa: TRY004 - every config error is a ValueError
+                f"reduce_motion must be true or false, got {self.reduce_motion!r}"
+            )
         if not 0 < self.scale_stale_after_s < HOLD_MS / 1000:
             raise ValueError(
                 f"scale_stale_after_s must be above 0 and below the {HOLD_MS / 1000:g} s hold,"
@@ -59,4 +64,5 @@ class StationConfig:
             scale_stale_after_s=values.get("scale_stale_after_s", DEFAULT_SCALE_STALE_AFTER_S),
             label_width_mm=values.get("label_width_mm", DEFAULT_LABEL_WIDTH_MM),
             label_height_mm=values.get("label_height_mm", DEFAULT_LABEL_HEIGHT_MM),
+            reduce_motion=values.get("reduce_motion", False),
         )

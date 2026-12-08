@@ -1,4 +1,5 @@
 import argparse
+import logging
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -15,6 +16,7 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--socket", required=True, help="Station service socket path")
     parser.add_argument("--windowed", action="store_true", help="Show in a window, not fullscreen")
     options = parser.parse_args(arguments)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     application = QApplication(sys.argv[:1])
     client = StationClient(options.socket)
     window = OperatorWindow(client)

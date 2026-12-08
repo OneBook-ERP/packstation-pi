@@ -503,6 +503,8 @@ class DevicesOverlay(Overlay):
         if "weight_g" in reply:
             steadiness = "steady" if reply.get("is_stable") else "settling"
             return f"Scale test: {kilograms(reply['weight_g'])} ({steadiness})"
+        if reply.get("simulated"):
+            return "Simulated printer: nothing printed"
         return "Test label sent to the printer"
 
     def _command(self, name: str, **fields) -> None:

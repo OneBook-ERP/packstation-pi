@@ -7,9 +7,11 @@ closes or is voided.
 """
 
 import contextlib
+import itertools
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -48,6 +50,8 @@ SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
 SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
 DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"})
 NO_SCALE_READING = "No reading from the scale"
+LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
+LABEL_NOT_MADE = "The label could not be made"
 CounterFactory = Callable[[float, float, int], PackCounter]
 
 
@@ -84,6 +88,15 @@ class StationState:
 
     devices holds one status per device (scale, printer): kind, port, state (connected,
     searching, not_found, error or simulated) and the reason when it is not connected.
+
+    label_job describes the latest carton label print, for the close/print animation: id (new
+    for every print), kind (close: printed as the carton closed; print: an unprinted label
+    printed again; reprint: a printed label printed again, reprint is its number), phase
+    (printing, printed, failed or skipped), error, and what the label shows (code, item_name,
+    pack_count, qty, items_per_pack, total_weight_g, closed_at in local time, is_partial).
+    It is None until a carton label is printed, and after a restart unless a label is unprinted.
+    It only describes; is_label_unprinted stays what blocks packing. reduce_motion asks the
+    screen for still pictures instead of movement (station config).
     """
 
     verdict: str
@@ -114,6 +127,8 @@ class StationState:
     item_switch_blocked: str | None = None
     item_notice: str | None = None
     devices: list[dict] = field(default_factory=list)
+    label_job: dict | None = None
+    reduce_motion: bool = False
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -174,6 +189,13 @@ class StationService:
         self._allow_simulation = options.allow_simulation
         self._printer_fault: str | None = None
         self._printer_ok: bool | None = None
+        self._job_prefix = uuid.uuid4().hex[:8]
+        self._job_numbers = itertools.count(1)
+        self._label_job: dict | None = None
+        if self._pending is not None:
+            self._label_job = self._new_job(
+                self._pending, "print", LABEL_FAILED, f"Label not printed for {self._pending.code}"
+            )
 
     def _unprinted_error(self) -> str | None:
         if self._pending is None or self._is_printing:
@@ -269,7 +291,7 @@ class StationService:
             self._last_closed = closed
             self._begin_closed_screen()
             self._refresh_pending()
-            data = self._begin_print(closed)
+            data = self._begin_print(closed, "close")
         self._complete_print(closed, data)
         with self._lock:
             return self._last_closed
@@ -309,6 +331,8 @@ class StationService:
                 raise ValueError("No unprinted label to skip")
             self._store.skip_label(self._pending.id, reason)
             LOGGER.warning("Label for %s skipped by a supervisor: %s", self._pending.code, reason)
+            if self._label_job is not None and self._label_job["code"] == self._pending.code:
+                self._label_job = {**self._label_job, "phase": LABEL_SKIPPED}
             self._printer_error = None
             self._last_closed = self._store.last_closed_carton()
             self._refresh_pending()
@@ -516,7 +540,8 @@ class StationService:
             return {"device": SCALE, "weight_g": reading.weight_g, "is_stable": reading.is_stable}
         if device == PRINTER:
             self.print_test_label()
-            return {"device": PRINTER, "printed": True}
+            return {"device": PRINTER, "printed": True,
+                    "simulated": self._devices.printer.is_simulated}
         raise ValueError(f"Unknown device: {device}")
 
     def print_test_label(self) -> None:
@@ -690,20 +715,48 @@ class StationService:
 
     def _print_label(self, carton: CartonRecord) -> None:
         with self._lock:
-            data = self._begin_print(carton)
+            data = self._begin_print(carton, "print" if carton.printed_at is None else "reprint")
         self._complete_print(carton, data)
 
-    def _begin_print(self, carton: CartonRecord) -> bytes | None:
-        """Mark the printer busy and render; None when another print is already running."""
+    def _begin_print(self, carton: CartonRecord, kind: str) -> bytes | None:
+        """Mark the printer busy and render; None when another print is already running.
+
+        A refused print never replaces the label job of a print that is still running.
+        """
         if not self._print_lock.acquire(blocking=False):
             self._printer_error = PRINTER_BUSY_MESSAGE
+            if self._label_job is None or self._label_job["phase"] != LABEL_PRINTING:
+                self._label_job = self._new_job(carton, kind, LABEL_FAILED, PRINTER_BUSY_MESSAGE)
             return None
         self._is_printing = True
         try:
-            return self._render(carton)
+            data = self._render(carton)
         except Exception:
+            self._label_job = self._new_job(carton, kind, LABEL_FAILED, LABEL_NOT_MADE)
             self._end_print()
             raise
+        self._label_job = self._new_job(carton, kind, LABEL_PRINTING)
+        return data
+
+    def _new_job(
+        self, carton: CartonRecord, kind: str, phase: str, error: str | None = None
+    ) -> dict:
+        """What the screen shows about one label print; the label preview comes from the carton."""
+        return {
+            "id": f"{self._job_prefix}-{next(self._job_numbers)}",
+            "kind": kind,
+            "phase": phase,
+            "error": error,
+            "code": carton.code,
+            "item_name": carton.item_name or carton.item,
+            "pack_count": len(carton.packs),
+            "qty": carton.qty,
+            "items_per_pack": carton.items_per_pack,
+            "total_weight_g": round(sum(pack.weight_g for pack in carton.packs)),
+            "closed_at": _local_time(carton.closed_at),
+            "reprint": carton.reprint_count + 1 if kind == "reprint" else 0,
+            "is_partial": bool(carton.is_partial),
+        }
 
     def _complete_print(self, carton: CartonRecord, data: bytes | None) -> None:
         """Send the label without holding the service lock, so a hung printer blocks nothing."""
@@ -730,6 +783,9 @@ class StationService:
     def _record_print_result(self, carton: CartonRecord, error: str | None) -> None:
         self._printer_error = error
         self._note_printer_result(error)
+        if self._label_job is not None:
+            phase = LABEL_PRINTED if error is None else LABEL_FAILED
+            self._label_job = {**self._label_job, "phase": phase, "error": error}
         if error is not None:
             return
         if carton.printed_at is None:
@@ -801,6 +857,8 @@ class StationService:
             item_switch_blocked=self._switch_blocked_reason(),
             item_notice=self._item_notice,
             devices=self._device_statuses(),
+            label_job=self._label_job,
+            reduce_motion=self._config.reduce_motion,
         )
 
     def _shown_item_name(self, item_config: dict | None) -> str:
@@ -838,6 +896,12 @@ def default_device_setup(scale: Scale, printer: PrinterTransport) -> DeviceSetup
         else DeviceChoice("usb", printer_port)
     )
     return DeviceSetup(scale=scale_choice, printer=printer_choice, list_ports=list_ports)
+
+
+def _local_time(closed_at: str | None) -> str | None:
+    if closed_at is None:
+        return None
+    return datetime.fromisoformat(closed_at).astimezone().isoformat(timespec="seconds")
 
 
 def _close(transport: object) -> None:
