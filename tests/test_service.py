@@ -1,13 +1,15 @@
 import json
 import socket
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
 from rig import ITEM_CONFIG, FailingPrinter, Rig
 
 from packstation.ipc import IpcServer
-from packstation.printing.transport import PrinterError
+from packstation.printing.transport import PrinterError, SimulatedPrinter
 from packstation.service import RuntimeOptions, StationState
 
 
@@ -372,7 +374,7 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "verdict", "delta_g", "hold_remaining_ms", "weight_g", "pack_count",
         "packs_per_carton", "carton_code", "item_name", "target_g", "tolerance_g",
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
-            "can_reprint",
+            "can_reprint", "is_label_unprinted",
     ]
     assert StationState.from_json(text) == state
 
@@ -640,3 +642,117 @@ def test_label_prints_the_closed_time_in_local_time(tmp_path, india_time):
     rig.service.close_partial()
 
     assert "CLOSED 2026-12-09 01:30" in rig.printer.sent[0].decode("ascii")
+
+
+class BlockingPrinter(SimulatedPrinter):
+    """Holds every write until released, like a hung /dev/usb/lp0."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def send(self, data):
+        self.started.set()
+        self.release.wait(10)
+        super().send(data)
+
+
+def close_on_a_thread(rig):
+    outcome = {}
+
+    def run():
+        outcome["carton"] = rig.service.close_partial()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+def test_a_hung_printer_does_not_freeze_the_tick_or_the_commands(tmp_path):
+    printer = BlockingPrinter()
+    rig = Rig(tmp_path, printer=printer)
+    rig.weigh_packs(2)
+    thread, outcome = close_on_a_thread(rig)
+    assert printer.started.wait(5)
+
+    started = time.monotonic()
+    state = rig.service.tick()
+    reply = rig.service.handle_command({"cmd": "reprint"})
+    assert time.monotonic() - started < 1
+
+    assert state.is_carton_closed
+    assert state.printer_error is None
+    assert state.message.startswith("Printing the label")
+    assert reply == {"ok": False, "error": "Printer is busy"}
+    printer.release.set()
+    thread.join(5)
+    assert outcome["carton"].printed_at is not None
+    assert rig.service.tick().message is None
+
+
+def test_no_pack_is_accepted_while_the_label_is_being_printed(tmp_path):
+    printer = BlockingPrinter()
+    rig = Rig(tmp_path, printer=printer)
+    rig.weigh_packs(2)
+    thread, _outcome = close_on_a_thread(rig)
+    assert printer.started.wait(5)
+
+    rig.scale.set_weight(0)
+    rig.service.tick()
+    rig.scale.set_weight(1000)
+    rig.service.tick()
+    rig.clock.advance(1.1)
+    state = rig.service.tick()
+
+    assert state.pack_count == 0
+    printer.release.set()
+    thread.join(5)
+    assert rig.store.current_open_carton() is None
+
+
+def test_skipping_a_label_unblocks_packing_and_records_the_reason(tmp_path):
+    printer = FailingPrinter()
+    rig = Rig(tmp_path, printer=printer)
+    rig.weigh_packs(2)
+    carton = rig.service.close_partial()
+    blocked = rig.service.tick()
+    assert blocked.is_label_unprinted
+
+    reply = rig.service.handle_command(
+        {"cmd": "skip_label", "reason": "Printer broken, labelled by hand"}
+    )
+
+    assert reply == {"ok": True}
+    assert rig.printer.sent == []
+    after = rig.service.tick()
+    assert not after.is_label_unprinted
+    assert after.printer_error is None
+    stored = rig.store.last_closed_carton()
+    assert stored.code == carton.code
+    assert stored.label_skipped_reason == "Printer broken, labelled by hand"
+    assert rig.weigh_pack().pack_count == 1
+
+
+def test_skipping_needs_a_reason_and_an_unprinted_label(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(2)
+    assert rig.service.handle_command({"cmd": "skip_label", "reason": "x"})["ok"] is False
+    rig.service.close_partial()
+
+    for request in ({"cmd": "skip_label"}, {"cmd": "skip_label", "reason": "  "}):
+        assert rig.service.handle_command(request)["ok"] is False
+    assert rig.service.tick().is_label_unprinted
+
+
+def test_a_failed_reprint_of_a_printed_carton_cannot_be_skipped(rig):
+    rig.weigh_packs(2)
+    rig.service.close_partial()
+    rig.printer = rig.service._printer = FailingPrinter()
+    assert rig.service.handle_command({"cmd": "reprint"})["ok"] is False
+
+    state = rig.service.tick()
+
+    assert state.printer_error and not state.is_label_unprinted
+    reply = rig.service.handle_command({"cmd": "skip_label", "reason": "x"})
+    assert reply["ok"] is False

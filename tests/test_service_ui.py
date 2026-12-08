@@ -10,7 +10,12 @@ class FakeClient(QObject):
     connection_changed = Signal(bool)
     command_failed = Signal(str)
 
-    def send_command(self, name):
+    def __init__(self):
+        super().__init__()
+        self.service = None
+
+    def send_command(self, name, **fields):
+        self.service.handle_command({"cmd": name, **fields})
         return True
 
 
@@ -19,6 +24,7 @@ class Screen:
 
     def __init__(self, qtbot, rig, client):
         self.rig = rig
+        client.service = rig.service
         self.window = OperatorWindow(client)
         qtbot.addWidget(self.window)
         self.window.resize(800, 480)
@@ -105,3 +111,24 @@ def test_reprint_stays_offered_after_the_closed_screen_ends(screen):
     screen.rig.service.tick()
     screen.look()
     assert not screen.window.reprint_button.isVisible()
+
+
+def test_supervisor_skips_a_label_the_printer_cannot_print(qtbot, tmp_path, client):
+    screen = Screen(qtbot, Rig(tmp_path, printer=FailingPrinter()), client)
+    screen.rig.weigh_packs(10)
+    screen.put(1000)
+    screen.rig.service.close_carton()
+    screen.put(0)
+    window = screen.window
+    assert "Label not printed" in window.status_label.text()
+    assert window.skip_label_button.isVisible()
+
+    window.skip_label_button.click()
+    window.confirm_button.click()
+    window.confirm_button.click()
+
+    assert screen.look() == "Place a pack on the scale"
+    assert not window.skip_label_button.isVisible()
+    stored = screen.rig.store.last_closed_carton()
+    assert stored.label_skipped_reason == "Supervisor: label handled manually"
+    assert screen.rig.weigh_pack().pack_count == 1

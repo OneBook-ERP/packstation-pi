@@ -125,3 +125,49 @@ def test_serial_printer_writes_and_flushes():
         SerialPrinter("/dev/rfcomm0").send(b"^XA^XZ")
     connection.write.assert_called_once_with(b"^XA^XZ")
     connection.flush.assert_called_once()
+
+
+@pytest.fixture
+def stuck_printer_device(tmp_path):
+    """A device node whose reader stops reading, so writes eventually block."""
+    import os
+
+    path = tmp_path / "lp0"
+    os.mkfifo(path)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    yield path, reader
+    os.close(reader)
+
+
+def test_raw_device_printer_gives_up_when_the_device_stops_accepting_data(stuck_printer_device):
+    import time
+
+    path, _reader = stuck_printer_device
+    printer = RawDevicePrinter(str(path), timeout_seconds=0.3)
+    started = time.monotonic()
+
+    with pytest.raises(PrinterError, match="did not accept"):
+        printer.send(b"x" * 4_000_000)
+
+    assert time.monotonic() - started < 2
+
+
+def test_raw_device_printer_delivers_a_large_label_to_a_draining_device(stuck_printer_device):
+    import os
+    import select
+    import threading
+
+    path, reader = stuck_printer_device
+    received = bytearray()
+
+    def drain():
+        while len(received) < 300_000:
+            if select.select([reader], [], [], 0.1)[0]:
+                received.extend(os.read(reader, 65536))
+
+    thread = threading.Thread(target=drain, daemon=True)
+    thread.start()
+    RawDevicePrinter(str(path), timeout_seconds=5).send(b"y" * 300_000)
+    thread.join(timeout=5)
+
+    assert len(received) == 300_000

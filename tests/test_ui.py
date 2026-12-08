@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QLabel, QWidget
 from packstation.ipc import IpcServer
 from packstation.service import StationState
 from packstation.ui import theme
-from packstation.ui.app import OperatorWindow
+from packstation.ui.app import SKIP_REASON, OperatorWindow
 from packstation.ui.client import StationClient
 
 BASE_STATE = StationState(
@@ -42,9 +42,11 @@ class FakeClient(QObject):
     def __init__(self):
         super().__init__()
         self.commands = []
+        self.payloads = []
 
-    def send_command(self, name):
+    def send_command(self, name, **fields):
         self.commands.append(name)
+        self.payloads.append({"cmd": name, **fields})
         return True
 
 
@@ -377,6 +379,25 @@ def test_client_receives_state_and_sends_commands_through_real_server(qtbot):
         server.stop()
 
 
+def test_client_sends_extra_command_fields(qtbot):
+    received_commands = []
+    path = socket_directory() / "f.sock"
+    server = IpcServer(path, lambda request: received_commands.append(request) or {"ok": True})
+    server.start()
+    client = StationClient(path, retry_delays_ms=(20,))
+    try:
+        with qtbot.waitSignal(client.connection_changed, timeout=3000):
+            client.start()
+        assert client.send_command("skip_label", reason="by hand")
+        qtbot.waitUntil(
+            lambda: received_commands == [{"cmd": "skip_label", "reason": "by hand"}],
+            timeout=3000,
+        )
+    finally:
+        client.stop()
+        server.stop()
+
+
 def test_client_reports_failed_command(qtbot):
     path = socket_directory() / "s.sock"
     server = IpcServer(path, lambda request: {"ok": False, "error": "Nothing to void"})
@@ -508,6 +529,12 @@ FIT_STATES = {
         "message": "Serial port lost",
     },
     "offline_sync": {"sync_pending": 120, "sync_failed": 15, "is_online": False},
+    "label_unprinted": {
+        "is_carton_closed": True,
+        "carton_code": LONG_CODE,
+        "is_label_unprinted": True,
+        "printer_error": f"Label not printed for {LONG_CODE}",
+    },
 }
 
 
@@ -553,5 +580,113 @@ def test_every_state_fits_the_display_with_wide_fonts(wide_window, client, qtbot
 def test_confirmation_fits_the_display_with_wide_fonts(wide_window, client, qtbot):
     show(client, pack_count=10, packs_per_carton=10, verdict="empty")
     wide_window.void_button.click()
+    assert wide_window.confirmation_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+UNPRINTED = {"is_carton_closed": True, "carton_code": "CTN-1", "is_label_unprinted": True,
+             "printer_error": "Label not printed for CTN-1"}
+
+
+def test_skip_label_is_offered_only_while_a_label_is_unprinted(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+    assert not window.skip_label_button.isVisible()
+    show(client, printer_error="Out of paper", is_carton_closed=True, carton_code="CTN-1")
+    assert not window.skip_label_button.isVisible()
+    show(client, **UNPRINTED)
+
+    assert window.skip_label_button.isVisible()
+    assert window.skip_label_button.isEnabled()
+    assert window.reprint_button.isVisible()
+
+
+def test_skipping_a_label_needs_two_confirmations_naming_the_carton(window, client):
+    show(client, **UNPRINTED)
+    window.skip_label_button.click()
+
+    assert "CTN-1" in window.confirmation_text.text()
+    window.confirm_button.click()
+    assert client.commands == []
+    assert window.confirmation_overlay.isVisible()
+    assert "NO label" in window.confirmation_text.text()
+    assert "CTN-1" in window.confirmation_text.text()
+    window.confirm_button.click()
+
+    assert client.payloads == [{"cmd": "skip_label", "reason": SKIP_REASON}]
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_cancelling_the_second_confirmation_sends_nothing(window, client):
+    show(client, **UNPRINTED)
+    window.skip_label_button.click()
+    window.confirm_button.click()
+    window.cancel_button.click()
+
+    assert client.commands == []
+    assert not window.confirmation_overlay.isVisible()
+    window.skip_label_button.click()
+    assert "NO label" not in window.confirmation_text.text()
+
+
+def test_confirmation_closes_if_the_label_gets_printed_meanwhile(window, client):
+    show(client, **UNPRINTED)
+    window.skip_label_button.click()
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_a_label_failure_is_worded_once(window, client):
+    show(client, **UNPRINTED)
+    text = window.status_label.text()
+    assert text.count("Label not printed") == 1
+    assert text == "Label not printed for CTN-1 - tap Reprint"
+    show(client, is_carton_closed=True, carton_code="CTN-1", printer_error="Out of paper")
+
+    assert window.status_label.text() == "Label not printed (Out of paper) - tap Reprint"
+
+
+def test_a_label_in_progress_is_not_reported_as_printed(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1",
+         message="Printing the label for CTN-1...")
+
+    assert window.status_label.text() == "Printing the label for CTN-1..."
+
+
+def test_screen_shows_station_not_responding_when_no_state_arrives(window, client, qtbot):
+    window.stale_milliseconds = 80
+    show(client, pack_count=4)
+    assert not window.stale_overlay.isVisible()
+
+    qtbot.waitUntil(window.stale_overlay.isVisible, timeout=2000)
+    assert "Station not responding" in window.stale_text.text()
+    for button in (window.close_button, window.void_button, window.reprint_button,
+                   window.skip_label_button):
+        assert not button.isEnabled()
+    show(client, pack_count=4)
+
+    assert not window.stale_overlay.isVisible()
+
+
+def test_stale_overlay_waits_for_a_first_state_and_yields_to_the_connecting_screen(
+    window, client, qtbot
+):
+    window.stale_milliseconds = 50
+    qtbot.wait(150)
+    assert not window.stale_overlay.isVisible()
+    show(client)
+    qtbot.waitUntil(window.stale_overlay.isVisible, timeout=2000)
+    client.connection_changed.emit(False)
+
+    assert not window.stale_overlay.isVisible()
+    assert window.connecting_overlay.isVisible()
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_skip_confirmations_fit_the_display_with_wide_fonts(wide_window, client, qtbot, steps):
+    show(client, **{**UNPRINTED, "carton_code": LONG_CODE})
+    wide_window.skip_label_button.click()
+    for _ in range(steps - 1):
+        wide_window.confirm_button.click()
     assert wide_window.confirmation_overlay.isVisible()
     assert_fits(wide_window, qtbot)

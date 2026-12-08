@@ -8,6 +8,7 @@ closes or is voided.
 
 import contextlib
 import json
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -22,7 +23,10 @@ from packstation.scale.base import Scale
 from packstation.store import CartonRecord, CartonStore
 from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict
 
+LOGGER = logging.getLogger(__name__)
 NO_CONFIGURATION_MESSAGE = "No station configuration yet"
+PRINTER_BUSY_MESSAGE = "Printer is busy"
+SKIP_REASON_LIMIT = 200
 CounterFactory = Callable[[float, float, int], PackCounter]
 
 
@@ -44,7 +48,8 @@ class StationState:
 
     is_carton_closed shows the closed screen: from the close until the platform changes between
     empty and loaded, and always while a label is unprinted. can_reprint holds from the close
-    until the next carton gets its first pack.
+    until the next carton gets its first pack. is_label_unprinted holds while a closed carton
+    has no label and nothing is being printed; only then may a supervisor skip the label.
     """
 
     verdict: str
@@ -64,6 +69,7 @@ class StationState:
     printer_error: str | None
     message: str | None
     can_reprint: bool = False
+    is_label_unprinted: bool = False
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -100,6 +106,8 @@ class StationService:
         self._options = options
         self._online_probe = online_probe
         self._lock = threading.RLock()
+        self._print_lock = threading.Lock()
+        self._is_printing = False
         self._open = store.current_open_carton()
         self._last_closed = store.last_closed_carton()
         self._printer_error: str | None = None
@@ -113,7 +121,7 @@ class StationService:
         self._closed_platform_loaded: bool | None = None if self._last_closed is None else True
 
     def _unprinted_error(self) -> str | None:
-        if self._pending is None:
+        if self._pending is None or self._is_printing:
             return None
         return f"Label not printed for {self._pending.code}"
 
@@ -127,7 +135,10 @@ class StationService:
 
     def _blocked_state(self, item_config: dict | None) -> StationState:
         """Packs are refused until the oldest unprinted label has been printed."""
-        message = f"Print the label for {self._pending.code} first"
+        if self._is_printing:
+            message = f"Printing the label for {self._pending.code}..."
+        else:
+            message = f"Print the label for {self._pending.code} first"
         return self._state(self._idle_verdict(), item_config, message)
 
     def tick(self) -> StationState:
@@ -191,7 +202,9 @@ class StationService:
         """Close the open carton and print its label.
 
         A PrinterError never reopens or loses the carton: it is reported through
-        printer_error (the command still replies ok) and the label can be reprinted.
+        printer_error (the command still replies ok) and the label can be reprinted. The
+        carton counts as unprinted from the moment it closes, so no pack is accepted
+        while the printer works.
         """
         with self._lock:
             carton = self._require_open()
@@ -200,8 +213,10 @@ class StationService:
             self._finish_open_carton()
             self._last_closed = closed
             self._begin_closed_screen()
-            self._print_label(closed)
             self._refresh_pending()
+            data = self._begin_print(closed)
+        self._complete_print(closed, data)
+        with self._lock:
             return self._last_closed
 
     def close_partial(self) -> CartonRecord:
@@ -222,9 +237,26 @@ class StationService:
             target = self._pending or self._last_closed
             if target is None:
                 raise ValueError("No closed carton to reprint")
-            self._print_label(target)
+        self._print_label(target)
+        with self._lock:
             if self._printer_error is not None:
                 raise PrinterError(self._printer_error)
+
+    def skip_label(self, reason: str | None) -> None:
+        """Supervisor action: count the oldest unprinted carton as labelled by hand."""
+        reason = (reason or "").strip()[:SKIP_REASON_LIMIT]
+        if not reason:
+            raise ValueError("A reason is required to skip a label")
+        with self._lock:
+            if self._is_printing:
+                raise ValueError(PRINTER_BUSY_MESSAGE)
+            if self._pending is None:
+                raise ValueError("No unprinted label to skip")
+            self._store.skip_label(self._pending.id, reason)
+            LOGGER.warning("Label for %s skipped by a supervisor: %s", self._pending.code, reason)
+            self._printer_error = None
+            self._last_closed = self._store.last_closed_carton()
+            self._refresh_pending()
 
     def handle_command(self, request: dict) -> dict:
         """Run one interface command and return the reply line."""
@@ -253,6 +285,9 @@ class StationService:
         if name in commands:
             result = commands[name]()
             return result if isinstance(result, dict) else None
+        if name == "skip_label":
+            self.skip_label(request.get("reason"))
+            return None
         if name == "sim_weight" and self._options.allow_simulation:
             self._scale.set_weight(int(request["grams"]))
             return None
@@ -316,12 +351,48 @@ class StationService:
         self._open = self._store.current_open_carton()
 
     def _print_label(self, carton: CartonRecord) -> None:
+        with self._lock:
+            data = self._begin_print(carton)
+        self._complete_print(carton, data)
+
+    def _begin_print(self, carton: CartonRecord) -> bytes | None:
+        """Mark the printer busy and render; None when another print is already running."""
+        if not self._print_lock.acquire(blocking=False):
+            self._printer_error = PRINTER_BUSY_MESSAGE
+            return None
+        self._is_printing = True
         try:
-            self._printer.send(self._render(carton))
-        except PrinterError as error:
-            self._printer_error = str(error)
+            return self._render(carton)
+        except Exception:
+            self._end_print()
+            raise
+
+    def _complete_print(self, carton: CartonRecord, data: bytes | None) -> None:
+        """Send the label without holding the service lock, so a hung printer blocks nothing."""
+        if data is None:
             return
-        self._printer_error = None
+        try:
+            error = self._send_label(data)
+            with self._lock:
+                self._record_print_result(carton, error)
+        finally:
+            self._end_print()
+
+    def _end_print(self) -> None:
+        self._is_printing = False
+        self._print_lock.release()
+
+    def _send_label(self, data: bytes) -> str | None:
+        try:
+            self._printer.send(data)
+        except PrinterError as error:
+            return str(error)
+        return None
+
+    def _record_print_result(self, carton: CartonRecord, error: str | None) -> None:
+        self._printer_error = error
+        if error is not None:
+            return
         if carton.printed_at is None:
             self._store.mark_printed(carton.id)
         else:
@@ -366,7 +437,13 @@ class StationService:
             sync_pending=self._store.count_unsynced(),
             sync_failed=self._store.count_failed(),
             is_online=self._online_probe(),
-            printer_error=self._printer_error or self._unprinted_error(),
+            printer_error=self._visible_printer_error(),
             message=message,
             can_reprint=self._open is None and self._last_closed is not None,
+            is_label_unprinted=self._pending is not None and not self._is_printing,
         )
+
+    def _visible_printer_error(self) -> str | None:
+        if self._is_printing:
+            return None
+        return self._printer_error or self._unprinted_error()

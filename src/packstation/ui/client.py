@@ -46,11 +46,11 @@ class StationClient(QObject):
         self._retry_timer.stop()
         self._socket.abort()
 
-    def send_command(self, name: str) -> bool:
-        """Send one command line; False when there is no connection."""
+    def send_command(self, name: str, **fields) -> bool:
+        """Send one command line with optional extra fields; False when there is no connection."""
         if self._socket.state() != QLocalSocket.LocalSocketState.ConnectedState:
             return False
-        self._socket.write(json.dumps({"cmd": name}).encode() + b"\n")
+        self._socket.write(json.dumps({"cmd": name, **fields}).encode() + b"\n")
         return True
 
     def _connect(self) -> None:

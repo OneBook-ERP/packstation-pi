@@ -35,6 +35,15 @@ def pack_count_text(count: int) -> str:
     return f"{count} pack accepted" if count == 1 else f"{count} packs accepted"
 
 
+SKIP_REASON = "Supervisor: label handled manually"
+
+
+def label_failure_text(error: str) -> str:
+    """One line about an unprinted label; the service's own wording is not wrapped twice."""
+    reason = error if error.startswith("Label not printed") else f"Label not printed ({error})"
+    return f"{reason} - tap Reprint"
+
+
 def status_text(state: StationState) -> str:
     """Plain-words instruction for what the operator should do next."""
     if state.verdict == "scale_unavailable":
@@ -45,7 +54,7 @@ def status_text(state: StationState) -> str:
         return state.message
     text = VERDICT_TEXT.get(state.verdict, lambda _state: "")(state)
     if state.printer_error:
-        text += f"\nLabel not printed ({state.printer_error}) - tap Reprint"
+        text += "\n" + label_failure_text(state.printer_error)
     return text
 
 
@@ -59,7 +68,9 @@ def scale_fault_text(state: StationState) -> str:
 def closed_text(state: StationState) -> str:
     """Status once a carton is closed, including a print failure."""
     if state.printer_error:
-        return f"Label not printed ({state.printer_error}) - tap Reprint"
+        return label_failure_text(state.printer_error)
+    if state.message:
+        return state.message
     return (
         f"Carton closed - label printed: {state.carton_code}"
         "\nRemove the last pack, then start the next carton"
@@ -158,20 +169,25 @@ class OperatorWindow(QWidget):
 
     busy_milliseconds = 400
     notice_milliseconds = 4000
+    stale_milliseconds = 3000
 
     def __init__(self, client):
         super().__init__()
         self._client = client
         self._is_busy = False
         self._is_awaiting_state = False
+        self._is_stale = False
+        self._confirmation_step = 1
         self.busy_timer = self._single_shot_timer(self._on_busy_timeout)
         self.notice_timer = self._single_shot_timer(lambda: self.notice_label.setText(""))
+        self.stale_timer = self._single_shot_timer(self._on_state_overdue)
         self._state: StationState | None = None
         self._pending_command: str | None = None
         self.background = theme.GREY
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
         self._build_confirmation()
+        self._build_stale()
         self._build_connecting()
         self._connect_client()
         self._apply_background(theme.GREY)
@@ -184,7 +200,7 @@ class OperatorWindow(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        for overlay in (self.confirmation_overlay, self.connecting_overlay):
+        for overlay in (self.confirmation_overlay, self.stale_overlay, self.connecting_overlay):
             overlay.setGeometry(self.rect())
 
     def _build_main(self) -> None:
@@ -220,16 +236,19 @@ class OperatorWindow(QWidget):
         self.close_early_button = make_button("Close early")
         self.void_button = make_button("Void carton")
         self.reprint_button = make_button("Reprint label")
+        self.skip_label_button = make_button("Label done by hand")
         self.close_button.clicked.connect(lambda: self._send("close_carton"))
         self.reprint_button.clicked.connect(lambda: self._send("reprint"))
         self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
         self.void_button.clicked.connect(lambda: self._ask("void"))
+        self.skip_label_button.clicked.connect(lambda: self._ask("skip_label"))
         row = QHBoxLayout()
         for button, stretch in (
             (self.close_button, 3),
             (self.close_early_button, 2),
             (self.void_button, 2),
             (self.reprint_button, 2),
+            (self.skip_label_button, 2),
         ):
             row.addWidget(button, stretch)
         return row
@@ -250,6 +269,12 @@ class OperatorWindow(QWidget):
         buttons.addWidget(self.confirm_button)
         layout.addLayout(buttons)
 
+    def _build_stale(self) -> None:
+        self.stale_overlay = Overlay(self)
+        self.stale_text = make_label(28, bold=True)
+        self.stale_text.setText("Station not responding")
+        self.stale_overlay.layout_.addWidget(self.stale_text)
+
     def _build_connecting(self) -> None:
         self.connecting_overlay = Overlay(self)
         self.connecting_text = make_label(28, bold=True)
@@ -266,7 +291,24 @@ class OperatorWindow(QWidget):
         if not is_connected:
             self._dismiss_confirmation()
             self._release_busy()
+            self._clear_stale()
+            self.stale_timer.stop()
             self.connecting_overlay.show()
+
+    def _on_state_overdue(self) -> None:
+        """No state line for stale_milliseconds: block the screen rather than show old data."""
+        if self.connecting_overlay.isVisible():
+            return
+        self._dismiss_confirmation()
+        self._is_stale = True
+        self.stale_overlay.show()
+        self.stale_overlay.raise_()
+        if self._state:
+            self._update_buttons(self._state)
+
+    def _clear_stale(self) -> None:
+        self._is_stale = False
+        self.stale_overlay.hide()
 
     def _show_notice(self, text: str) -> None:
         self.notice_label.setText(text)
@@ -276,6 +318,8 @@ class OperatorWindow(QWidget):
         """Render a state snapshot from the service."""
         self._state = state
         self.connecting_overlay.hide()
+        self._clear_stale()
+        self.stale_timer.start(self.stale_milliseconds)
         self._is_awaiting_state = False
         if not self.busy_timer.isActive():
             self._is_busy = False
@@ -316,18 +360,23 @@ class OperatorWindow(QWidget):
             "close_partial": is_open and not is_full,
             "void": is_open,
             "reprint": state.is_carton_closed or state.can_reprint or bool(state.printer_error),
+            "skip_label": state.is_label_unprinted,
         }
 
     def _update_buttons(self, state: StationState) -> None:
         allowed = self._allowed_actions(state)
-        is_idle = not self._is_busy
+        is_idle = not self._is_busy and not self._is_stale
+        for button in (self.close_button, self.close_early_button, self.void_button):
+            button.setVisible(not allowed["skip_label"])
+        self.skip_label_button.setVisible(allowed["skip_label"])
+        self.skip_label_button.setEnabled(allowed["skip_label"] and is_idle)
         self.close_button.setEnabled(allowed["close_carton"] and is_idle)
         self.close_early_button.setEnabled(allowed["close_partial"] and is_idle)
         self.void_button.setEnabled(allowed["void"] and is_idle)
         self.reprint_button.setVisible(allowed["reprint"])
         self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
 
-    def _send(self, command: str) -> None:
+    def _send(self, command: str, **fields) -> None:
         if self._is_busy:
             return
         self._is_busy = True
@@ -336,7 +385,7 @@ class OperatorWindow(QWidget):
         self.busy_timer.start(self.busy_milliseconds)
         if self._state:
             self._update_buttons(self._state)
-        self._client.send_command(command)
+        self._client.send_command(command, **fields)
 
     def _on_busy_timeout(self) -> None:
         if not self._is_awaiting_state:
@@ -361,23 +410,35 @@ class OperatorWindow(QWidget):
             self._dismiss_confirmation()
             self._show_notice("That action is no longer available")
             return
-        self.confirmation_text.setText(confirmation_text(self._pending_command, state))
+        self.confirmation_text.setText(
+            confirmation_text(self._pending_command, state, self._confirmation_step)
+        )
         self.confirmation_overlay.show()
         self.confirmation_overlay.raise_()
 
     def _confirm(self) -> None:
         command = self._pending_command
+        if command == "skip_label" and self._confirmation_step == 1:
+            self._confirmation_step = 2
+            self._refresh_confirmation()
+            return
         self._dismiss_confirmation()
         if command:
-            self._send(command)
+            self._send(command, **COMMAND_FIELDS.get(command, {}))
 
     def _dismiss_confirmation(self) -> None:
         self._pending_command = None
+        self._confirmation_step = 1
         self.confirmation_overlay.hide()
 
 
-def confirmation_text(command: str, state: StationState) -> str:
+COMMAND_FIELDS = {"skip_label": {"reason": SKIP_REASON}}
+
+
+def confirmation_text(command: str, state: StationState, step: int = 1) -> str:
     """Question shown before a destructive carton action, with the real count."""
+    if command == "skip_label":
+        return skip_label_text(state.carton_code, step)
     if command == "close_partial":
         return (
             f"Close this carton with only {state.pack_count} of {state.packs_per_carton} packs?"
@@ -385,3 +446,16 @@ def confirmation_text(command: str, state: StationState) -> str:
         )
     noun = "pack" if state.pack_count == 1 else "packs"
     return f"Void this carton?\nThe {state.pack_count} {noun} counted will be discarded."
+
+
+def skip_label_text(carton_code: str | None, step: int) -> str:
+    """Two questions before a carton is left without a printed label."""
+    if step == 1:
+        return (
+            f"The label for carton {carton_code} did not print."
+            "\nSkip it only if you will label this carton by hand."
+        )
+    return (
+        f"Are you sure?\nCarton {carton_code} will have NO label."
+        "\nLabel it by hand before it leaves."
+    )
