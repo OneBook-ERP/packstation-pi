@@ -1,0 +1,1 @@
+"""Weigh-and-pack station."""
