@@ -1,0 +1,160 @@
+import pytest
+
+from packstation.weighing import PackCounter
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance_ms(self, milliseconds):
+        self.now += milliseconds / 1000
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def counter(clock):
+    return PackCounter(target_g=4500, tolerance_g=100, packs_per_carton=10, clock=clock)
+
+
+def accept_pack(counter, clock, weight_g=4510):
+    counter.feed(weight_g)
+    clock.advance_ms(1000)
+    return counter.feed(weight_g)
+
+
+def remove_pack(counter):
+    return counter.feed(0)
+
+
+def test_accepts_after_one_second_in_window(counter, clock):
+    assert counter.feed(4510).state == "in_range"
+    clock.advance_ms(999)
+    assert counter.feed(4510).state == "in_range"
+    clock.advance_ms(1)
+    verdict = counter.feed(4510)
+    assert verdict.state == "accepted"
+    assert verdict.accepted_weight_g == 4510
+    assert counter.accepted_packs == [4510]
+    clock.advance_ms(5000)
+    assert counter.feed(4510).accepted_weight_g is None
+    assert counter.accepted_packs == [4510]
+
+
+def test_hold_remaining_counts_down(counter, clock):
+    counter.feed(4500)
+    clock.advance_ms(400)
+    assert counter.feed(4500).hold_remaining_ms == 600
+
+
+def test_requires_empty_platform_between_packs(counter, clock):
+    accept_pack(counter, clock)
+    clock.advance_ms(5000)
+    counter.feed(4500)
+    clock.advance_ms(5000)
+    assert counter.feed(4500).state != "accepted"
+    assert counter.feed(50).state != "empty"
+    assert counter.feed(49).state == "empty"
+    assert accept_pack(counter, clock, 4480).state == "accepted"
+    assert counter.accepted_packs == [4510, 4480]
+
+
+def test_window_edge_bounce_restarts_hold(counter, clock):
+    for weight_g in [4399, 4401] * 5:
+        assert counter.feed(weight_g).state != "accepted"
+        clock.advance_ms(600)
+    assert counter.accepted_packs == []
+    assert counter.feed(4401).state == "in_range"
+    clock.advance_ms(400)
+    assert counter.feed(4401).state == "accepted"
+    assert counter.accepted_packs == [4401]
+
+
+@pytest.mark.parametrize("weight_g", [4400, 4600])
+def test_boundaries_inclusive_accept(counter, clock, weight_g):
+    assert accept_pack(counter, clock, weight_g).state == "accepted"
+
+
+@pytest.mark.parametrize(("weight_g", "state"), [(4399, "too_light"), (4601, "too_heavy")])
+def test_boundaries_outside_never_accept(counter, clock, weight_g, state):
+    assert accept_pack(counter, clock, weight_g).state == state
+    assert counter.accepted_packs == []
+
+
+def test_too_light_reports_grams_to_add(counter):
+    verdict = counter.feed(4150)
+    assert verdict.state == "too_light"
+    assert verdict.delta_g == 350
+
+
+def test_too_heavy_reports_negative_grams_to_remove(counter):
+    verdict = counter.feed(4700)
+    assert verdict.state == "too_heavy"
+    assert verdict.delta_g == -200
+
+
+def test_in_range_has_zero_delta(counter):
+    assert counter.feed(4450).delta_g == 0
+
+
+def test_empty_platform_is_empty(counter):
+    assert counter.feed(0).state == "empty"
+
+
+def test_none_blocks_acceptance(counter, clock):
+    counter.feed(4500)
+    clock.advance_ms(900)
+    verdict = counter.feed(None)
+    assert verdict.state == "scale_unavailable"
+    assert verdict.accepted_weight_g is None
+    clock.advance_ms(900)
+    assert counter.feed(4500).state == "in_range"
+    assert counter.accepted_packs == []
+    clock.advance_ms(1000)
+    assert counter.feed(4500).state == "accepted"
+
+
+def test_carton_full_after_ten(counter, clock):
+    for _ in range(10):
+        assert accept_pack(counter, clock).state == "accepted"
+        remove_pack(counter)
+    assert len(counter.accepted_packs) == 10
+    assert accept_pack(counter, clock).state == "carton_full"
+    assert len(counter.accepted_packs) == 10
+
+
+def test_reset_starts_new_carton(counter, clock):
+    for _ in range(10):
+        accept_pack(counter, clock)
+        remove_pack(counter)
+    counter.reset()
+    assert counter.accepted_packs == []
+    assert accept_pack(counter, clock).state == "accepted"
+
+
+def test_uses_injected_clock_not_wall_clock(counter, clock, monkeypatch):
+    import time
+
+    monkeypatch.setattr(time, "monotonic", lambda: 10**9)
+    monkeypatch.setattr(time, "time", lambda: 10**9)
+    counter.feed(4500)
+    assert counter.feed(4500).state == "in_range"
+    clock.advance_ms(1000)
+    assert counter.feed(4500).state == "accepted"
+
+
+def test_master_data_comes_from_constructor(clock):
+    counter = PackCounter(
+        target_g=1000, tolerance_g=20, packs_per_carton=2, hold_ms=500, clock=clock
+    )
+    counter.feed(1019)
+    clock.advance_ms(500)
+    assert counter.feed(1019).state == "accepted"
+    assert counter.feed(1021).state == "too_heavy"
