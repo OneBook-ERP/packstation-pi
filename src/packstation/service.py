@@ -1,0 +1,281 @@
+"""The station service: one polling step at a time, with labels and carton state in the store.
+
+The pack count shown and stored always comes from the store. When a half-built carton is
+resumed after a restart, the counter is built with only the remaining packs so that its own
+count merely limits acceptance; it is rebuilt (primed with the last reading) whenever a carton
+closes or is voided.
+"""
+
+import json
+import threading
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import datetime
+
+from packstation.config import StationConfig
+from packstation.printing.label import LabelContent
+from packstation.printing.transport import PrinterError, PrinterTransport
+from packstation.printing.tspl import render_tspl
+from packstation.printing.zpl import render_zpl
+from packstation.scale.base import Scale
+from packstation.store import CartonRecord, CartonStore
+from packstation.weighing import PackCounter, State, Verdict
+
+NO_CONFIGURATION_MESSAGE = "No station configuration yet"
+CounterFactory = Callable[[float, float, int], PackCounter]
+
+
+def default_counter_factory(
+    target_g: float, tolerance_g: float, packs_per_carton: int
+) -> PackCounter:
+    return PackCounter(round(target_g), round(tolerance_g), packs_per_carton)
+
+
+@dataclass(frozen=True)
+class RuntimeOptions:
+    label_language: str = "zpl"
+    allow_simulation: bool = False
+
+
+@dataclass(frozen=True)
+class StationState:
+    """Snapshot the operator interface renders; is_carton_closed also holds after a failed print."""
+
+    verdict: str
+    delta_g: int
+    hold_remaining_ms: int
+    weight_g: int | None
+    pack_count: int
+    packs_per_carton: int
+    carton_code: str | None
+    item_name: str
+    target_g: float | None
+    tolerance_g: float | None
+    is_carton_closed: bool
+    sync_pending: int
+    sync_failed: int
+    is_online: bool
+    printer_error: str | None
+    message: str | None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, text: str) -> "StationState":
+        return cls(**json.loads(text))
+
+
+class StationService:
+    """Polls the scale, records accepted packs, closes cartons and prints labels."""
+
+    def __init__(
+        self,
+        config: StationConfig,
+        scale: Scale,
+        printer: PrinterTransport,
+        store: CartonStore,
+        counter_factory: CounterFactory = default_counter_factory,
+        options: RuntimeOptions = RuntimeOptions(),
+        online_probe: Callable[[], bool] = lambda: False,
+    ):
+        self._config = config
+        self._scale = scale
+        self._printer = printer
+        self._store = store
+        self._counter_factory = counter_factory
+        self._options = options
+        self._online_probe = online_probe
+        self._lock = threading.RLock()
+        self._open = store.current_open_carton()
+        self._last_closed: CartonRecord | None = None
+        self._printer_error: str | None = None
+        self._counter: PackCounter | None = None
+        self._counter_key: tuple | None = None
+        self._last_weight: int | None = None
+
+    def tick(self) -> StationState:
+        """One polling step: read the scale, judge the weight, record an accepted pack."""
+        with self._lock:
+            reading = self._scale.read()
+            self._last_weight = reading.weight_g if reading else None
+            item_config = self._store.get_item_config()
+            counter = self._counter_for(item_config)
+            if counter is None:
+                return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
+            verdict = counter.feed(self._last_weight)
+            if verdict.state == State.ACCEPTED:
+                self._record_pack(verdict.accepted_weight_g, item_config)
+            return self._state(verdict, item_config)
+
+    def close_carton(self, partial: bool = False) -> CartonRecord:
+        """Close the open carton and print its label; a print failure never reopens it."""
+        with self._lock:
+            carton = self._require_open()
+            is_partial = partial and len(carton.packs) < carton.packs_per_carton
+            closed = self._store.close_carton(carton.id, is_partial)
+            self._finish_open_carton()
+            self._last_closed = closed
+            self._print_label(closed, is_reprint=False)
+            return closed
+
+    def close_partial(self) -> CartonRecord:
+        """Explicitly close the carton early; the label shows the real pack count."""
+        return self.close_carton(partial=True)
+
+    def void_carton(self) -> None:
+        """Cancel the open carton so it is never synced."""
+        with self._lock:
+            carton = self._require_open()
+            self._store.void_carton(carton.id)
+            self._finish_open_carton()
+
+    def reprint_last(self) -> None:
+        """Print the last closed carton again with the same code and log the reprint."""
+        with self._lock:
+            if self._last_closed is None:
+                raise ValueError("No closed carton to reprint")
+            self._print_label(self._last_closed, is_reprint=True)
+            if self._printer_error is not None:
+                raise PrinterError(self._printer_error)
+
+    def handle_command(self, request: dict) -> dict:
+        """Run one interface command and return the reply line."""
+        try:
+            extra = self._dispatch(request.get("cmd"), request)
+        except (ValueError, PrinterError) as error:
+            return {"ok": False, "error": str(error)}
+        return {"ok": True, **(extra or {})}
+
+    def retry_failed(self) -> dict:
+        """Return every quarantined carton to the sync queue."""
+        with self._lock:
+            failed = self._store.failed_cartons()
+            for carton in failed:
+                self._store.retry_failed(carton.code)
+            return {"retried": len(failed)}
+
+    def _dispatch(self, name: str | None, request: dict) -> dict | None:
+        commands = {
+            "close_carton": self.close_carton,
+            "close_partial": self.close_partial,
+            "void": self.void_carton,
+            "reprint": self.reprint_last,
+            "retry_failed": self.retry_failed,
+        }
+        if name in commands:
+            result = commands[name]()
+            return result if isinstance(result, dict) else None
+        if name == "sim_weight" and self._options.allow_simulation:
+            self._scale.set_weight(int(request["grams"]))
+            return None
+        raise ValueError(f"Unknown command: {name}")
+
+    def _require_open(self) -> CartonRecord:
+        if self._open is None:
+            raise ValueError("No open carton")
+        return self._open
+
+    def _finish_open_carton(self) -> None:
+        self._open = None
+        self._counter_key = None
+
+    def _counter_for(self, item_config: dict | None) -> PackCounter | None:
+        """The counter for the open carton, or for the configured item when none is open."""
+        values = self._carton_values(self._open) if self._open else self._config_values(item_config)
+        if values is None:
+            return None
+        if values != self._counter_key:
+            self._counter = self._new_counter(values)
+            self._counter_key = values
+        return self._counter
+
+    def _new_counter(self, values: tuple) -> PackCounter:
+        target_g, tolerance_g, packs_per_carton = values
+        packs_done = len(self._open.packs) if self._open else 0
+        counter = self._counter_factory(target_g, tolerance_g, packs_per_carton - packs_done)
+        if self._counter is not None:
+            self._require_empty_platform(counter)
+        return counter
+
+    def _require_empty_platform(self, counter: PackCounter) -> None:
+        """A pack already on the platform was counted and must be removed first."""
+        if self._last_weight is not None:
+            counter.feed(self._last_weight)
+            counter.reset()
+
+    @staticmethod
+    def _carton_values(carton: CartonRecord) -> tuple:
+        return carton.target_g, carton.tolerance_g, carton.packs_per_carton
+
+    @staticmethod
+    def _config_values(item_config: dict | None) -> tuple | None:
+        if item_config is None:
+            return None
+        return item_config["target_g"], item_config["tolerance_g"], item_config["packs_per_carton"]
+
+    def _record_pack(self, weight_g: int, item_config: dict) -> None:
+        if self._open is None:
+            self._open = self._store.open_carton(
+                item_config["item"],
+                item_config["target_g"],
+                item_config["tolerance_g"],
+                item_config["packs_per_carton"],
+            )
+            self._printer_error = None
+        self._store.add_pack(self._open.id, weight_g)
+        self._open = self._store.current_open_carton()
+
+    def _print_label(self, carton: CartonRecord, is_reprint: bool) -> None:
+        try:
+            self._printer.send(self._render(carton))
+        except PrinterError as error:
+            self._printer_error = str(error)
+            return
+        self._printer_error = None
+        if is_reprint:
+            self._store.mark_reprinted(carton.id)
+        else:
+            self._store.mark_printed(carton.id)
+
+    def _render(self, carton: CartonRecord) -> bytes:
+        item_config = self._store.get_item_config() or {}
+        content = LabelContent(
+            carton_code=carton.code,
+            item_name=item_config.get("item_name", carton.item),
+            pack_count=len(carton.packs),
+            total_weight_g=round(sum(pack.weight_g for pack in carton.packs)),
+            closed_at=datetime.fromisoformat(carton.closed_at),
+            station_code=self._config.station_code,
+            is_partial=carton.is_partial,
+        )
+        render = render_tspl if self._options.label_language == "tspl" else render_zpl
+        return render(content)
+
+    def _idle_verdict(self) -> Verdict:
+        return Verdict(State.SCALE_UNAVAILABLE if self._last_weight is None else State.EMPTY)
+
+    def _state(
+        self, verdict: Verdict, item_config: dict | None, message: str | None = None
+    ) -> StationState:
+        shown = self._open or self._last_closed
+        values = self._carton_values(self._open) if self._open else self._config_values(item_config)
+        target_g, tolerance_g, packs_per_carton = values or (None, None, 0)
+        return StationState(
+            verdict=str(verdict.state),
+            delta_g=verdict.delta_g,
+            hold_remaining_ms=verdict.hold_remaining_ms,
+            weight_g=self._last_weight,
+            pack_count=len(self._open.packs) if self._open else 0,
+            packs_per_carton=packs_per_carton,
+            carton_code=shown.code if shown else None,
+            item_name=(item_config or {}).get("item_name", ""),
+            target_g=target_g,
+            tolerance_g=tolerance_g,
+            is_carton_closed=self._open is None and self._last_closed is not None,
+            sync_pending=len(self._store.unsynced_cartons()),
+            sync_failed=len(self._store.failed_cartons()),
+            is_online=self._online_probe(),
+            printer_error=self._printer_error,
+            message=message,
+        )
