@@ -1,0 +1,352 @@
+import json
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtNetwork import QLocalServer
+
+from packstation.ipc import IpcServer
+from packstation.service import StationState
+from packstation.ui import theme
+from packstation.ui.app import OperatorWindow
+from packstation.ui.client import StationClient
+
+BASE_STATE = StationState(
+    verdict="empty",
+    delta_g=0,
+    hold_remaining_ms=0,
+    weight_g=0,
+    pack_count=0,
+    packs_per_carton=10,
+    carton_code=None,
+    item_name="Basmati 4.5 kg",
+    target_g=4500.0,
+    tolerance_g=100.0,
+    is_carton_closed=False,
+    sync_pending=0,
+    sync_failed=0,
+    is_online=True,
+    printer_error=None,
+    message=None,
+)
+
+
+class FakeClient(QObject):
+    state_received = Signal(object)
+    connection_changed = Signal(bool)
+    command_failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.commands = []
+
+    def send_command(self, name):
+        self.commands.append(name)
+        return True
+
+
+@pytest.fixture
+def client():
+    return FakeClient()
+
+
+@pytest.fixture
+def window(qtbot, client):
+    operator_window = OperatorWindow(client)
+    qtbot.addWidget(operator_window)
+    operator_window.resize(800, 480)
+    operator_window.show()
+    return operator_window
+
+
+def show(client, **changes):
+    client.state_received.emit(replace(BASE_STATE, **changes))
+
+
+def test_in_range_state_is_green_with_hold_countdown(window, client):
+    show(client, verdict="in_range", weight_g=4520, hold_remaining_ms=700, delta_g=-20)
+
+    assert window.background == theme.GREEN
+    assert window.status_label.text() == "In range - hold steady 0.7s"
+    assert window.weight_label.text() == "4.520 kg"
+
+
+def test_too_light_text_says_add_grams(window, client):
+    show(client, verdict="too_light", weight_g=4150, delta_g=350)
+
+    assert window.background == theme.AMBER
+    assert window.status_label.text() == "Too light - add about 350 g"
+
+
+def test_too_heavy_text_says_remove_grams(window, client):
+    show(client, verdict="too_heavy", weight_g=4830, delta_g=-330)
+
+    assert window.background == theme.RED
+    assert window.status_label.text() == "Too heavy - remove about 330 g"
+
+
+def test_empty_is_grey_and_accepted_is_green_with_count(window, client):
+    show(client)
+    assert window.background == theme.GREY
+    show(client, verdict="accepted", weight_g=4500, pack_count=3)
+
+    assert window.background == theme.GREEN
+    assert window.status_label.text() == "Pack 3 accepted - remove it"
+    assert window.count_label.text() == "3 packs accepted"
+    assert window.progress_bar.value() == 3
+    assert window.progress_bar.maximum() == 10
+
+
+def test_counter_uses_singular_for_one_pack(window, client):
+    show(client, pack_count=1)
+
+    assert window.count_label.text() == "1 pack accepted"
+
+
+def test_scale_unavailable_shows_not_connected_and_disables_close(window, client):
+    show(client, verdict="scale_unavailable", weight_g=None, pack_count=10)
+
+    assert window.status_label.text() == "Scale not connected"
+    assert window.weight_label.text() == "-- kg"
+    assert window.background == theme.SCALE_FAULT
+    for button in (window.close_button, window.close_early_button, window.void_button):
+        assert not button.isEnabled()
+
+
+def test_close_button_enabled_only_when_full(window, client):
+    show(client, verdict="accepted", pack_count=9)
+    assert not window.close_button.isEnabled()
+    show(client, verdict="carton_full", pack_count=10)
+
+    assert window.close_button.isEnabled()
+    assert window.background == theme.BLUE
+    assert window.status_label.text() == "Carton full - close it"
+
+
+def test_close_button_sends_command(window, client, qtbot):
+    show(client, verdict="carton_full", pack_count=10)
+    window.close_button.click()
+
+    assert client.commands == ["close_carton"]
+
+
+def test_close_early_requires_confirmation(window, client):
+    show(client, verdict="empty", pack_count=6)
+    window.close_early_button.click()
+
+    assert client.commands == []
+    assert window.confirmation_overlay.isVisible()
+    assert "6 of 10" in window.confirmation_text.text()
+    window.confirm_button.click()
+    assert client.commands == ["close_partial"]
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_cancelling_confirmation_sends_nothing(window, client):
+    show(client, pack_count=6)
+    window.void_button.click()
+    window.cancel_button.click()
+
+    assert client.commands == []
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_void_requires_confirmation_and_shows_count(window, client):
+    show(client, pack_count=4)
+    window.void_button.click()
+
+    assert "4 packs" in window.confirmation_text.text()
+    window.confirm_button.click()
+    assert client.commands == ["void"]
+
+
+def test_close_early_and_void_disabled_for_empty_carton(window, client):
+    show(client, pack_count=0)
+
+    assert not window.close_early_button.isEnabled()
+    assert not window.void_button.isEnabled()
+
+
+def test_close_early_disabled_when_carton_full(window, client):
+    show(client, verdict="carton_full", pack_count=10)
+
+    assert not window.close_early_button.isEnabled()
+    assert window.void_button.isEnabled()
+
+
+def test_closed_carton_shows_code_and_reprint(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-ABC123")
+
+    assert window.background == theme.BLUE
+    assert "CTN-ABC123" in window.status_label.text()
+    assert window.reprint_button.isVisible()
+    window.reprint_button.click()
+    assert client.commands == ["reprint"]
+
+
+def test_reprint_hidden_while_packing(window, client):
+    show(client, pack_count=2)
+
+    assert not window.reprint_button.isVisible()
+
+
+def test_printer_error_offers_reprint(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1", printer_error="Printer offline")
+
+    assert window.reprint_button.isVisible()
+    assert "Printer offline" in window.status_label.text()
+
+
+def test_sync_status_is_shown_discreetly(window, client):
+    show(client, sync_pending=3, sync_failed=1, is_online=False)
+
+    text = window.sync_label.text()
+    assert "Offline" in text
+    assert "3 waiting" in text
+    assert "1 need attention" in text
+
+
+def test_sync_status_empty_when_all_is_well(window, client):
+    show(client)
+
+    assert window.sync_label.text() == ""
+
+
+def test_connecting_overlay_until_state_arrives(window, client):
+    assert window.connecting_overlay.isVisible()
+    assert "Connecting to station..." in window.connecting_text.text()
+    show(client)
+    assert not window.connecting_overlay.isVisible()
+    client.connection_changed.emit(False)
+
+    assert window.connecting_overlay.isVisible()
+
+
+def test_lost_connection_dismisses_confirmation(window, client):
+    show(client, pack_count=4)
+    window.void_button.click()
+    client.connection_changed.emit(False)
+
+    assert not window.confirmation_overlay.isVisible()
+
+
+def test_command_failure_is_shown(window, client):
+    show(client)
+    client.command_failed.emit("Printer offline")
+
+    assert "Printer offline" in window.notice_label.text()
+
+
+def test_buttons_are_touch_sized(window):
+    for button in (
+        window.close_button,
+        window.close_early_button,
+        window.void_button,
+        window.reprint_button,
+        window.confirm_button,
+        window.cancel_button,
+    ):
+        assert button.minimumHeight() >= 56
+
+
+def test_message_shown_when_station_has_no_configuration(window, client):
+    show(client, message="No station configuration yet", target_g=None, tolerance_g=None)
+
+    assert window.status_label.text() == "No station configuration yet"
+
+
+def socket_directory():
+    return Path(tempfile.mkdtemp(prefix="ps"))
+
+
+def test_client_receives_state_and_sends_commands_through_real_server(qtbot):
+    received_commands = []
+
+    def handler(request):
+        received_commands.append(request)
+        return {"ok": True}
+
+    path = socket_directory() / "s.sock"
+    server = IpcServer(path, handler, refresh_seconds=0.05)
+    server.start()
+    server.publish(replace(BASE_STATE, pack_count=2).to_json())
+    client = StationClient(path, retry_delays_ms=(20,))
+    try:
+        with qtbot.waitSignal(client.state_received, timeout=3000) as received:
+            client.start()
+        assert received.args[0].pack_count == 2
+        assert client.send_command("void")
+        qtbot.waitUntil(lambda: received_commands == [{"cmd": "void"}], timeout=3000)
+    finally:
+        client.stop()
+        server.stop()
+
+
+def test_client_reports_failed_command(qtbot):
+    path = socket_directory() / "s.sock"
+    server = IpcServer(path, lambda request: {"ok": False, "error": "Nothing to void"})
+    server.start()
+    server.publish(BASE_STATE.to_json())
+    client = StationClient(path, retry_delays_ms=(20,))
+    try:
+        with qtbot.waitSignal(client.state_received, timeout=3000):
+            client.start()
+        with qtbot.waitSignal(client.command_failed, timeout=3000) as failed:
+            client.send_command("void")
+        assert failed.args == ["Nothing to void"]
+    finally:
+        client.stop()
+        server.stop()
+
+
+def test_client_reconnects_after_server_restart(qtbot):
+    path = socket_directory() / "s.sock"
+    first = IpcServer(path, lambda request: {"ok": True})
+    first.start()
+    first.publish(BASE_STATE.to_json())
+    client = StationClient(path, retry_delays_ms=(20, 40))
+    try:
+        with qtbot.waitSignal(client.state_received, timeout=3000):
+            client.start()
+        with qtbot.waitSignal(client.connection_changed, timeout=3000) as lost:
+            first.stop()
+        assert lost.args == [False]
+        second = IpcServer(path, lambda request: {"ok": True})
+        second.start()
+        second.publish(replace(BASE_STATE, pack_count=5).to_json())
+        try:
+            with qtbot.waitSignal(client.state_received, timeout=3000) as received:
+                pass
+            assert received.args[0].pack_count == 5
+        finally:
+            second.stop()
+    finally:
+        client.stop()
+
+
+def test_client_retries_while_server_is_absent_and_ignores_bad_lines(qtbot):
+    path = socket_directory() / "s.sock"
+    client = StationClient(path, retry_delays_ms=(20,))
+    client.start()
+    qtbot.wait(100)
+    garbage_then_state = (
+        b"not json\n[1]\n"
+        + json.dumps({"verdict": "empty"}).encode()
+        + b"\n"
+        + replace(BASE_STATE, pack_count=7).to_json().encode()
+        + b"\n"
+    )
+    local_server = QLocalServer()
+    local_server.newConnection.connect(
+        lambda: local_server.nextPendingConnection().write(garbage_then_state)
+    )
+    local_server.listen(str(path))
+    try:
+        with qtbot.waitSignal(client.state_received, timeout=3000) as received:
+            pass
+        assert received.args[0].pack_count == 7
+    finally:
+        client.stop()
+        local_server.close()

@@ -1,0 +1,295 @@
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from packstation.service import StationState
+from packstation.ui import theme
+
+BACKGROUNDS = {
+    "empty": theme.GREY,
+    "too_light": theme.AMBER,
+    "too_heavy": theme.RED,
+    "in_range": theme.GREEN,
+    "accepted": theme.GREEN,
+    "carton_full": theme.BLUE,
+    "scale_unavailable": theme.SCALE_FAULT,
+}
+
+
+def kilograms(grams: float | None) -> str:
+    """Format grams as kilograms with three decimals."""
+    return "-- kg" if grams is None else f"{grams / 1000:.3f} kg"
+
+
+def pack_count_text(count: int) -> str:
+    """Return the counter text with correct singular and plural."""
+    return f"{count} pack accepted" if count == 1 else f"{count} packs accepted"
+
+
+def status_text(state: StationState) -> str:
+    """Plain-words instruction for what the operator should do next."""
+    if state.is_carton_closed:
+        return closed_text(state)
+    if state.verdict == "scale_unavailable":
+        return "Scale not connected"
+    if state.message and state.verdict == "empty":
+        return state.message
+    return VERDICT_TEXT.get(state.verdict, lambda state: "")(state)
+
+
+def closed_text(state: StationState) -> str:
+    """Status once a carton is closed, including a print failure."""
+    if state.printer_error:
+        return f"Label not printed ({state.printer_error}) - tap Reprint"
+    return f"Label printed - {state.carton_code}"
+
+
+VERDICT_TEXT = {
+    "empty": lambda state: "Place a pack on the scale",
+    "too_light": lambda state: f"Too light - add about {abs(state.delta_g)} g",
+    "too_heavy": lambda state: f"Too heavy - remove about {abs(state.delta_g)} g",
+    "in_range": lambda state: f"In range - hold steady {state.hold_remaining_ms / 1000:.1f}s",
+    "accepted": lambda state: f"Pack {state.pack_count} accepted - remove it",
+    "carton_full": lambda state: "Carton full - close it",
+}
+
+
+def range_text(state: StationState) -> str:
+    """Target and accept window line, empty while the target is unknown."""
+    if state.target_g is None or state.tolerance_g is None:
+        return state.item_name
+    low = kilograms(state.target_g - state.tolerance_g)
+    high = kilograms(state.target_g + state.tolerance_g)
+    return f"{state.item_name}   Target {kilograms(state.target_g)}   (accept {low} - {high})"
+
+
+def sync_text(state: StationState) -> str:
+    """Discreet sync summary; empty when there is nothing to mention."""
+    parts = []
+    if not state.is_online:
+        parts.append("Offline")
+    if state.sync_pending:
+        parts.append(f"{state.sync_pending} waiting to sync")
+    if state.sync_failed:
+        parts.append(f"{state.sync_failed} need attention")
+    return "  |  ".join(parts)
+
+
+def make_label(size: int, bold: bool = False) -> QLabel:
+    """Centred label with the station font."""
+    label = QLabel()
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setFont(QFont("Sans", size, QFont.Weight.Bold if bold else QFont.Weight.Normal))
+    return label
+
+
+def make_button(text: str, size: int = 16) -> QPushButton:
+    """Touch-sized button."""
+    button = QPushButton(text)
+    button.setFont(QFont("Sans", size, QFont.Weight.Bold))
+    button.setMinimumHeight(theme.TOUCH_HEIGHT)
+    return button
+
+
+class Overlay(QFrame):
+    """Full-window panel that blocks the screen beneath it."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("overlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.layout_ = QVBoxLayout(self)
+        self.layout_.setContentsMargins(40, 30, 40, 30)
+        self.hide()
+
+
+class OperatorWindow(QWidget):
+    """Shows the station state and sends operator commands; it holds no weighing logic."""
+
+    def __init__(self, client):
+        super().__init__()
+        self._client = client
+        self._state: StationState | None = None
+        self._pending_command: str | None = None
+        self.background = theme.GREY
+        self.setWindowTitle("Weigh and pack station")
+        self._build_main()
+        self._build_confirmation()
+        self._build_connecting()
+        self._connect_client()
+        self._apply_background(theme.GREY)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        for overlay in (self.confirmation_overlay, self.connecting_overlay):
+            overlay.setGeometry(self.rect())
+
+    def _build_main(self) -> None:
+        self.sync_label = make_label(12)
+        self.notice_label = make_label(13)
+        self.status_label = make_label(26, bold=True)
+        self.weight_label = make_label(72, bold=True)
+        self.range_label = make_label(14)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 8, 24, 12)
+        layout.setSpacing(4)
+        for widget in (self.sync_label, self.status_label):
+            layout.addWidget(widget)
+        layout.addWidget(self.weight_label, 1)
+        layout.addWidget(self.range_label)
+        layout.addWidget(self.notice_label)
+        layout.addLayout(self._build_counter_row())
+        layout.addLayout(self._build_button_row())
+
+    def _build_counter_row(self) -> QHBoxLayout:
+        self.count_label = QLabel()
+        self.count_label.setFont(QFont("Sans", 22, QFont.Weight.Bold))
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(22)
+        row = QHBoxLayout()
+        row.addWidget(self.count_label)
+        row.addWidget(self.progress_bar, 1)
+        return row
+
+    def _build_button_row(self) -> QHBoxLayout:
+        self.close_button = make_button("Close carton and print label", 17)
+        self.close_early_button = make_button("Close early")
+        self.void_button = make_button("Void carton")
+        self.reprint_button = make_button("Reprint label")
+        self.close_button.clicked.connect(lambda: self._client.send_command("close_carton"))
+        self.reprint_button.clicked.connect(lambda: self._client.send_command("reprint"))
+        self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
+        self.void_button.clicked.connect(lambda: self._ask("void"))
+        row = QHBoxLayout()
+        for button, stretch in (
+            (self.close_button, 3),
+            (self.close_early_button, 2),
+            (self.void_button, 2),
+            (self.reprint_button, 2),
+        ):
+            row.addWidget(button, stretch)
+        return row
+
+    def _build_confirmation(self) -> None:
+        self.confirmation_overlay = Overlay(self)
+        self.confirmation_text = make_label(22, bold=True)
+        self.confirmation_text.setWordWrap(True)
+        self.confirm_button = make_button("Confirm", 18)
+        self.cancel_button = make_button("Cancel", 18)
+        self.cancel_button.setObjectName("cancel")
+        self.confirm_button.clicked.connect(self._confirm)
+        self.cancel_button.clicked.connect(self._dismiss_confirmation)
+        layout = self.confirmation_overlay.layout_
+        layout.addWidget(self.confirmation_text, 1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.confirm_button)
+        layout.addLayout(buttons)
+
+    def _build_connecting(self) -> None:
+        self.connecting_overlay = Overlay(self)
+        self.connecting_text = make_label(28, bold=True)
+        self.connecting_text.setText("Connecting to station...")
+        self.connecting_overlay.layout_.addWidget(self.connecting_text)
+        self.connecting_overlay.show()
+
+    def _connect_client(self) -> None:
+        self._client.state_received.connect(self.show_state)
+        self._client.connection_changed.connect(self._on_connection_changed)
+        self._client.command_failed.connect(self.notice_label.setText)
+
+    def _on_connection_changed(self, is_connected: bool) -> None:
+        if not is_connected:
+            self._dismiss_confirmation()
+            self.connecting_overlay.show()
+
+    def show_state(self, state: StationState) -> None:
+        """Render a state snapshot from the service."""
+        self._state = state
+        self.connecting_overlay.hide()
+        self.notice_label.setText("")
+        self._apply_background(self._background_for(state))
+        self._fill_labels(state)
+        self._update_buttons(state)
+        self._refresh_confirmation()
+
+    def _background_for(self, state: StationState) -> str:
+        if state.is_carton_closed:
+            return theme.BLUE
+        return BACKGROUNDS.get(state.verdict, theme.GREY)
+
+    def _apply_background(self, colour: str) -> None:
+        self.background = colour
+        self.setStyleSheet(theme.stylesheet(colour))
+
+    def _fill_labels(self, state: StationState) -> None:
+        self.status_label.setText(status_text(state))
+        self.weight_label.setText(kilograms(state.weight_g))
+        self.range_label.setText(range_text(state))
+        self.sync_label.setText(sync_text(state))
+        shown_count = state.packs_per_carton if state.is_carton_closed else state.pack_count
+        self.count_label.setText(
+            "Carton closed" if state.is_carton_closed else pack_count_text(state.pack_count)
+        )
+        self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
+        self.progress_bar.setValue(shown_count)
+
+    def _update_buttons(self, state: StationState) -> None:
+        has_scale = state.verdict != "scale_unavailable"
+        is_open = state.pack_count > 0 and not state.is_carton_closed and has_scale
+        is_full = state.verdict == "carton_full" and not state.is_carton_closed and has_scale
+        self.close_button.setEnabled(is_full)
+        self.close_early_button.setEnabled(is_open and not is_full)
+        self.void_button.setEnabled(is_open)
+        self.reprint_button.setVisible(state.is_carton_closed or bool(state.printer_error))
+        self.reprint_button.setEnabled(has_scale)
+
+    def _ask(self, command: str) -> None:
+        self._pending_command = command
+        self._refresh_confirmation()
+
+    def _refresh_confirmation(self) -> None:
+        state = self._state
+        if self._pending_command is None or state is None:
+            return
+        if not self._pending_command_is_allowed():
+            self._dismiss_confirmation()
+            return
+        self.confirmation_text.setText(confirmation_text(self._pending_command, state))
+        self.confirmation_overlay.show()
+        self.confirmation_overlay.raise_()
+
+    def _pending_command_is_allowed(self) -> bool:
+        if self._pending_command == "close_partial":
+            return self.close_early_button.isEnabled()
+        return self.void_button.isEnabled()
+
+    def _confirm(self) -> None:
+        command = self._pending_command
+        self._dismiss_confirmation()
+        if command:
+            self._client.send_command(command)
+
+    def _dismiss_confirmation(self) -> None:
+        self._pending_command = None
+        self.confirmation_overlay.hide()
+
+
+def confirmation_text(command: str, state: StationState) -> str:
+    """Question shown before a destructive carton action, with the real count."""
+    if command == "close_partial":
+        return (
+            f"Close this carton with only {state.pack_count} of {state.packs_per_carton} packs?"
+            "\nThe label will show the real count."
+        )
+    noun = "pack" if state.pack_count == 1 else "packs"
+    return f"Void this carton?\nThe {state.pack_count} {noun} counted will be discarded."
