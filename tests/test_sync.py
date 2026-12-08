@@ -224,6 +224,7 @@ def test_pull_config_caches_to_store(erp, store, tmp_path):
         "target_g": 1000.0,
         "tolerance_g": 5.0,
         "packs_per_carton": 2,
+        "items_per_pack": 1,
     }
     assert erp.requests[0][:2] == (
         "/api/method/ob_packstation.api.get_station_config",
@@ -475,7 +476,7 @@ def test_payload_carries_the_item_name_snapshot(erp, store, tmp_path):
 
 GOOD_CONFIG = {
     "item": "RICE-1KG", "item_name": "Rice 1kg", "target_g": 1000.0, "tolerance_g": 5.0,
-    "packs_per_carton": 2,
+    "packs_per_carton": 2, "items_per_pack": 1,
 }
 
 
@@ -489,6 +490,11 @@ GOOD_CONFIG = {
         {"target_weight_grams": 0},
         {"target_weight_grams": "heavy"},
         {"item": ""},
+        {"items_per_pack": 0},
+        {"items_per_pack": -1},
+        {"items_per_pack": 2.5},
+        {"items_per_pack": "100"},
+        {"items_per_pack": True},
     ],
 )
 def test_invalid_master_data_is_ignored_and_the_cached_config_kept(
@@ -685,3 +691,30 @@ def test_a_reprint_during_the_push_is_still_sent_afterwards(erp, store, tmp_path
 
     assert erp.saved[carton.code]["reprint_count"] == 0
     assert erp.reprint_counts == {carton.code: 1}
+
+
+def test_pull_config_reads_and_caches_items_per_pack(erp, store, tmp_path):
+    erp.config_message = {**CONFIG_REPLY, "items_per_pack": 100}
+
+    item_config = SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert item_config.items_per_pack == 100
+    assert store.get_item_config()["items_per_pack"] == 100
+
+
+def test_an_erp_without_items_per_pack_means_one_per_pack(erp, store, tmp_path):
+    assert "items_per_pack" not in CONFIG_REPLY
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config().items_per_pack == 1
+
+
+def test_payload_carries_items_per_pack_and_quantity(store, tmp_path):
+    from packstation.sync import carton_payload
+
+    carton = store.open_carton("RICE-1KG", 1000.0, 5.0, 10, items_per_pack=100)
+    for _ in range(3):
+        store.add_pack(carton.id, 1000.0)
+    closed = store.close_carton(carton.id, is_partial=True)
+
+    payload = carton_payload(closed, make_config(tmp_path, "http://erp"))
+
+    assert (payload["pack_count"], payload["items_per_pack"], payload["qty"]) == (3, 100, 300)

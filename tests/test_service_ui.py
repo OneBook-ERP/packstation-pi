@@ -62,7 +62,7 @@ def test_first_pack_after_a_close_gets_live_guidance(screen):
     assert "Place a pack" in screen.put(0)
 
     assert screen.put(650) == "Too light - add about 350 g"
-    assert screen.window.count_label.text() == "0 packs accepted"
+    assert screen.window.count_label.text() == "0 packs - 0 pieces"
     assert "hold steady" in screen.put(1000)
 
 

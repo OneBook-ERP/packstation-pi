@@ -96,19 +96,19 @@ def test_too_heavy_text_says_remove_grams(window, client):
 def test_empty_is_grey_and_accepted_is_green_with_count(window, client):
     show(client)
     assert window.background == theme.GREY
-    show(client, verdict="accepted", weight_g=4500, pack_count=3)
+    show(client, verdict="accepted", weight_g=4500, pack_count=3, items_per_pack=100, qty=300)
 
     assert window.background == theme.GREEN
     assert window.status_label.text() == "Pack 3 accepted - remove it"
-    assert window.count_label.text() == "3 packs accepted"
+    assert window.count_label.text() == "3 packs - 300 pieces"
     assert window.progress_bar.value() == 3
     assert window.progress_bar.maximum() == 10
 
 
 def test_counter_uses_singular_for_one_pack(window, client):
-    show(client, pack_count=1)
+    show(client, pack_count=1, qty=1)
 
-    assert window.count_label.text() == "1 pack accepted"
+    assert window.count_label.text() == "1 pack - 1 piece"
 
 
 def test_scale_unavailable_shows_not_connected_and_disables_close(window, client):
@@ -186,7 +186,7 @@ def test_closed_carton_shows_code_and_reprint(window, client):
     show(client, is_carton_closed=True, carton_code="CTN-ABC123")
 
     assert window.background == theme.CLOSED
-    assert "CTN-ABC123" in window.status_label.text()
+    assert "CTN\u2011ABC123" in window.status_label.text(), "the code never wraps at its hyphen"
     assert "Remove the last pack, then start the next carton" in window.status_label.text()
     assert window.reprint_button.isVisible()
     window.reprint_button.click()
@@ -518,7 +518,14 @@ FIT_STATES = {
     },
     "accepted": {"verdict": "accepted", "weight_g": 4500, "pack_count": 10},
     "carton_full": {"verdict": "carton_full", "pack_count": 10},
-    "closed": {"is_carton_closed": True, "carton_code": LONG_CODE},
+    "closed": {
+        "is_carton_closed": True,
+        "carton_code": LONG_CODE,
+        "pack_weights_g": [14999] * 10,
+        "total_weight_g": 149990,
+        "items_per_pack": 10000,
+        "qty": 100000,
+    },
     "printer_error": {
         "is_carton_closed": True,
         "carton_code": LONG_CODE,
@@ -556,6 +563,39 @@ FIT_STATES = {
         "pack_weights_g": [14999] * 10,
         "total_weight_g": 149990,
         "printer_error": "Printer is not responding",
+    },
+    "twenty_packs_full": {
+        "verdict": "carton_full",
+        "pack_count": 20,
+        "packs_per_carton": 20,
+        "pack_weights_g": [14999] * 20,
+        "total_weight_g": 299980,
+        "items_per_pack": 10000,
+        "qty": 200000,
+        "printer_error": "Printer is not responding",
+        "sync_pending": 120,
+        "sync_failed": 15,
+        "is_online": False,
+    },
+    "twenty_packs_closed": {
+        "is_carton_closed": True,
+        "carton_code": LONG_CODE,
+        "packs_per_carton": 20,
+        "pack_weights_g": [14999] * 20,
+        "total_weight_g": 299980,
+        "items_per_pack": 10000,
+        "qty": 200000,
+    },
+    "twelve_packs_packing": {
+        "verdict": "in_range",
+        "hold_remaining_ms": 900,
+        "weight_g": 14999,
+        "pack_count": 11,
+        "packs_per_carton": 12,
+        "pack_weights_g": [14999] * 11,
+        "total_weight_g": 164989,
+        "items_per_pack": 10000,
+        "qty": 110000,
     },
 }
 
@@ -716,7 +756,7 @@ def test_skip_confirmations_fit_the_display_with_wide_fonts(wide_window, client,
 
 WEIGHTS = [4512, 4498, 4507]
 PACKING = {"verdict": "too_light", "delta_g": 350, "weight_g": 4150, "pack_count": 3,
-           "pack_weights_g": WEIGHTS, "total_weight_g": sum(WEIGHTS)}
+           "pack_weights_g": WEIGHTS, "total_weight_g": sum(WEIGHTS), "qty": 3}
 REFRESH_FAILED = "Config not refreshed - using the saved config"
 
 
@@ -778,7 +818,7 @@ def test_small_display_shows_a_compact_strip_with_every_slot(window, client, qtb
     chips = window.packet_strip.chips
     assert len(chips) == 10
     assert all(chip.isVisible() for chip in chips)
-    assert window.packet_strip.count_footer.text() == "Total packets: 3 / 10"
+    assert window.packet_strip.count_footer.text() == "Total packets: 3 / 10 - 3 pieces"
 
 
 def test_the_layout_follows_the_window_width(window, client, qtbot):
@@ -796,19 +836,21 @@ def test_the_layout_follows_the_window_width(window, client, qtbot):
 def test_packet_totals_follow_the_state(window, client):
     show(client, **PACKING)
     show(client, verdict="accepted", pack_count=4, pack_weights_g=[*WEIGHTS, 4501],
-         total_weight_g=sum(WEIGHTS) + 4501)
+         total_weight_g=sum(WEIGHTS) + 4501, items_per_pack=100, qty=400)
 
     for packets in (window.packet_strip, window.packet_table):
-        assert packets.count_footer.text() == "Total packets: 4 / 10"
+        assert packets.count_footer.text() == "Total packets: 4 / 10 - 400 pieces"
         assert packets.weight_footer.text() == "Total weight: 18.018 kg"
 
 
 def test_a_closed_carton_lists_its_packs_without_a_waiting_slot(window, client):
     show(client, is_carton_closed=True, carton_code="CTN-1", pack_weights_g=[4500] * 10,
-         total_weight_g=45000)
+         total_weight_g=45000, items_per_pack=100, qty=1000)
 
     assert window.packet_strip.slot_states() == ["accepted"] * 10
-    assert window.packet_strip.count_footer.text() == "Total packets: 10 / 10"
+    assert window.packet_strip.count_footer.text() == "Total packets: 10 / 10 - 1000 pieces"
+    assert window.count_label.text() == "10 packs - 1000 pieces"
+    assert "Carton closed: 10 packs - 1000 pieces" in window.status_label.text()
 
 
 def test_device_icons_show_scale_and_printer_faults(window, client):
@@ -965,3 +1007,16 @@ def test_a_refresh_failure_notice_fits_with_wide_fonts(wide_window, client, qtbo
 
     assert wide_window.notice_label.text() == REFRESH_FAILED
     assert_fits(wide_window, qtbot)
+
+
+@pytest.mark.parametrize("name", ["twenty_packs_full", "twenty_packs_closed"])
+def test_more_than_ten_packs_wrap_to_a_second_chip_row_that_fits(wide_window, client, qtbot, name):
+    show(client, item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack",
+         **FIT_STATES[name])
+    strip = wide_window.packet_strip
+    assert_fits(wide_window, qtbot)
+    assert len(strip.chips) == 20 and all(chip.isVisible() for chip in strip.chips)
+    rows = sorted({chip.mapTo(wide_window, chip.rect().topLeft()).y() for chip in strip.chips})
+    assert len(rows) == 2
+    assert_text_fits(wide_window, qtbot, strip)
+    assert "200000 pieces" in strip.count_footer.text()

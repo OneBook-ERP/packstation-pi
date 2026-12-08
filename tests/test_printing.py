@@ -1,17 +1,19 @@
+import itertools
+import re
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from packstation.printing.label import LabelContent
+from packstation.printing.label import LabelContent, LabelSize, mm_to_dots
 from packstation.printing.transport import (
     PrinterError,
     RawDevicePrinter,
     SerialPrinter,
     SimulatedPrinter,
 )
-from packstation.printing.tspl import render_tspl
-from packstation.printing.zpl import render_zpl
+from packstation.printing.tspl import TSPL_FONTS, render_tspl
+from packstation.printing.zpl import ZPL_FONTS, render_zpl
 
 
 def make_content(**overrides):
@@ -32,7 +34,7 @@ def test_zpl_contains_code_and_count():
     assert "CTN-0001-ABCD" in output
     assert "PACKS: 10" in output
     assert "^BQN" in output
-    assert "^PW812" in output and "^LL1218" in output
+    assert "^PW800" in output and "^LL600" in output
     assert "PARTIAL" not in output
 
 
@@ -47,7 +49,7 @@ def test_tspl_contains_code():
     output = render_tspl(make_content()).decode("ascii")
     assert "CTN-0001-ABCD" in output
     assert "QRCODE" in output
-    assert "SIZE 4,6" in output
+    assert "SIZE 100 mm,75 mm" in output
     assert "PRINT 1" in output
 
 
@@ -107,10 +109,10 @@ def test_tspl_hostile_text_has_no_stray_quotes():
     assert "Box A" in output
 
 
-def test_long_item_name_is_truncated_to_fit_label():
-    output = render_zpl(make_content(item_name="X" * 60)).decode("ascii")
-    assert "X" * 20 + "..." in output
-    assert "X" * 24 not in output
+def test_long_item_name_is_cut_with_an_ellipsis_to_fit_label():
+    output = render_zpl(make_content(item_name="X" * 200)).decode("ascii")
+    assert "X..." in output
+    assert "X" * 100 not in output
 
 
 def test_non_ascii_text_prints_as_question_marks():
@@ -171,3 +173,110 @@ def test_raw_device_printer_delivers_a_large_label_to_a_draining_device(stuck_pr
     thread.join(timeout=5)
 
     assert len(received) == 300_000
+
+
+LONG_NAME = "Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack WWWW MMMM"
+CODE_24 = "S01-WWWWWWWWWWWWWWWWWWWW"
+ZPL_ADVANCE = {font.token: font.char_width for font in ZPL_FONTS}
+TSPL_ADVANCE = {font.token: font.char_width for font in TSPL_FONTS}
+TSPL_HEIGHT = {font.token: font.height for font in TSPL_FONTS}
+QR_MODULES_24_CHARS = 25
+
+
+def zpl_fields(output: str) -> tuple[list[tuple[int, int, int, int, str]], tuple[int, int, int]]:
+    """(left, top, right, bottom, text) of each text field and (x, y, size) of the QR code."""
+    texts = [
+        (int(x), int(y), int(x) + len(text) * ZPL_ADVANCE[f"^A0N,{h}"], int(y) + int(h), text)
+        for h, x, y, text in re.findall(r"\^A0N,(\d+)\^FO(\d+),(\d+)\^FD([^^]*)\^FS", output)
+    ]
+    x, y, magnification = re.search(r"\^FO(\d+),(\d+)\^BQN,2,(\d+)", output).groups()
+    return texts, (int(x), int(y), int(magnification) * QR_MODULES_24_CHARS)
+
+
+def tspl_fields(output: str) -> tuple[list[tuple[int, int, int, int, str]], tuple[int, int, int]]:
+    texts = []
+    for x, y, token, text in re.findall(r'TEXT (\d+),(\d+),("\d",0,\d+,\d+),"([^"]*)"', output):
+        right = int(x) + len(text) * TSPL_ADVANCE[token]
+        texts.append((int(x), int(y), right, int(y) + TSPL_HEIGHT[token], text))
+    x, y, magnification = re.search(r"QRCODE (\d+),(\d+),Q,(\d+),", output).groups()
+    return texts, (int(x), int(y), int(magnification) * QR_MODULES_24_CHARS)
+
+
+def assert_inside(texts, qr, width, height):
+    """No field beyond the label; no text runs into the QR code."""
+    qr_x, qr_y, qr_size = qr
+    assert 0 <= qr_x and qr_x + qr_size <= width and 0 <= qr_y and qr_y + qr_size <= height
+    for left, top, right, bottom, text in texts:
+        assert 0 <= left and right <= width, text
+        assert 0 <= top and bottom <= height, text
+        overlaps_qr_rows = top < qr_y + qr_size and bottom > qr_y
+        assert not overlaps_qr_rows or right <= qr_x, text
+    ordered = sorted(texts, key=lambda field: field[1])
+    for upper, lower in itertools.pairwise(ordered):
+        assert upper[3] <= lower[1], (upper[4], lower[4])
+
+
+def test_size_in_mm_converts_to_203_dpi_dots():
+    assert (mm_to_dots(100), mm_to_dots(75)) == (800, 600)
+    assert LabelSize().width_dots == 800 and LabelSize().height_dots == 600
+
+
+def test_zpl_and_tspl_follow_the_configured_label_size():
+    small = LabelSize(60, 40)
+    zpl = render_zpl(make_content(), small).decode("ascii")
+    assert "^PW480" in zpl and "^LL320" in zpl
+    tspl = render_tspl(make_content(), small).decode("ascii")
+    assert "SIZE 60 mm,40 mm" in tspl
+
+
+def test_full_carton_label_shows_the_quantity_by_weight_check():
+    content = make_content(pack_count=10, items_per_pack=100)
+    for output in (render_zpl(content), render_tspl(content)):
+        text = output.decode("ascii")
+        assert "QTY: 1000 pcs" in text
+        assert "PACKS: 10 x 100 - by weight check" in text
+        assert "PARTIAL" not in text
+
+
+def test_partial_carton_label_shows_its_quantity_and_partial():
+    content = make_content(pack_count=3, items_per_pack=100, qty=300, is_partial=True)
+    for output in (render_zpl(content), render_tspl(content)):
+        text = output.decode("ascii")
+        assert "QTY: 300 pcs" in text
+        assert "PARTIAL" in text
+
+
+@pytest.mark.parametrize(
+    "size", [LabelSize(100, 75), LabelSize(102, 152), LabelSize(60, 40), LabelSize(50, 30)]
+)
+@pytest.mark.parametrize("is_partial", [False, True])
+def test_long_name_and_24_character_code_fit_the_label(size, is_partial):
+    content = make_content(
+        item_name=LONG_NAME, carton_code=CODE_24, pack_count=10, items_per_pack=1000,
+        total_weight_g=149990, is_partial=is_partial,
+    )
+    for output, parse in ((render_zpl(content, size), zpl_fields), (render_tspl(content, size), tspl_fields)):
+        texts, qr = parse(output.decode("ascii"))
+        assert_inside(texts, qr, size.width_dots, size.height_dots)
+        assert any(text == CODE_24 for *_, text in texts), "the code is never cut"
+        assert any("QTY: 10000 pcs" == text for *_, text in texts)
+
+
+def test_100x75_label_keeps_every_line_for_a_long_name():
+    content = make_content(item_name=LONG_NAME, carton_code=CODE_24, is_partial=True)
+    for output in (render_zpl(content), render_tspl(content)):
+        text = output.decode("ascii")
+        for expected in ("Premium Extra Long", "STATION: ST01", "CLOSED 2026-12-08 14:30", "PARTIAL"):
+            assert expected in text
+
+
+def test_a_short_label_drops_the_station_first_then_the_closed_time():
+    content = make_content(item_name=LONG_NAME, carton_code=CODE_24, is_partial=True)
+    short = render_tspl(content, LabelSize(50, 30)).decode("ascii")
+    assert "STATION" not in short and "CLOSED 2026-12-08 14:30" in short
+    shorter = render_tspl(content, LabelSize(50, 26)).decode("ascii")
+    assert "STATION" not in shorter and "CLOSED" not in shorter
+    assert "WEIGHT: 4.520 kg" in shorter and "PARTIAL" in shorter and "QTY: 10 pcs" in shorter
+    for size in (LabelSize(50, 30), LabelSize(50, 26)):
+        texts, qr = tspl_fields(render_tspl(content, size).decode("ascii"))
+        assert_inside(texts, qr, size.width_dots, size.height_dots)

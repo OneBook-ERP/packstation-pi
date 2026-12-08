@@ -12,7 +12,11 @@ from packstation.codes import generate_carton_code
 
 SYNC_EXCERPT_LIMIT = 200
 CONFIG_PULLED_AT = "config_pulled_at"
-ITEM_CONFIG_FIELDS = ("item", "item_name", "target_g", "tolerance_g", "packs_per_carton")
+ITEM_CONFIG_FIELDS = (
+    "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack"
+)
+# Values for fields an older cache or an older ERPNext app does not have.
+ITEM_CONFIG_DEFAULTS = {"items_per_pack": 1}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cartons (
@@ -57,6 +61,7 @@ ADDED_COLUMNS = (
     ("label_skipped_reason", "TEXT"),
     ("label_skipped_at", "TEXT"),
     ("reprint_synced_count", "INTEGER"),
+    ("items_per_pack", "INTEGER NOT NULL DEFAULT 1"),
 )
 PACKS_INDEX = "CREATE INDEX IF NOT EXISTS packs_by_carton ON packs (carton_id)"
 UNSYNCED_FILTER = "status = 'closed' AND synced = 0 AND sync_failed_status IS NULL"
@@ -92,6 +97,19 @@ class CartonRecord:
     item_name: str | None = None
     label_skipped_reason: str | None = None
     label_skipped_at: str | None = None
+    items_per_pack: int = 1
+
+    @property
+    def qty(self) -> int:
+        """Pieces in the carton: packs times the items per pack snapshotted at open."""
+        return len(self.packs) * self.items_per_pack
+
+
+def config_value(item_config: dict, name: str):
+    """A field of the item config; fields with a default may be missing."""
+    if name in ITEM_CONFIG_DEFAULTS:
+        return item_config.get(name, ITEM_CONFIG_DEFAULTS[name])
+    return item_config[name]
 
 
 def utc_now() -> datetime:
@@ -125,16 +143,20 @@ class CartonStore:
         tolerance_g: float,
         packs_per_carton: int,
         item_name: str | None = None,
+        items_per_pack: int = 1,
     ) -> CartonRecord:
-        """Start a new carton with a fresh code; only one may be open."""
+        """Start a new carton with a fresh code; only one may be open.
+
+        The item and its settings, items per pack included, are snapshotted on the carton.
+        """
         with self._lock, self._connection:
             if self.current_open_carton() is not None:
                 raise ValueError("A carton is already open")
             cursor = self._connection.execute(
                 "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton,"
-                " opened_at, item_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " opened_at, item_name, items_per_pack) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (generate_carton_code(self._station_code), item, target_g, tolerance_g,
-                 packs_per_carton, self._timestamp(), item_name),
+                 packs_per_carton, self._timestamp(), item_name, items_per_pack),
             )
             return self._load(cursor.lastrowid)
 
@@ -304,7 +326,7 @@ class CartonStore:
             self._connection.executemany(
                 "INSERT INTO item_config (key, value) VALUES (?, ?)"
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [(name, json.dumps(item_config[name])) for name in ITEM_CONFIG_FIELDS],
+                [(name, json.dumps(config_value(item_config, name))) for name in ITEM_CONFIG_FIELDS],
             )
 
     def get_item_config(self) -> dict | None:
@@ -314,7 +336,10 @@ class CartonStore:
         stored = {row["key"]: row["value"] for row in rows}
         if not stored:
             return None
-        return {name: json.loads(stored[name]) for name in ITEM_CONFIG_FIELDS}
+        return {
+            name: json.loads(stored[name]) if name in stored else ITEM_CONFIG_DEFAULTS[name]
+            for name in ITEM_CONFIG_FIELDS
+        }
 
     def mark_config_pulled(self) -> None:
         """Remember when the item config last came from the ERP."""
@@ -384,5 +409,6 @@ class CartonStore:
             item_name=row["item_name"],
             label_skipped_reason=row["label_skipped_reason"],
             label_skipped_at=row["label_skipped_at"],
+            items_per_pack=row["items_per_pack"],
         )
 

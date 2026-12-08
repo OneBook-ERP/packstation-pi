@@ -57,7 +57,12 @@ as it is in ERPNext, so the cartons stay valid if the station is connected later
 
     cd ~/packstation
     venv/bin/python -m packstation.seed --config config.json --code "<ERPNext item code>" \
-        --item "Round 500ML T/T" --target 500 --tolerance 10 --packs 24
+        --item "Round 500ML T/T" --target 500 --tolerance 10 --packs 24 --items-per-pack 100
+
+`--items-per-pack` (default 1) is how many pieces one weighed pack holds; with ERPNext it comes
+from the Pack Station's "Items per Pack". Each carton keeps the value it was opened with, and its
+quantity is packs times items per pack: the screen shows "3 packs - 300 pieces", the label prints
+"QTY: 300 pcs" and "PACKS: 3 x 100 - by weight check".
     systemctl --user restart packstation.service
     systemctl --user status packstation.service packstation-ui.service
 
@@ -94,6 +99,10 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 
 ## Printer and labels
 
+- The label size is `label_width_mm` x `label_height_mm` in `config.json` (default 100 x 75 mm,
+  whole mm, width 50-120, height 30-300); set it to the media loaded in the printer and restart
+  the service. The layout scales to the size; on a short label the station line is left out
+  first, then the closed time.
 - The label prints the closed time in the station's local time zone (set it with
   `timedatectl`), and the item name the carton was opened with, even if the item changes later.
 - A write to the printer gives up after 5 s ("Printer device ... did not accept data"); the

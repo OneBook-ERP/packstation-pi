@@ -148,6 +148,7 @@ def test_item_config_round_trip(store):
         "target_g": 500.0,
         "tolerance_g": 5.0,
         "packs_per_carton": 4,
+        "items_per_pack": 100,
     }
     store.save_item_config(config)
     assert store.get_item_config() == config
@@ -278,6 +279,7 @@ def test_pre_wave_database_is_upgraded_in_place(pre_wave_database):
 
     old = store.current_open_carton()
     assert (old.code, old.item_name, old.label_skipped_reason) == ("OLD-2", None, None)
+    assert (old.items_per_pack, old.qty) == (1, len(old.packs))
     assert [carton.code for carton in store.unsynced_cartons()] == ["OLD-1"]
     assert store.count_unsynced() == 1
     indexes = {row[1] for row in store._connection.execute("PRAGMA index_list(packs)")}
@@ -325,3 +327,37 @@ def test_metadata_round_trips(store):
     assert store.get_metadata("printer_mode") is None
     store.set_metadata("printer_mode", "real")
     assert store.get_metadata("printer_mode") == "real"
+
+
+def test_a_full_carton_of_ten_packs_at_100_items_holds_1000(store):
+    carton = store.open_carton("ITEM-1", 500, 5, 10, items_per_pack=100)
+    fill(store, carton, 10)
+
+    closed = store.close_carton(carton.id, is_partial=False)
+
+    assert (closed.items_per_pack, closed.qty) == (100, 1000)
+
+
+def test_a_partial_carton_of_three_packs_at_100_items_holds_300(store):
+    carton = store.open_carton("ITEM-1", 500, 5, 10, items_per_pack=100)
+    fill(store, carton, 3)
+
+    assert store.close_carton(carton.id, is_partial=True).qty == 300
+
+
+def test_items_per_pack_defaults_to_one_and_survives_a_reload(store, tmp_path):
+    carton = open_carton(store)
+    fill(store, carton, 2)
+    assert (store.current_open_carton().items_per_pack, store.current_open_carton().qty) == (1, 2)
+
+    second = CartonStore(tmp_path / "station.db", station_code="STN1")
+    assert second.current_open_carton().items_per_pack == 1
+    second._connection.close()
+
+
+def test_a_cached_config_from_before_items_per_pack_reads_one(store):
+    store.save_item_config({"item": "I", "item_name": "N", "target_g": 1.0, "tolerance_g": 0.0,
+                            "packs_per_carton": 2})
+    assert store.get_item_config()["items_per_pack"] == 1
+    store._connection.execute("DELETE FROM item_config WHERE key = 'items_per_pack'")
+    assert store.get_item_config()["items_per_pack"] == 1

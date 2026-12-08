@@ -39,6 +39,7 @@ class ItemConfig:
     target_g: float
     tolerance_g: float
     packs_per_carton: int
+    items_per_pack: int = 1
 
 
 class SyncWorker:
@@ -226,6 +227,7 @@ def parse_item_config(reply) -> ItemConfig:
         target_g=message["target_weight_grams"],
         tolerance_g=message["tolerance_grams"],
         packs_per_carton=message["packs_per_carton"],
+        items_per_pack=message.get("items_per_pack", 1),
     )
     require_valid_master_data(item_config)
     return item_config
@@ -247,6 +249,14 @@ def require_valid_master_data(item_config: ItemConfig) -> None:
     if not isinstance(item_config.packs_per_carton, int) or item_config.packs_per_carton <= 0:
         problems.append(
             f"packs_per_carton {item_config.packs_per_carton!r} must be a whole number above 0"
+        )
+    if (
+        not isinstance(item_config.items_per_pack, int)
+        or isinstance(item_config.items_per_pack, bool)
+        or item_config.items_per_pack <= 0
+    ):
+        problems.append(
+            f"items_per_pack {item_config.items_per_pack!r} must be a whole number above 0"
         )
     if problems:
         raise InvalidMasterData("invalid master data: " + "; ".join(problems))
@@ -281,6 +291,8 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "item": carton.item,
         "item_name": carton.item_name or carton.item,
         "pack_count": len(carton.packs),
+        "items_per_pack": carton.items_per_pack,
+        "qty": carton.qty,
         "total_weight_grams": sum(weights),
         "target_weight_grams": round(carton.target_g),
         "tolerance_grams": round(carton.tolerance_g),

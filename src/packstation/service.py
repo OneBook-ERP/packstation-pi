@@ -52,7 +52,9 @@ class StationState:
     has no label and nothing is being printed; only then may a supervisor skip the label.
     pack_weights_g lists the accepted packs of the open carton, or of the closed carton while
     the closed screen shows; config_age_s is the time since the item config last came from
-    the ERP (None if it never did).
+    the ERP (None if it never did). items_per_pack belongs to the listed carton (snapshotted
+    when it opened) or, with none listed, to the item config; qty is the pieces of the listed
+    packs (packs times items per pack).
     """
 
     verdict: str
@@ -76,6 +78,8 @@ class StationState:
     pack_weights_g: list[int] = field(default_factory=list)
     total_weight_g: int = 0
     config_age_s: int | None = None
+    items_per_pack: int = 1
+    qty: int = 0
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -371,6 +375,7 @@ class StationService:
                 item_config["tolerance_g"],
                 item_config["packs_per_carton"],
                 item_config["item_name"],
+                item_config.get("items_per_pack", 1),
             )
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
@@ -434,9 +439,11 @@ class StationService:
             closed_at=datetime.fromisoformat(carton.closed_at).astimezone(),
             station_code=self._config.station_code,
             is_partial=carton.is_partial,
+            items_per_pack=carton.items_per_pack,
+            qty=carton.qty,
         )
         render = render_tspl if self._options.label_language == "tspl" else render_zpl
-        return render(content)
+        return render(content, self._config.label_size)
 
     def _idle_verdict(self) -> Verdict:
         return Verdict(State.SCALE_UNAVAILABLE if self._last_weight is None else State.EMPTY)
@@ -450,6 +457,7 @@ class StationService:
         packs = listed.packs if listed else []
         values = self._carton_values(self._open) if self._open else self._config_values(item_config)
         target_g, tolerance_g, packs_per_carton = values or (None, None, 0)
+        items_per_pack = listed.items_per_pack if listed else (item_config or {}).get("items_per_pack", 1)
         return StationState(
             verdict=str(verdict.state),
             delta_g=verdict.delta_g,
@@ -472,6 +480,8 @@ class StationService:
             pack_weights_g=[round(pack.weight_g) for pack in packs],
             total_weight_g=round(sum(pack.weight_g for pack in packs)),
             config_age_s=self._config_age_s(),
+            items_per_pack=items_per_pack,
+            qty=listed.qty if listed else 0,
         )
 
     def _config_age_s(self) -> int | None:

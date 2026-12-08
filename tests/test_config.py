@@ -26,3 +26,25 @@ def test_scale_stale_window_can_be_set_per_scale(tmp_path):
 def test_scale_stale_window_must_be_positive_and_shorter_than_the_hold(tmp_path, value):
     with pytest.raises(ValueError, match="scale_stale_after_s"):
         StationConfig.from_file(write_config(tmp_path, scale_stale_after_s=value))
+
+
+def test_label_size_defaults_to_100_by_75_mm(tmp_path):
+    config = StationConfig.from_file(write_config(tmp_path))
+    assert (config.label_width_mm, config.label_height_mm) == (100, 75)
+    assert (config.label_size.width_dots, config.label_size.height_dots) == (800, 600)
+
+
+def test_label_size_can_be_configured(tmp_path):
+    config = StationConfig.from_file(write_config(tmp_path, label_width_mm=102, label_height_mm=152))
+    assert (config.label_size.width_dots, config.label_size.height_dots) == (816, 1215)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"label_width_mm": 0}, {"label_width_mm": 49}, {"label_width_mm": 121}, {"label_height_mm": 29},
+     {"label_height_mm": 301}, {"label_width_mm": 100.5}, {"label_height_mm": "75"},
+     {"label_width_mm": True}],
+)
+def test_label_size_must_be_whole_mm_within_the_printer_range(tmp_path, extra):
+    with pytest.raises(ValueError, match="label_"):
+        StationConfig.from_file(write_config(tmp_path, **extra))

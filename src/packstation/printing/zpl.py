@@ -1,30 +1,27 @@
 from packstation.printing.label import (
-    FIRST_LINE_Y,
-    LABEL_HEIGHT_DOTS,
-    LABEL_WIDTH_DOTS,
-    LEFT_MARGIN,
-    LINE_SPACING,
-    QR_Y,
+    DEFAULT_LABEL_SIZE,
+    Font,
     LabelContent,
-    label_lines,
-    sanitize_text,
+    LabelLayout,
+    LabelSize,
+    layout_label,
 )
 
-
-def zpl_text(x: int, y: int, text: str, height: int = 60) -> str:
-    """One ZPL text field."""
-    return f"^CF0,{height}^FO{x},{y}^FD{text}^FS"
+# Font 0 is scalable; its widest capitals and digits advance about 0.6 of the height.
+ZPL_FONTS = [Font(f"^A0N,{height}", height, -(-height * 3 // 5)) for height in range(16, 161, 2)]
 
 
-def render_zpl(content: LabelContent) -> bytes:
-    """ZPL program for a 4x6 inch label at 203 DPI; non-ASCII characters print as ?."""
-    code = sanitize_text(content.carton_code)
-    parts = ["^XA", f"^PW{LABEL_WIDTH_DOTS}", f"^LL{LABEL_HEIGHT_DOTS}"]
-    for index, line in enumerate(label_lines(content)):
-        parts.append(zpl_text(LEFT_MARGIN, FIRST_LINE_Y + index * LINE_SPACING, line))
-    parts.append(f"^FO{LEFT_MARGIN},{QR_Y}^BQN,2,8^FDQA,{code}^FS")
-    parts.append(zpl_text(LEFT_MARGIN, QR_Y + 380, code, height=50))
-    if content.is_partial:
-        parts.append(zpl_text(LEFT_MARGIN, QR_Y + 480, "PARTIAL", height=120))
+def zpl_layout(content: LabelContent, size: LabelSize) -> LabelLayout:
+    return layout_label(content, size, ZPL_FONTS)
+
+
+def render_zpl(content: LabelContent, size: LabelSize = DEFAULT_LABEL_SIZE) -> bytes:
+    """ZPL program for the configured label at 203 DPI; non-ASCII characters print as ?."""
+    layout = zpl_layout(content, size)
+    parts = ["^XA", f"^PW{layout.width}", f"^LL{layout.height}"]
+    for field in layout.texts:
+        parts.append(f"{field.font.token}^FO{field.x},{field.y}^FD{field.text}^FS")
+    qr = layout.qr
+    parts.append(f"^FO{qr.x},{qr.y}^BQN,2,{qr.magnification}^FDQA,{qr.data}^FS")
     parts.append("^XZ")
     return "".join(parts).encode("ascii", errors="replace")

@@ -10,6 +10,7 @@ WAITING_TEXT = "Waiting for stable in-range weight"
 CHECK_MARK = "✓"
 LATER_MARK = "-"
 CHIPS_PER_ROW = 10
+ROW_SPACING, TIGHT_ROW_SPACING = 4, 2
 
 
 def kilograms(grams: float) -> str:
@@ -71,7 +72,7 @@ class PacketTable(QWidget):
         self._grid = QGridLayout()
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(6)
-        self._grid.setVerticalSpacing(2 if not compact else 4)
+        self._grid.setVerticalSpacing(2 if not compact else ROW_SPACING)
         footer_size = 12 if compact else 16
         self.count_footer = FitLabel(footer_size, bold=True)
         self.weight_footer = FitLabel(footer_size, bold=True)
@@ -92,8 +93,17 @@ class PacketTable(QWidget):
             layout.addStretch(1)
         layout.addLayout(footer)
 
-    def set_packs(self, weights_g: list[int], packs_per_carton: int, waiting_text: str) -> None:
-        """Show the accepted weights; the next slot waits, later slots show a dash."""
+    def set_packs(
+        self,
+        weights_g: list[int],
+        packs_per_carton: int,
+        waiting_text: str,
+        pieces: int | None = None,
+    ) -> None:
+        """Show the accepted weights; the next slot waits, later slots show a dash.
+
+        pieces, when given, is added to the packet count ("Total packets: 3 / 10 - 300 pieces").
+        """
         slots = max(packs_per_carton, len(weights_g))
         if slots != len(self._states):
             self._rebuild(slots)
@@ -104,8 +114,15 @@ class PacketTable(QWidget):
                 self._show_slot(index, "waiting", None, waiting_text)
             else:
                 self._show_slot(index, "later", None, waiting_text)
-        self.count_footer.setText(f"Total packets: {len(weights_g)} / {packs_per_carton}")
+        count = f"Total packets: {len(weights_g)} / {packs_per_carton}"
+        if pieces is not None:
+            count += f" - {pieces} {'piece' if pieces == 1 else 'pieces'}"
+        self.count_footer.setText(count)
         self.weight_footer.setText(f"Total weight: {kilograms(sum(weights_g))}")
+
+    def chip_rows(self) -> int:
+        """Rows of chips in the compact strip (0 for the table)."""
+        return -(-len(self.chips) // CHIPS_PER_ROW)
 
     def slot_states(self) -> list[str]:
         return list(self._states)
@@ -120,6 +137,9 @@ class PacketTable(QWidget):
             widget.deleteLater()
         self.chips, self.rows = [], []
         self._states = ["later"] * slots
+        if self.compact:
+            is_tight = slots > CHIPS_PER_ROW
+            self._grid.setVerticalSpacing(TIGHT_ROW_SPACING if is_tight else ROW_SPACING)
         for index in range(slots):
             if self.compact:
                 self._add_chip(index)

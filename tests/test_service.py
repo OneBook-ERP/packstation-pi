@@ -376,7 +376,7 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "packs_per_carton", "carton_code", "item_name", "target_g", "tolerance_g",
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
             "can_reprint", "is_label_unprinted", "pack_weights_g", "total_weight_g",
-        "config_age_s",
+        "config_age_s", "items_per_pack", "qty",
     ]
     assert StationState.from_json(text) == state
 
@@ -904,3 +904,71 @@ def test_a_slow_refresh_never_delays_a_carton_command(tmp_path, socket_path):
         release.set()
         client.close()
         server.stop()
+
+
+def test_a_full_carton_label_shows_1000_pieces_by_weight_check(tmp_path):
+    rig = Rig(tmp_path)
+    rig.store.save_item_config({**ITEM_CONFIG, "items_per_pack": 100})
+    rig.weigh_packs(10)
+
+    carton = rig.service.close_carton()
+
+    label = rig.printer.sent[0].decode("ascii")
+    assert carton.qty == 1000
+    assert "QTY: 1000 pcs" in label and "by weight check" in label
+
+
+def test_a_partial_carton_of_three_packs_prints_300_and_partial(tmp_path):
+    rig = Rig(tmp_path)
+    rig.store.save_item_config({**ITEM_CONFIG, "items_per_pack": 100})
+    rig.weigh_packs(3)
+
+    carton = rig.service.close_partial()
+
+    label = rig.printer.sent[0].decode("ascii")
+    assert carton.qty == 300
+    assert "QTY: 300 pcs" in label and "PARTIAL" in label
+
+
+def test_the_carton_keeps_the_items_per_pack_it_opened_with(tmp_path):
+    rig = Rig(tmp_path)
+    rig.store.save_item_config({**ITEM_CONFIG, "items_per_pack": 100})
+    rig.weigh_packs(2)
+    rig.store.save_item_config({**ITEM_CONFIG, "items_per_pack": 50})
+
+    state = rig.weigh_pack()
+    assert (state.items_per_pack, state.qty) == (100, 300)
+    carton = rig.service.close_partial()
+    assert carton.qty == 300
+    assert "QTY: 300 pcs" in rig.printer.sent[0].decode("ascii")
+    reopened = rig.service.tick()
+    assert (reopened.items_per_pack, reopened.qty) == (100, 300)
+
+
+def test_state_without_a_carton_shows_the_configured_items_per_pack(tmp_path):
+    rig = Rig(tmp_path)
+    rig.store.save_item_config({**ITEM_CONFIG, "items_per_pack": 24})
+
+    state = rig.service.tick()
+
+    assert (state.items_per_pack, state.qty) == (24, 0)
+
+
+def test_the_label_follows_the_configured_size(tmp_path):
+    from dataclasses import replace
+
+    rig = Rig(tmp_path)
+    rig.config = replace(rig.config, label_width_mm=60, label_height_mm=40)
+    rig.service = rig.build_service()
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+
+    label = rig.printer.sent[0].decode("ascii")
+    assert "^PW480" in label and "^LL320" in label
+
+
+def test_the_default_label_is_100_by_75_mm(rig):
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+
+    assert "^PW800^LL600" in rig.printer.sent[0].decode("ascii")

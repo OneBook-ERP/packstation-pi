@@ -22,7 +22,7 @@ def test_seed_writes_the_cached_item_config(tmp_path, capsys):
     stored = CartonStore(tmp_path / "station.db").get_item_config()
     assert stored == {
         "item": "RO-500", "item_name": "Round 500ML T/T", "target_g": 500.0,
-        "tolerance_g": 10.0, "packs_per_carton": 24,
+        "tolerance_g": 10.0, "packs_per_carton": 24, "items_per_pack": 1,
     }
     assert "Seeded Round 500ML T/T (RO-500)" in capsys.readouterr().out
 
@@ -33,3 +33,18 @@ def test_seed_requires_the_erp_item_code(tmp_path, capsys):
               "--target", "500", "--tolerance", "10", "--packs", "24"])
 
     assert "--code" in capsys.readouterr().err
+
+
+def test_seed_can_set_items_per_pack(tmp_path):
+    main(["--config", str(write_config(tmp_path)), "--code", "RO-500", "--item", "Round 500ML T/T",
+          "--target", "500", "--tolerance", "10", "--packs", "10", "--items-per-pack", "100"])
+
+    assert CartonStore(tmp_path / "station.db").get_item_config()["items_per_pack"] == 100
+
+
+def test_seed_refuses_zero_items_per_pack(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["--config", str(write_config(tmp_path)), "--code", "RO-500", "--item", "R",
+              "--target", "500", "--tolerance", "10", "--packs", "10", "--items-per-pack", "0"])
+
+    assert "--items-per-pack" in capsys.readouterr().err

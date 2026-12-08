@@ -8,5 +8,7 @@
   "scale_baud": 9600,
   "scale_stale_after_s": 0.5,
   "printer_path": "/dev/usb/lp0",
-  "label_language": "zpl"
+  "label_language": "zpl",
+  "label_width_mm": 100,
+  "label_height_mm": 75
 }

@@ -32,12 +32,28 @@ def kilograms(grams: float | None) -> str:
     return "-- kg" if grams is None else f"{grams / 1000:.3f} kg"
 
 
-def pack_count_text(count: int) -> str:
-    """Return the counter text with correct singular and plural."""
-    return f"{count} pack accepted" if count == 1 else f"{count} packs accepted"
+def pieces_text(packs: int, pieces: int) -> str:
+    """Packs and the pieces they hold, e.g. "3 packs - 300 pieces", singular where it applies."""
+    pack_noun = "pack" if packs == 1 else "packs"
+    piece_noun = "piece" if pieces == 1 else "pieces"
+    return f"{packs} {pack_noun} - {pieces} {piece_noun}"
+
+
+NON_BREAKING_HYPHEN = "\u2011"
+
+
+def unbroken(code: str | None) -> str:
+    """The carton code with non-breaking hyphens, so a wrapped line never splits it."""
+    return (code or "").replace("-", NON_BREAKING_HYPHEN)
+
+
+def shown_pack_count(state: StationState) -> int:
+    """Packs of the carton on screen: the open one, or the closed one on the closed screen."""
+    return len(state.pack_weights_g) if state.is_carton_closed else state.pack_count
 
 
 SKIP_REASON = "Supervisor: label handled manually"
+SMALL_WEIGHT_TWO_ROWS = 44
 
 
 def label_failure_text(error: str) -> str:
@@ -74,7 +90,8 @@ def closed_text(state: StationState) -> str:
     if state.message:
         return state.message
     return (
-        f"Carton closed - label printed: {state.carton_code}"
+        f"Carton closed: {pieces_text(shown_pack_count(state), state.qty)}"
+        f" - label printed: {unbroken(state.carton_code)}"
         "\nRemove the last pack, then start the next carton"
     )
 
@@ -331,8 +348,17 @@ class OperatorWindow(QWidget):
         self.packet_table.setVisible(is_wide)
         self.counter_bar.setVisible(is_wide)
         self.packet_strip.setVisible(not is_wide)
-        self.weight_label.setFont(theme.font(72 if is_wide else 60, bold=True))
+        self._apply_weight_font()
         self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
+
+    def _apply_weight_font(self) -> None:
+        """A second row of chips (more than ten packs) on the small display takes weight height."""
+        if self.is_wide:
+            size = 72
+        else:
+            size = 60 if self.packet_strip.chip_rows() <= 1 else SMALL_WEIGHT_TWO_ROWS
+        if self.weight_label.font().pointSizeF() != theme.font(size, bold=True).pointSizeF():
+            self.weight_label.setFont(theme.font(size, bold=True))
 
     def _build_confirmation(self) -> None:
         self.confirmation_overlay = Overlay(self)
@@ -431,11 +457,12 @@ class OperatorWindow(QWidget):
         self.scale_icon.set_fault(state.verdict == "scale_unavailable")
         self.printer_icon.set_fault(bool(state.printer_error))
         for packets in (self.packet_table, self.packet_strip):
-            packets.set_packs(state.pack_weights_g, state.packs_per_carton, waiting_text(state))
+            packets.set_packs(
+                state.pack_weights_g, state.packs_per_carton, waiting_text(state), state.qty
+            )
+        self._apply_weight_font()
         shown_count = state.packs_per_carton if state.is_carton_closed else state.pack_count
-        self.count_label.setText(
-            "Carton closed" if state.is_carton_closed else pack_count_text(state.pack_count)
-        )
+        self.count_label.setText(pieces_text(shown_pack_count(state), state.qty))
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
         self.progress_bar.setValue(shown_count)
 
