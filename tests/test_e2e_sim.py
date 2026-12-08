@@ -108,13 +108,13 @@ class Station:
         self.printer = SwitchablePrinter()
         self.directory = directory
         self.config = StationConfig("S01", erp.url, "demo", "demo", directory / "station.db")
-        self.store = CartonStore(self.config.db_path, station_code="S01")
-        self.worker = SyncWorker(self.store, self.config)
         self.socket_path = directory / "ui.sock"
         self.start_service()
 
     def start_service(self) -> None:
-        """Build a fresh service on the same database, as after a process restart."""
+        """Reopen the database file and build a fresh service, as after a process restart."""
+        self.store = CartonStore(self.config.db_path, station_code="S01")
+        self.worker = SyncWorker(self.store, self.config)
         self.service = StationService(
             self.config,
             self.scale,

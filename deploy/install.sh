@@ -6,6 +6,7 @@ SOURCE="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="$HOME/packstation"
 UNIT_DIR="$HOME/.config/systemd/user"
 AUTOSTART="$HOME/.config/labwc/autostart"
+SYSTEM_AUTOSTART="/etc/xdg/labwc/autostart"
 SOCKET='$XDG_RUNTIME_DIR/packstation/ui.sock'
 EXTRA_ARGUMENTS=""
 [ "${1:-}" = "--simulate" ] && EXTRA_ARGUMENTS=" --simulate"
@@ -32,6 +33,7 @@ install_unit() {
 install_autostart() {
     local line="QT_QPA_PLATFORM=wayland $PREFIX/venv/bin/python -m packstation.ui --socket \"$SOCKET\" &"
     mkdir -p "$(dirname "$AUTOSTART")"
+    if [ ! -f "$AUTOSTART" ] && [ -f "$SYSTEM_AUTOSTART" ]; then cp "$SYSTEM_AUTOSTART" "$AUTOSTART"; fi
     touch "$AUTOSTART"
     if [ -s "$AUTOSTART" ] && [ -n "$(tail -c1 "$AUTOSTART")" ]; then echo >> "$AUTOSTART"; fi
     grep -q "packstation.ui" "$AUTOSTART" || echo "$line" >> "$AUTOSTART"

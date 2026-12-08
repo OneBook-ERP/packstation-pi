@@ -4,6 +4,7 @@
 
 From the Mac, copy the repository and run the installer on the Pi:
 
+    ssh pi@<pi-address> 'mkdir -p packstation/source'
     rsync -a --delete pyproject.toml README.md src deploy pi@<pi-address>:packstation/source/
     ssh pi@<pi-address> 'cd ~/packstation/source && bash deploy/install.sh --simulate'
 
@@ -31,12 +32,23 @@ The operator app starts at the next desktop login. To start it now from an SSH s
 
 Drive the simulated scale from SSH (the scale is unavailable until the first command):
 
-    python3 ~/packstation/sim_weight.py 4500     # set a weight in grams, hold for 1 s to count a pack
+    python3 ~/packstation/sim_weight.py 4500     # set a weight in grams, a pack counts after the hold
     python3 ~/packstation/sim_weight.py 0        # lift the pack
     python3 ~/packstation/sim_weight.py --sweep  # ramp 0 -> 4500 -> 0 g
 
-Count ten packs (set 4500, wait about 2 s, set 0, repeat), then press "Close carton and print
-label" on the screen. Screenshot: `grim /tmp/shot.png`.
+Count ten packs: set 4500, wait 2 s, set 0, repeat; then press "Close carton and print label"
+on the screen. Screenshot: `grim /tmp/shot.png`.
+
+Timing measured on the Pi 4 (`deploy/measure_latency.py`, 10 packs, simulate mode): the weight is
+seen at the next 100 ms tick (0.10 s), the 1.0 s hold then runs, and the pack is counted
+1.11 s after the weight was set (max 1.13 s). The database commits cost 4-11 ms. A weight
+held for less than about 1.2 s does not count as a pack, so wait 2 s for margin. The helper
+needs a service started with `--simulate` and a socket path, for example:
+
+    venv/bin/python ~/packstation/source/deploy/measure_latency.py \
+        --socket /run/user/1000/packstation/ui.sock
+
+(this counts real packs into the live carton; point it at a throwaway service for a clean test).
 
 ## Boot behaviour
 

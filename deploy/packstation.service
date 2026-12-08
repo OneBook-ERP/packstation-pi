@@ -1,6 +1,6 @@
 [Unit]
 Description=Weigh-and-pack station service
-After=default.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=%h/packstation/venv/bin/python -m packstation --config %h/packstation/config.json --socket %t/packstation/ui.sock@EXTRA_ARGUMENTS@

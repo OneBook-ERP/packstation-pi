@@ -40,7 +40,10 @@ def main() -> None:
         parser.error("give a weight in grams or --sweep")
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(args.socket))
-        sweep(connection) if args.sweep else send_weight(connection, args.grams)
+        if args.sweep:
+            sweep(connection)
+        else:
+            send_weight(connection, args.grams)
         time.sleep(0.2)
 
 
