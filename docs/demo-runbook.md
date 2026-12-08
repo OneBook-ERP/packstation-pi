@@ -191,8 +191,14 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 - The stages follow the station: "Printing label" stays until the printer reports done; each
   stage shows at least 1.2 s. Packing is never held up by the animation: the printed card closes
   on a tap, after 6 s, or as soon as the next pack goes on the scale.
-- If the label fails the screen shows the printer error with "Retry print", "Printer setup" and
-  (for a carton label) the supervisor "Label done by hand". A failed reprint has "Close" instead.
+- If the label fails the screen shows the printer error at once with "Retry print", "Printer
+  setup" and (for a carton label) the supervisor "Label done by hand". A failed reprint has
+  "Close" instead. Any printer fault counts as a failed label, never as "still printing".
+- If the printer gives no result within its deadline plus 5 s (15 s + 5 s when the printer has
+  no deadline of its own) the screen says "Printer not responding" with Retry, Printer setup,
+  the supervisor skip (usable once the station reports the label unprinted) and "Close"; when
+  the print ends later, its result is shown. A serial printer that stops taking data is given up
+  after its 5 s deadline and the unsent rest is dropped, so the port never hangs.
 - A restarted or reconnected screen continues from the station state (printing or an unprinted
   label), it never replays a finished label.
 - Still pictures instead of movement: set `"reduce_motion": true` in `config.json` and restart the
@@ -204,9 +210,13 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
           ~/packstation/venv/bin/python ~/packstation/source/deploy/measure_animation.py
 
   Measured on the Pi 4 at 800x480: about 61 frames per second per animation (the display rate),
-  2 ms to draw a frame. Below 25 frames per second the screen switches itself to a light
-  animation (a few steps) and logs "Label animation too slow" in
-  `journalctl --user -u packstation-ui.service`.
+  2 ms to draw a frame. After two animations in a row below 25 frames per second the screen
+  switches itself to a light animation (a few steps) and logs "Label animation too slow" in
+  `journalctl --user -u packstation-ui.service`; every fourth animation then runs at full speed
+  as a test, and a good one switches back ("fast again").
+- The operator app ignores state fields it does not know, so from this version on an older app
+  keeps working with a newer service. Older apps (before this version) need the service and the
+  app upgraded together, which `install.sh` always does.
 
 ## Boot behaviour
 

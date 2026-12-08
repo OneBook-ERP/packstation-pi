@@ -12,7 +12,15 @@ from test_ui_devices import SCALE_MISSING, assert_dialog_fits
 
 from packstation.ui import theme
 from packstation.ui.app import OperatorWindow
-from packstation.ui.labelflow import CLOSING, FAILED, MIN_STAGE_S, PRINTED, PRINTING
+from packstation.ui.labelflow import (
+    CLOSING,
+    FAILED,
+    MIN_STAGE_S,
+    PRINT_DEADLINE_S,
+    PRINTED,
+    PRINTING,
+    WATCHDOG_MARGIN_S,
+)
 
 LONG_NAME = "Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack"
 LONG_CODE = "STATION01-261208-0000123"
@@ -71,7 +79,7 @@ def test_closing_a_carton_plays_closing_printing_then_printed(window, client, cl
     later(window, clock)
     assert overlay(window).stage == PRINTING
     assert overlay(window).title_text == "Printing label"
-    later(window, clock, 20)
+    later(window, clock, 10)  # inside the print deadline
     assert overlay(window).stage == PRINTING
 
     closed(client, job("printed"))
@@ -206,6 +214,8 @@ def test_a_low_frame_rate_switches_to_the_light_animation(window, client):
     assert not canvas.is_light
 
     canvas.note_frame_rate(12.0)
+    assert not canvas.is_light
+    canvas.note_frame_rate(12.0)
 
     assert canvas.is_light
     closed(client, job("printing"))
@@ -279,6 +289,7 @@ STAGES = {
     "printing": (job("printing"), {}, 1),
     "reprint": (job("printing", kind="reprint", job_id="R-1", reprint=12), {}, 0),
     "printed": (job("printed"), {}, 2),
+    "stalled": (job("printing"), {}, 20),
     "failed": (job("failed", error=PRINTER_ERROR),
                {"is_label_unprinted": True, "printer_error": PRINTER_ERROR}, 2),
     "reprint-failed": (job("failed", kind="reprint", job_id="R-1", reprint=12, error=PRINTER_ERROR),
@@ -311,3 +322,55 @@ def test_every_stage_fits_with_a_long_name_and_code(qtbot, wide_fonts, clock, si
             assert button.height() >= theme.TOUCH_HEIGHT
     if overlay(window).stage == PRINTED:
         assert overlay(window).code_text == LONG_CODE
+
+
+# --- fix round 1 -----------------------------------------------------------------------------------
+
+
+def test_a_printer_that_never_answers_offers_every_exit(window, client, clock):
+    closed(client, job("printing"))
+    later(window, clock, MIN_STAGE_S + PRINT_DEADLINE_S + WATCHDOG_MARGIN_S)
+
+    assert overlay(window).stage == FAILED
+    assert overlay(window).title_text == "Printer not responding"
+    for button in (overlay(window).retry_button, overlay(window).skip_button,
+                   overlay(window).devices_button, overlay(window).done_button):
+        assert button.isVisible()
+    overlay(window).done_button.click()
+    assert not overlay(window).isVisible()
+
+
+def test_a_malformed_job_never_breaks_the_rest_of_the_screen(window, client):
+    broken = {"id": "X-1", "kind": "close", "phase": "printing", "closed_at": "not a time"}
+
+    show(client, broken, verdict="too_light", weight_g=800, delta_g=200, devices=SCALE_MISSING)
+
+    assert window.status_label.text() == "Too light - add about 200 g"
+    assert window.devices_overlay.isVisible()
+
+
+def test_a_new_printing_job_slides_the_label_out_again(window, client, clock):
+    closed(client, job("printing", kind="print", job_id="P-1"))
+    canvas = overlay(window).canvas
+    canvas._animation.stop()
+    canvas.progress = 1.0
+
+    closed(client, job("printing", kind="print", job_id="P-2"))
+
+    assert overlay(window).stage == PRINTING
+    assert canvas.is_animating
+    assert canvas.progress < 1
+
+
+def test_an_error_inside_the_overlay_still_lets_the_screen_update(window, client, monkeypatch):
+    def broken(_state):
+        raise KeyError("phase")
+
+    monkeypatch.setattr(overlay(window).sequence, "update", broken)
+
+    show(client, job("printing"), verdict="too_light", weight_g=800, delta_g=200,
+         devices=SCALE_MISSING)
+
+    assert window.status_label.text() == "Too light - add about 200 g"
+    assert window.devices_overlay.isVisible()
+    assert overlay(window).canvas.reduce_motion

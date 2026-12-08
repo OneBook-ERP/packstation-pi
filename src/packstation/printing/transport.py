@@ -70,9 +70,25 @@ class SerialPrinter:
                 write_timeout=self.timeout_seconds,
             ) as connection:
                 connection.write(data)
-                connection.flush()
+                self._drain(connection)
         except (serial.SerialException, OSError) as error:
             raise PrinterError(f"Cannot write to printer port {self.port}: {error}") from error
+
+    def _drain(self, connection) -> None:
+        """Wait for the port to send everything, but never past the deadline.
+
+        flush() (tcdrain) has no timeout; if the printer stops taking data, the unsent rest is
+        dropped so that closing the port cannot hang either.
+        """
+        deadline = time.monotonic() + self.timeout_seconds
+        while connection.out_waiting:
+            if time.monotonic() >= deadline:
+                connection.reset_output_buffer()
+                raise PrinterError(
+                    f"Printer port {self.port} did not take the label within"
+                    f" {self.timeout_seconds:g} s"
+                )
+            time.sleep(0.02)
 
 
 RFCOMM_CHANNEL = 1

@@ -8,6 +8,8 @@ from rig import FailingPrinter, Rig
 from test_service import BlockingPrinter, close_on_a_thread
 
 from packstation.config import StationConfig
+from packstation.printing.transport import SimulatedPrinter
+from packstation.service import StationState
 
 
 @pytest.fixture
@@ -169,3 +171,100 @@ def test_reduce_motion_is_read_from_the_config_file_and_must_be_true_or_false(tm
     path.write_text(json.dumps({**values, "reduce_motion": "yes"}))
     with pytest.raises(ValueError, match="reduce_motion"):
         StationConfig.from_file(path)
+
+
+class BrokenTransport(SimulatedPrinter):
+    """A transport that fails with something other than PrinterError."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def send(self, data):
+        if self.error is not None:
+            raise self.error
+        super().send(data)
+
+
+@pytest.mark.parametrize("error", [ValueError("bad baud rate"), OSError(5, "I/O error")])
+def test_any_transport_error_ends_the_job_as_failed_and_frees_the_printer(tmp_path, error):
+    printer = BrokenTransport(error)
+    rig = Rig(tmp_path, printer=printer)
+    rig.weigh_packs(2)
+
+    carton = rig.service.close_partial()
+
+    state = rig.service.tick()
+    assert state.label_job["phase"] == "failed"
+    assert state.label_job["error"].startswith("The label could not be sent")
+    assert state.is_label_unprinted
+    assert state.printer_error
+    printer.error = None
+    rig.service.reprint_last()  # the print lock was released
+    assert rig.store.last_closed_carton().printed_at is not None
+    assert carton.code.encode() in printer.sent[-1]
+
+
+def test_a_test_label_with_any_transport_error_is_reported(rig):
+    rig.service._printer = BrokenTransport(ValueError("bad"))
+
+    reply = rig.service.handle_command({"cmd": "test_device", "device": "printer"})
+
+    assert reply["ok"] is False
+    assert reply["error"].startswith("The label could not be sent")
+    rig.service._printer = SimulatedPrinter()
+    assert rig.service.handle_command({"cmd": "test_device", "device": "printer"})["ok"] is True
+
+
+def test_failed_and_not_printing_are_set_together_under_the_lock(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter())
+    rig.weigh_packs(2)
+    seen = []
+    original = rig.service._end_print
+
+    def end_print():
+        seen.append((rig.service._lock._is_owned(), rig.service._label_job["phase"]))
+        original()
+
+    rig.service._end_print = end_print
+
+    rig.service.close_partial()
+
+    assert seen == [(True, "failed")]
+
+
+def test_a_record_failure_after_printing_still_ends_the_job(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    rig.weigh_packs(2)
+
+    def broken(_carton_id):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rig.store, "mark_printed", broken)
+    with pytest.raises(OSError):
+        rig.service.close_partial()
+
+    job = rig.service.tick().label_job
+    assert job["phase"] == "failed"
+    assert job["error"]
+    assert not rig.service._is_printing
+
+
+def test_the_job_carries_the_print_deadline(tmp_path):
+    rig = Rig(tmp_path)
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+    assert rig.service.tick().label_job["deadline_s"] == 15
+
+    printer = SimulatedPrinter()
+    printer.timeout_seconds = 5.0
+    rig.service._printer = printer
+    rig.service.reprint_last()
+    assert rig.service.tick().label_job["deadline_s"] == 10
+
+
+def test_an_older_screen_reads_a_newer_state_with_extra_keys(rig):
+    text = rig.service.tick().to_json()
+    newer = json.dumps({**json.loads(text), "something_new": 1})
+
+    assert StationState.from_json(newer) == StationState.from_json(text)

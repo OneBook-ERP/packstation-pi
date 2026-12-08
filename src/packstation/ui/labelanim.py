@@ -30,7 +30,7 @@ from packstation.ui.labelflow import (
     PRINTING,
     FrameMeter,
     LabelSequence,
-    is_too_slow,
+    MotionMode,
     preview_lines,
     stage_detail,
     stage_title,
@@ -84,7 +84,9 @@ class LabelCanvas(QWidget):
         self.setMinimumHeight(120)
         self.stage: str | None = None
         self.progress = 1.0
-        self.is_light = False
+        self.motion = MotionMode()
+        self._running_light = False
+        self._job_id: str | None = None
         self.reduce_motion = False
         self.last_fps: float | None = None
         self.card_lines: tuple[str, ...] = ()
@@ -125,16 +127,18 @@ class LabelCanvas(QWidget):
 
     def show_stage(self, stage: str, job: dict) -> None:
         """Draw a stage of a job; a new stage starts its animation from the beginning."""
-        key = (job["id"], job["code"], job["item_name"], job["pack_count"], job["qty"],
-               job["total_weight_g"], job.get("closed_at"), job.get("is_partial"))
+        key = tuple(job.get(name) for name in (
+            "id", "code", "item_name", "pack_count", "qty", "total_weight_g", "closed_at",
+            "is_partial"))
         if key != self._job_key:
             self._job_key = key
             self.card_lines = preview_lines(job)
             self._card = None
             self.update()
-        if stage == self.stage:
+        if stage == self.stage and job.get("id") == self._job_id:
             return
         self.stage = stage
+        self._job_id = job.get("id")  # a new job in the same stage plays it again
         self._animation.stop()
         self._blink.stop()
         self._led_on = True
@@ -143,6 +147,7 @@ class LabelCanvas(QWidget):
         else:
             self.progress = 0.0
             self._animation.setDuration(DURATION_MS[stage])
+            self._running_light = self.motion.start_animation()
             self._meter.begin(time.monotonic())
             self._animation.start()
         self._update_blink()
@@ -151,20 +156,30 @@ class LabelCanvas(QWidget):
     def stop(self) -> None:
         self._animation.stop()
         self._blink.stop()
+        self._meter.finish(time.monotonic())  # an interrupted animation is not judged
         self.stage = None
+        self._job_id = None
+
+    @property
+    def is_light(self) -> bool:
+        return self.motion.is_light
 
     def note_frame_rate(self, fps: float | None) -> None:
         """Measured frames per second of an animation; too few switches to the light animation."""
         self.last_fps = fps
         if fps is None:
             return
-        LOGGER.info("Label animation: %.1f frames per second", fps)
-        if is_too_slow(fps) and not self.is_light:
+        LOGGER.info("Label animation: %.1f frames per second%s", fps,
+                    " (light)" if self._running_light else "")
+        was_light = self.motion.is_light
+        self.motion.record(fps)
+        if self.motion.is_light and not was_light:
             LOGGER.warning("Label animation too slow (%.1f fps): using the light animation", fps)
-            self.is_light = True
+        elif was_light and not self.motion.is_light:
+            LOGGER.info("Label animation fast again (%.1f fps): back to the full animation", fps)
 
     def _on_value(self, value: float) -> None:
-        if self.is_light:
+        if self._running_light:
             value = round(value * LIGHT_STEPS) / LIGHT_STEPS
             if value == self.progress:
                 return
@@ -495,6 +510,7 @@ class LabelOverlay(Overlay):
         self._timer.timeout.connect(self.advance)
         self._can_retry = self._can_skip = True
         self._shown: tuple | None = None
+        self._is_fallback = False
 
     @property
     def stage(self) -> str | None:
@@ -517,9 +533,20 @@ class LabelOverlay(Overlay):
 
     def apply(self, state) -> None:
         """A new state from the service."""
-        self.canvas.reduce_motion = state.reduce_motion
+        self.canvas.reduce_motion = state.reduce_motion or self._is_fallback
         self.sequence.update(state)
         self._render()
+
+    def fall_back(self) -> None:
+        """Something about the job could not be shown: still pictures from now on, or nothing."""
+        self._is_fallback = self.canvas.reduce_motion = True
+        self._shown = None
+        try:
+            self._render()
+        except Exception:
+            LOGGER.exception("Label overlay cannot be shown")
+            self.canvas.stop()
+            self.hide()
 
     def set_actions(self, can_retry: bool, can_skip: bool) -> None:
         self._can_retry, self._can_skip = can_retry, can_skip
@@ -555,21 +582,25 @@ class LabelOverlay(Overlay):
         wait = self.sequence.seconds_to_next()
         if wait is not None:
             self._timer.start(max(1, round(wait * 1000) + 1))
-        shown = (stage, job["id"], job["phase"], job.get("error"), self.sequence.is_blocking)
+        stalled = self.sequence.is_stalled
+        shown = (stage, job.get("id"), job.get("phase"), job.get("error"),
+                 self.sequence.is_blocking, stalled)
         if shown == self._shown:
             return  # a state arrives ten times a second; only a change touches the widgets
         self._shown = shown
-        self.title_label.setText(stage_title(stage, job))
+        self.title_label.setText(stage_title(stage, job, stalled))
         self.code_label.setVisible(stage == PRINTED)
-        self.code_label.setText(job["code"])
+        self.code_label.setText(str(job.get("code") or ""))
         is_failed = stage == FAILED
-        detail = stage_detail(stage, job) if is_failed else (
+        detail = stage_detail(stage, job, stalled) if is_failed else (
             "Tap to close" if stage == PRINTED else "")
         self.detail_label.setText(detail)
         self.detail_label.setVisible(bool(detail))
         blocking = self.sequence.is_blocking
+        is_carton_label = job.get("kind") != "reprint"
         self.retry_button.setVisible(is_failed)
-        self.skip_button.setVisible(is_failed and blocking)
+        # Skip is the supervisor flow; it is enabled by the same rules as on the main screen.
+        self.skip_button.setVisible(is_failed and is_carton_label and (blocking or stalled))
         self.devices_button.setVisible(is_failed)
         self.done_button.setVisible(is_failed and not blocking)
         self.canvas.show_stage(stage, job)

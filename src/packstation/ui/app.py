@@ -1,3 +1,5 @@
+import logging
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
@@ -24,6 +26,7 @@ from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
 
+LOGGER = logging.getLogger(__name__)
 BACKGROUNDS = {
     "empty": theme.GREY,
     "too_light": theme.AMBER,
@@ -494,7 +497,11 @@ class OperatorWindow(QWidget):
         self._apply_background(self._background_for(state))
         self._fill_labels(state)
         self._update_buttons(state)
-        self.label_overlay.apply(state)
+        try:
+            self.label_overlay.apply(state)
+        except Exception:
+            LOGGER.exception("Label overlay failed; showing still pictures")
+            self.label_overlay.fall_back()
         if self.label_overlay.isVisible():
             self.item_overlay.hide()
         self._refresh_confirmation()

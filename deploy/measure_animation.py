@@ -64,7 +64,7 @@ def main(arguments: list[str] | None = None) -> int:
     else:
         window.showFullScreen()
     canvas = window.label_overlay.canvas
-    canvas.is_light = options.light
+    canvas.motion.start_animation = lambda: options.light  # measure the mode asked for
     per_animation: list[float] = []
     # Record what the screen would judge each animation by, but never switch modes here.
     canvas.note_frame_rate = lambda fps: fps is not None and per_animation.append(fps)

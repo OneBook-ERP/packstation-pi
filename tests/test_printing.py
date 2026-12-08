@@ -1,5 +1,6 @@
 import itertools
 import re
+import time
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -120,13 +121,27 @@ def test_non_ascii_text_prints_as_question_marks():
     assert "Caf?" in output
 
 
-def test_serial_printer_writes_and_flushes():
+def test_serial_printer_writes_and_waits_for_the_port_to_drain():
     connection = MagicMock()
+    connection.out_waiting = 0
     with patch("serial.Serial") as serial_class:
         serial_class.return_value.__enter__.return_value = connection
         SerialPrinter("/dev/rfcomm0").send(b"^XA^XZ")
     connection.write.assert_called_once_with(b"^XA^XZ")
-    connection.flush.assert_called_once()
+    connection.flush.assert_not_called()  # tcdrain has no deadline
+
+
+def test_a_serial_printer_that_never_drains_gives_up_at_the_deadline():
+    connection = MagicMock()
+    connection.out_waiting = 12
+    with patch("serial.Serial") as serial_class:
+        serial_class.return_value.__enter__.return_value = connection
+        started = time.monotonic()
+        with pytest.raises(PrinterError, match="did not take the label within"):
+            SerialPrinter("/dev/rfcomm0", timeout_seconds=0.2).send(b"^XA^XZ")
+    assert time.monotonic() - started < 1
+    connection.reset_output_buffer.assert_called_once()  # so closing the port cannot hang
+    connection.flush.assert_not_called()
 
 
 @pytest.fixture

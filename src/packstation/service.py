@@ -13,7 +13,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 
 from packstation.config import StationConfig
@@ -52,6 +52,9 @@ DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devic
 NO_SCALE_READING = "No reading from the scale"
 LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
 LABEL_NOT_MADE = "The label could not be made"
+LABEL_NOT_SENT = "The label could not be sent"
+LABEL_NOT_RECORDED = "The label print could not be recorded"
+PRINT_DEADLINE_S = 15.0  # a printer without its own write deadline
 CounterFactory = Callable[[float, float, int], PackCounter]
 
 
@@ -141,7 +144,12 @@ class StationState:
 
     @classmethod
     def from_json(cls, text: str) -> "StationState":
-        return cls(**json.loads(text))
+        """Keys this version does not know (from a newer service) are ignored."""
+        values = json.loads(text)
+        if not isinstance(values, dict):
+            raise TypeError("A state line is a JSON object")
+        known = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in values.items() if key in known})
 
 
 class StationService:
@@ -756,18 +764,35 @@ class StationService:
             "closed_at": _local_time(carton.closed_at),
             "reprint": carton.reprint_count + 1 if kind == "reprint" else 0,
             "is_partial": bool(carton.is_partial),
+            "deadline_s": self._print_deadline_s(),
         }
 
+    def _print_deadline_s(self) -> float:
+        """Longest a print may take: the transport deadline covers the write and the drain."""
+        timeout = getattr(self._printer, "timeout_seconds", None)
+        return PRINT_DEADLINE_S if timeout is None else 2 * timeout
+
     def _complete_print(self, carton: CartonRecord, data: bytes | None) -> None:
-        """Send the label without holding the service lock, so a hung printer blocks nothing."""
+        """Send the label without holding the service lock, so a hung printer blocks nothing.
+
+        Whatever happens, the job ends (never left "printing") and the printer is freed in the
+        same locked step, so no state shows a failed job while the label is still "printing".
+        """
         if data is None:
             return
+        error = LABEL_NOT_SENT
         try:
             error = self._send_label(data)
-            with self._lock:
-                self._record_print_result(carton, error)
         finally:
-            self._end_print()
+            with self._lock:
+                try:
+                    self._record_print_result(carton, error)
+                finally:
+                    if self._label_job is not None and self._label_job["phase"] == LABEL_PRINTING:
+                        self._label_job = {**self._label_job, "phase": LABEL_FAILED,
+                                           "error": error or LABEL_NOT_RECORDED}
+                        self._printer_error = self._printer_error or LABEL_NOT_RECORDED
+                    self._end_print()
 
     def _end_print(self) -> None:
         self._is_printing = False
@@ -778,20 +803,24 @@ class StationService:
             self._printer.send(data)
         except PrinterError as error:
             return str(error)
+        except Exception as error:
+            LOGGER.exception("Printer transport failed")
+            return f"{LABEL_NOT_SENT} ({type(error).__name__}: {error})"
         return None
 
     def _record_print_result(self, carton: CartonRecord, error: str | None) -> None:
         self._printer_error = error
         self._note_printer_result(error)
-        if self._label_job is not None:
-            phase = LABEL_PRINTED if error is None else LABEL_FAILED
-            self._label_job = {**self._label_job, "phase": phase, "error": error}
         if error is not None:
+            if self._label_job is not None:
+                self._label_job = {**self._label_job, "phase": LABEL_FAILED, "error": error}
             return
         if carton.printed_at is None:
             self._store.mark_printed(carton.id)
         else:
             self._store.mark_reprinted(carton.id)
+        if self._label_job is not None:
+            self._label_job = {**self._label_job, "phase": LABEL_PRINTED, "error": None}
         self._last_closed = self._store.last_closed_carton()
         self._refresh_pending()
 

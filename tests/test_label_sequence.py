@@ -10,11 +10,14 @@ from packstation.ui.labelflow import (
     CLOSING,
     FAILED,
     MIN_STAGE_S,
+    PRINT_DEADLINE_S,
     PRINTED,
     PRINTED_HOLD_S,
     PRINTING,
+    WATCHDOG_MARGIN_S,
     FrameMeter,
     LabelSequence,
+    MotionMode,
     is_too_slow,
     preview_lines,
     stage_detail,
@@ -60,7 +63,7 @@ def test_a_close_shows_closing_then_holds_printing_until_the_printer_is_done(seq
     clock.advance(0.1)
     assert sequence.advance() == PRINTING
 
-    clock.advance(30)
+    clock.advance(10)  # well inside the print deadline
     assert sequence.update(state(job("printing"), is_carton_closed=True)) == PRINTING
 
     assert sequence.update(state(job("printed"), is_carton_closed=True)) == PRINTED
@@ -82,7 +85,8 @@ def test_the_time_to_the_next_check(sequence, clock):
     assert sequence.seconds_to_next() == pytest.approx(MIN_STAGE_S - 0.5)
     clock.advance(1)
     sequence.advance()
-    assert sequence.seconds_to_next() is None  # waits for the printer, not a timer
+    # waits for the printer; the only timer is the watchdog for a printer that never answers
+    assert sequence.seconds_to_next() == pytest.approx(PRINT_DEADLINE_S + WATCHDOG_MARGIN_S - 1.5)
 
     sequence.update(state(job("printed"), is_carton_closed=True))
     assert sequence.seconds_to_next() == pytest.approx(MIN_STAGE_S - 0.3)  # printing is read
@@ -290,3 +294,99 @@ def test_many_jobs_are_remembered_without_growing(sequence, clock):
 
     assert sequence.update(state(job("printed", job_id="J-2"), is_carton_closed=True)) is None
     assert not hasattr(sequence, "_seen")
+
+
+
+# --- fix round 1 -----------------------------------------------------------------------------------
+
+
+def test_a_real_failure_shows_at_once_without_waiting_for_the_stages(sequence, clock):
+    failed = job("failed", error="Printer is busy")
+    assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=True)) == FAILED
+
+    other = job("printing", job_id="B-1", kind="print")
+    sequence.update(state(other, is_carton_closed=True))
+    clock.advance(0.1)
+    assert sequence.update(state({**other, "phase": "failed", "error": "x"},
+                                 is_carton_closed=True, is_label_unprinted=True)) == FAILED
+
+
+def test_failed_shows_even_in_the_moment_before_the_label_counts_as_unprinted(sequence, clock):
+    failed = job("failed", error="Printer is busy")
+
+    assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=False)) == FAILED
+    assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=True)) == FAILED
+    assert sequence.is_blocking
+    clock.advance(100)
+    assert sequence.advance() == FAILED
+
+
+def test_an_unknown_phase_is_a_failure_with_a_message(sequence, clock):
+    odd = job("queued")
+
+    assert sequence.update(state(odd, is_carton_closed=True)) == FAILED
+    assert stage_detail(FAILED, odd) == "The printer reported an unknown state: queued"
+
+
+def test_a_printer_that_never_answers_gets_an_exit(sequence, clock):
+    stuck = job("printing", deadline_s=10)
+    sequence.update(state(stuck, is_carton_closed=True))
+    clock.advance(MIN_STAGE_S)
+    assert sequence.advance() == PRINTING
+    assert sequence.seconds_to_next() == pytest.approx(10 + WATCHDOG_MARGIN_S - MIN_STAGE_S)
+
+    clock.advance(10 + WATCHDOG_MARGIN_S - MIN_STAGE_S)
+    assert sequence.advance() == FAILED
+    assert sequence.is_stalled
+    assert stage_title(FAILED, stuck, stalled=True) == "Printer not responding"
+    assert sequence.can_dismiss
+
+    assert sequence.update(state({**stuck, "phase": "printed"}, is_carton_closed=True)) == PRINTED
+    assert not sequence.is_stalled
+
+
+def test_a_dismissed_stall_comes_back_when_the_print_ends(sequence, clock):
+    stuck = job("printing")
+    sequence.update(state(stuck, is_carton_closed=True))
+    clock.advance(MIN_STAGE_S + PRINT_DEADLINE_S + WATCHDOG_MARGIN_S)
+    assert sequence.advance() == FAILED
+    assert sequence.dismiss()
+    assert sequence.update(state(stuck, is_carton_closed=True)) is None
+
+    failed = {**stuck, "phase": "failed", "error": "Printer device timed out"}
+    assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=True)) == FAILED
+    assert not sequence.is_stalled
+
+
+def test_the_light_animation_needs_two_slow_ones_and_is_tried_again_later():
+    mode = MotionMode()
+    assert mode.start_animation() is False
+    mode.record(12.0)
+    assert not mode.is_light  # one slow animation is not enough
+    mode.record(60.0)
+    mode.record(12.0)
+    assert not mode.is_light  # not in a row
+    mode.record(10.0)
+    assert mode.is_light
+
+    runs = [mode.start_animation() for _ in range(MotionMode.PROBE_EVERY)]
+    assert runs[:-1] == [True] * (MotionMode.PROBE_EVERY - 1)
+    assert runs[-1] is False  # a full-speed probe
+    mode.record(9.0)
+    assert mode.is_light
+    runs = [mode.start_animation() for _ in range(MotionMode.PROBE_EVERY)]
+    assert runs[-1] is False
+    mode.record(58.0)
+    assert not mode.is_light
+
+
+def test_light_animations_are_not_judged():
+    mode = MotionMode()
+    mode.record(10.0)
+    mode.record(10.0)
+    assert mode.start_animation() is True
+
+    mode.record(6.0)  # a light animation draws few frames by design
+    mode.record(None)
+
+    assert mode.is_light
