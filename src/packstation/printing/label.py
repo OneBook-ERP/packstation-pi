@@ -185,6 +185,22 @@ def name_lines(name: str, fonts: Sequence[Font], unit: float, width: int) -> tup
     return font, wrap_words(name, max(width // font.char_width, len(ELLIPSIS) + 1), 2)
 
 
+def code_layout(code: str, fonts: Sequence[Font], unit: float, width: int) -> tuple[Font, list[str]]:
+    """The carton code on one line, or split in two when even the smallest font is too wide.
+
+    The code is never cut; a split prefers the hyphen nearest the middle.
+    """
+    font = largest_font(fonts, unit * 0.6, code, width)
+    if len(code) * font.char_width <= width:
+        return font, [code]
+    hyphens = [index + 1 for index, character in enumerate(code) if character == "-"]
+    split = min(hyphens or [len(code) // 2], key=lambda index: abs(index - len(code) / 2))
+    if max(split, len(code) - split) * font.char_width > width:
+        split = len(code) // 2
+    halves = [code[:split], code[split:]]
+    return largest_font(fonts, unit * 0.6, max(halves, key=len), width), halves
+
+
 def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) -> LabelLayout:
     """Place every field inside the label.
 
@@ -216,8 +232,8 @@ def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) 
         texts.append(TextField(margin, y, font, cut_to_width(text, usable, font)))
         y += font.height + gap
 
-    code_font = largest_font(fonts, unit * 0.6, code, usable)
-    code_y = height - margin - code_font.height
+    code_font, code_lines = code_layout(code, fonts, unit, usable)
+    code_y = height - margin - len(code_lines) * code_font.height - (len(code_lines) - 1) * (gap // 2)
     modules = qr_modules(code)
     block_bottom = code_y - gap
     magnification = min(QR_MAX_MAGNIFICATION, (block_bottom - y) // modules, round(width * 0.3) // modules)
@@ -236,7 +252,8 @@ def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) 
     ]
     column = qr.x - gap - margin
     texts.extend(place_block([line for line in lines if line], fonts, unit, margin, y, column, gap, block_bottom))
-    texts.append(TextField(margin, code_y, code_font, code))
+    for index, line in enumerate(code_lines):
+        texts.append(TextField(margin, code_y + index * (code_font.height + gap // 2), code_font, line))
     return LabelLayout(width, height, texts, qr)
 
 

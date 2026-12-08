@@ -280,3 +280,16 @@ def test_a_short_label_drops_the_station_first_then_the_closed_time():
     for size in (LabelSize(50, 30), LabelSize(50, 26)):
         texts, qr = tspl_fields(render_tspl(content, size).decode("ascii"))
         assert_inside(texts, qr, size.width_dots, size.height_dots)
+
+
+@pytest.mark.parametrize("size", [LabelSize(50, 30), LabelSize(50, 75), LabelSize(60, 40)])
+def test_a_34_character_code_wraps_onto_two_lines_instead_of_running_off_a_narrow_label(size):
+    code = "STATION-01-ABCDEFGHJKLMNPQRSTUVWXY"
+    content = make_content(item_name=LONG_NAME, carton_code=code, is_partial=True)
+    for output, parse in ((render_zpl(content, size), zpl_fields), (render_tspl(content, size), tspl_fields)):
+        texts, _qr = parse(output.decode("ascii"))
+        for left, top, right, bottom, text in texts:
+            assert 0 <= left and right <= size.width_dots, text
+            assert 0 <= top and bottom <= size.height_dots, text
+        bottom_lines = sorted(texts, key=lambda field: field[1])[-2:]
+        assert code in (bottom_lines[1][4], bottom_lines[0][4] + bottom_lines[1][4])

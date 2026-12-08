@@ -361,3 +361,31 @@ def test_a_cached_config_from_before_items_per_pack_reads_one(store):
     assert store.get_item_config()["items_per_pack"] == 1
     store._connection.execute("DELETE FROM item_config WHERE key = 'items_per_pack'")
     assert store.get_item_config()["items_per_pack"] == 1
+
+
+def test_a_carton_open_across_the_upgrade_syncs_with_items_per_pack_and_qty(pre_wave_database):
+    from packstation.sync import carton_payload
+
+    store = CartonStore(pre_wave_database, station_code="S1")
+    old = store.current_open_carton()
+    store.add_pack(old.id, 500.0)
+    store.add_pack(old.id, 501.0)
+    closed = store.close_carton(old.id, is_partial=True)
+    config = StationConfig("S1", "http://erp", "k", "s", pre_wave_database)
+
+    payload = carton_payload(closed, config)
+
+    assert (payload["items_per_pack"], payload["qty"], payload["pack_count"]) == (1, 2, 2)
+    store._connection.close()
+
+
+def test_every_payload_carries_items_per_pack_and_qty(store, tmp_path):
+    from packstation.sync import carton_payload
+
+    carton = open_carton(store)
+    fill(store, carton, 1)
+    payload = carton_payload(store.close_carton(carton.id, True), StationConfig(
+        "STN1", "http://erp", "k", "s", tmp_path / "station.db"))
+
+    assert {"items_per_pack", "qty"} <= set(payload)
+    assert isinstance(payload["items_per_pack"], int) and isinstance(payload["qty"], int)

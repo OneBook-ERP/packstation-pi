@@ -63,6 +63,12 @@ as it is in ERPNext, so the cartons stay valid if the station is connected later
 from the Pack Station's "Items per Pack". Each carton keeps the value it was opened with, and its
 quantity is packs times items per pack: the screen shows "3 packs - 300 pieces", the label prints
 "QTY: 300 pcs" and "PACKS: 3 x 100 - by weight check".
+
+Upgrading to the quantity release: upgrade the ERPNext app and the station together (ERPNext refuses
+cartons without `items_per_pack` and `qty`; the station queues and retries them). Close or void any
+open carton first: a carton opened before the upgrade counts 1 item per pack, so if the product
+really holds more per pack its quantity would be too low (ERPNext adds a review note when the
+station's Items per Pack differs). Cartons closed before the upgrade also count 1 per pack.
     systemctl --user restart packstation.service
     systemctl --user status packstation.service packstation-ui.service
 
