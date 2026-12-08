@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 EMPTY_BELOW_G = 50
+HOLD_MS = 1000
 
 
 class State(StrEnum):
@@ -36,7 +37,7 @@ class PackCounter:
         target_g: int,
         tolerance_g: int,
         packs_per_carton: int,
-        hold_ms: int = 1000,
+        hold_ms: int = HOLD_MS,
         empty_below_g: int = EMPTY_BELOW_G,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -61,8 +62,8 @@ class PackCounter:
         self._hold_started_at = None
         self._awaiting_empty = self._platform_loaded
 
-    def feed(self, weight_g: int | None) -> Verdict:
-        """Process one reading; None means the scale is unavailable."""
+    def feed(self, weight_g: int | None, is_stable: bool = True) -> Verdict:
+        """Process one reading; None means the scale is unavailable, unstable restarts the hold."""
         if weight_g is None:
             self._hold_started_at = None
             return Verdict(State.SCALE_UNAVAILABLE)
@@ -73,9 +74,9 @@ class PackCounter:
             self._hold_started_at = None
             self._awaiting_empty = False
             return Verdict(State.EMPTY)
-        return self._judge(weight_g)
+        return self._judge(weight_g, is_stable)
 
-    def _judge(self, weight_g: int) -> Verdict:
+    def _judge(self, weight_g: int, is_stable: bool) -> Verdict:
         delta_g = self._target_g - weight_g
         if abs(delta_g) > self._tolerance_g:
             self._hold_started_at = None
@@ -83,6 +84,9 @@ class PackCounter:
             return Verdict(state, delta_g)
         if self._awaiting_empty:
             return Verdict(State.IN_RANGE)
+        if not is_stable:
+            self._hold_started_at = None
+            return Verdict(State.IN_RANGE, hold_remaining_ms=self._hold_ms)
         return self._hold(weight_g)
 
     def _hold(self, weight_g: int) -> Verdict:

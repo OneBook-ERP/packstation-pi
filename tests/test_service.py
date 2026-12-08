@@ -532,3 +532,18 @@ def test_retry_failed_requeues_quarantined_cartons(rig):
 
     state = rig.service.tick()
     assert (state.sync_failed, state.sync_pending) == (0, 1)
+
+
+def test_unstable_scale_never_completes_a_hold_and_is_not_a_scale_fault(rig):
+    rig.scale.set_weight(1000, is_stable=False)
+    first = rig.service.tick()
+    rig.clock.advance(5)
+    state = rig.service.tick()
+
+    assert (state.verdict, state.weight_g, state.pack_count) == ("in_range", 1000, 0)
+    assert state.hold_remaining_ms == 1000
+    assert first.verdict == "in_range"
+    rig.scale.set_weight(1000)
+    rig.service.tick()
+    rig.clock.advance(1.1)
+    assert rig.service.tick().verdict == "accepted"

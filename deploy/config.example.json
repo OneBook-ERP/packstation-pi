@@ -6,6 +6,7 @@
   "db_path": "/home/pi/packstation/station.db",
   "scale_port": "/dev/ttyUSB0",
   "scale_baud": 9600,
+  "scale_stale_after_s": 0.5,
   "printer_path": "/dev/usb/lp0",
   "label_language": "zpl"
 }

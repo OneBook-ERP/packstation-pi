@@ -8,6 +8,14 @@ from packstation.scale.serial_scale import SerialScale
 from packstation.scale.simulated import SimulatedScale
 
 
+class FakeClock:
+    def __init__(self):
+        self.now = 50.0
+
+    def __call__(self):
+        return self.now
+
+
 def parse_test_line(line: bytes) -> ScaleReading | None:
     """Accept lines like b'W:1250:S' (stable) or b'W:1250:U'."""
     parts = line.strip().split(b":")
@@ -123,3 +131,14 @@ def test_parser_exception_is_treated_as_garbage(pty_pair):
         assert scale.read() is None
     finally:
         scale.close()
+
+
+def test_default_stale_window_is_shorter_than_the_hold(make_scale, pty_pair):
+    clock = FakeClock()
+    scale = make_scale(clock=clock)
+    assert send_until_read(scale, pty_pair[0], b"W:100:S\r\n") is not None
+
+    clock.now += 0.4
+    assert scale.read() is not None
+    clock.now += 0.2
+    assert scale.read() is None

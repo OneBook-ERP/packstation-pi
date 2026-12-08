@@ -187,3 +187,30 @@ def test_reset_after_full_carton_removed_does_not_block(counter, clock):
 def test_reset_on_fresh_counter_does_not_block(counter, clock):
     counter.reset()
     assert accept_pack(counter, clock).state == "accepted"
+
+
+def test_unstable_reading_restarts_the_hold(counter, clock):
+    counter.feed(4510)
+    clock.advance_ms(900)
+
+    verdict = counter.feed(4510, is_stable=False)
+
+    assert (verdict.state, verdict.hold_remaining_ms) == ("in_range", 1000)
+    clock.advance_ms(200)
+    assert counter.feed(4510).state == "in_range"
+    assert counter.accepted_packs == []
+
+
+def test_a_pack_settling_in_the_window_is_never_counted_while_unstable(counter, clock):
+    for _ in range(5):
+        counter.feed(4510, is_stable=False)
+        clock.advance_ms(500)
+    assert counter.accepted_packs == []
+    counter.feed(4510)
+    clock.advance_ms(1000)
+    assert counter.feed(4510).state == "accepted"
+
+
+def test_unstable_reading_outside_the_window_keeps_the_honest_verdict(counter):
+    assert counter.feed(4000, is_stable=False).state == "too_light"
+    assert counter.feed(10, is_stable=False).state == "empty"

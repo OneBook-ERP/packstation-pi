@@ -55,12 +55,19 @@ def parse_weight_line(line: bytes) -> ScaleReading | None:
     return ScaleReading(round(grams), b"US" not in line, time.monotonic())
 
 
-def build_scale(options: DeviceOptions, simulate: bool) -> Scale:
+def build_scale(
+    options: DeviceOptions, simulate: bool, stale_after_seconds: float
+) -> Scale:
     if simulate:
         return SimulatedScale()
     if not options.scale_port:
         raise SystemExit("scale_port is required in the configuration file")
-    return SerialScale(options.scale_port, options.scale_baud, parse_weight_line)
+    return SerialScale(
+        options.scale_port,
+        options.scale_baud,
+        parse_weight_line,
+        stale_after_seconds=stale_after_seconds,
+    )
 
 
 def build_printer(options: DeviceOptions, simulate: bool) -> PrinterTransport:
@@ -93,13 +100,16 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
 def main(arguments: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
     args = parse_arguments(arguments)
-    config = StationConfig.from_file(args.config)
+    try:
+        config = StationConfig.from_file(args.config)
+    except ValueError as error:
+        raise SystemExit(f"Invalid configuration: {error}") from error
     devices = DeviceOptions.from_file(args.config)
     store = CartonStore(config.db_path, station_code=config.station_code)
     worker = SyncWorker(store, config)
     service = StationService(
         config,
-        build_scale(devices, args.simulate),
+        build_scale(devices, args.simulate, config.scale_stale_after_s),
         build_printer(devices, args.simulate),
         store,
         options=RuntimeOptions(devices.label_language, allow_simulation=args.simulate),

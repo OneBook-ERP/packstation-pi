@@ -4,26 +4,32 @@ from collections.abc import Callable
 
 import serial
 
-from packstation.scale.base import ScaleReading
+from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS, ScaleReading
 
 Parser = Callable[[bytes], ScaleReading | None]
 RECONNECT_DELAY_SECONDS = 0.5
 
 
 class SerialScale:
-    """Scale on a serial device path (RS-232 adapter or Bluetooth serial)."""
+    """Scale on a serial device path (RS-232 adapter or Bluetooth serial).
+
+    A reading older than stale_after_seconds is withheld, so a cable pulled at the scale end
+    counts as unavailable; keep it shorter than the pack hold.
+    """
 
     def __init__(
         self,
         port: str,
         baud: int,
         parser: Parser,
-        stale_after_seconds: float = 2.0,
+        stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._port = port
         self._baud = baud
         self._parser = parser
         self._stale_after_seconds = stale_after_seconds
+        self._clock = clock
         self._latest: tuple[ScaleReading, float] | None = None
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -34,7 +40,7 @@ class SerialScale:
         if latest is None:
             return None
         reading, arrived_at = latest
-        if time.monotonic() - arrived_at > self._stale_after_seconds:
+        if self._clock() - arrived_at > self._stale_after_seconds:
             return None
         return reading
 
@@ -63,4 +69,4 @@ class SerialScale:
         except Exception:  # noqa: BLE001 - a faulty parser must not kill the reader
             return
         if reading is not None:
-            self._latest = (reading, time.monotonic())
+            self._latest = (reading, self._clock())

@@ -107,6 +107,7 @@ class StationService:
         self._counter: PackCounter | None = None
         self._counter_key: tuple | None = None
         self._last_weight: int | None = None
+        self._last_is_stable = True
         self._reset_weight: tuple[int | None] | None = None
         self._last_state: StationState | None = None
         self._closed_platform_loaded: bool | None = None if self._last_closed is None else True
@@ -141,6 +142,7 @@ class StationService:
     def _poll(self) -> StationState:
         reading = self._scale.read()
         self._last_weight = reading.weight_g if reading else None
+        self._last_is_stable = reading.is_stable if reading else True
         self._update_closed_screen()
         item_config = self._store.get_item_config()
         if self._pending is not None:
@@ -148,7 +150,7 @@ class StationService:
         counter = self._counter_for(item_config)
         if counter is None:
             return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
-        verdict = counter.feed(self._last_weight)
+        verdict = counter.feed(self._last_weight, self._last_is_stable)
         if verdict.state == State.ACCEPTED:
             self._record_pack(verdict.accepted_weight_g, item_config)
         return self._state(verdict, item_config)

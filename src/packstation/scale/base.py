@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Protocol
 
+DEFAULT_STALE_AFTER_SECONDS = 0.5
+
 
 @dataclass(frozen=True)
 class ScaleReading:
