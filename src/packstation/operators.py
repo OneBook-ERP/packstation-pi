@@ -7,7 +7,7 @@ PIN or a badge code, and hashes stay in the station database (mode 600).
 Every wrong PIN of an operator counts towards a lockout (MAX_WRONG_PINS in a row lock that
 operator for LOCKOUT_S), whether it was typed to log in or to confirm as a supervisor. Unknown
 badges count station-wide: MAX_UNKNOWN_BADGES within BADGE_WINDOW_S pause badge login (not PIN
-login) for BADGE_COOLDOWN_S, and a recognised badge resets the count. Counts and lockouts are kept
+login) for BADGE_COOLDOWN_S; a recognised badge does not reset the count. Counts and lockouts are kept
 in the store, so a restart does not reset them.
 """
 
@@ -31,6 +31,7 @@ BADGE_WINDOW_S = 60
 BADGE_COOLDOWN_S = 60
 MIN_ITERATIONS, MAX_ITERATIONS = 1_000, 5_000_000
 PIN_PATTERN = re.compile(r"[0-9]{4,6}", re.ASCII)
+# 4+ on purpose: this guards logins with badges already issued; ERPNext requires 8+ for new ones.
 BADGE_PATTERN = re.compile(r"[\x21-\x7e]{4,64}", re.ASCII)
 HEX_PATTERN = re.compile(r"(?:[0-9a-f]{2})+", re.ASCII)
 NAME_LIMIT = 80
@@ -400,9 +401,9 @@ class LoginManager:
             with self._lock:
                 if operator is None:
                     self._record_unknown_badge()
-                if self._badges[0]:
-                    self._badges = (0, None, None)
-                    self._store.set_badge_attempts(0, None, None)
+                # A recognised badge does not reset the count: otherwise a badge holder could
+                # guess forever by scanning their own badge every few tries. The window forgets
+                # old misses on its own.
                 return self._still_allowed(operator)
 
     def _record_unknown_badge(self) -> None:

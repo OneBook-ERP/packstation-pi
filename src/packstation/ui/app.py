@@ -568,9 +568,9 @@ class OperatorWindow(QWidget):
             else:
                 hint = SUPERVISOR_LOG_OUT_HINT if is_supervisor else LOG_OUT_HINT
             self.operator_button.set_item(operator.get("name", ""), hint)
+            self.operator_button.setEnabled(not self._is_stale)
         else:
             self._logout_asked_at = None
-            self.operator_button.setEnabled(not self._is_stale)
         if self.supervisor_overlay.isVisible():
             if self._supervisor_action_allowed(state):
                 self.supervisor_overlay.update_state(state)
@@ -728,6 +728,7 @@ class OperatorWindow(QWidget):
     def _update_buttons(self, state: StationState) -> None:
         allowed = self._allowed_actions(state)
         is_idle = not self._is_busy and not self._is_stale
+        self.operator_button.setEnabled(not self._is_stale)
         for button in (self.close_button, self.close_early_button, self.void_button):
             button.setVisible(not allowed["skip_label"])
         self.skip_label_button.setVisible(allowed["skip_label"])

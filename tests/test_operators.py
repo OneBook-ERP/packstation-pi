@@ -440,12 +440,33 @@ def test_unknown_badges_spread_over_more_than_a_minute_never_pause(store, clocks
     assert login.login_badge(ASHA_BADGE) == ASHA
 
 
-def test_a_valid_badge_resets_the_unknown_badge_count(store, clocks):
+def test_a_valid_badge_does_not_reset_the_unknown_badge_count(store, clocks):
     login = manager(store, clocks)
     scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
-    login.login_badge(ASHA_BADGE)
-    scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
-    assert login.badge_cooldown() == 0
+    assert login.login_badge(ASHA_BADGE) == ASHA
+    replies = scan_unknown(login, 1)
+    assert "paused" in str(replies[-1])
+    assert login.badge_cooldown() == BADGE_COOLDOWN_S
+
+
+def test_guessing_between_scans_of_your_own_badge_stays_rate_limited(store, clocks):
+    """9 guesses, the holder's own badge, then more guesses: paused at the tenth guess."""
+    login = manager(store, clocks)
+    for round_ in range(3):
+        if round_:
+            clocks.advance(5)
+        try:
+            scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
+            assert login.login_badge(ASHA_BADGE) == ASHA
+        except LoginRefused as refused:
+            assert "paused" in str(refused)
+            break
+    assert login.badge_cooldown() > 0
+    with pytest.raises(LoginRefused, match="paused"):
+        login.login_badge(ASHA_BADGE)
+    kinds = [event[1] for event in store.events()]
+    assert kinds.count("badge_rejected") == MAX_UNKNOWN_BADGES
+    assert kinds.count("badge_cooldown") == 1
 
 
 def test_the_badge_cooldown_survives_a_restart(store, clocks):

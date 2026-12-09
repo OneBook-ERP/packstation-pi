@@ -217,6 +217,18 @@ def test_the_logout_question_goes_away_on_its_own(window, client, qtbot):
     qtbot.waitUntil(lambda: window.operator_button.hint_text == "Log out", timeout=4000)
 
 
+def test_the_operator_chip_waits_while_the_station_is_not_responding(window, client):
+    show(client, LOGGED_IN)
+    assert window.operator_button.isEnabled()
+    window._on_state_overdue()
+    assert not window.operator_button.isEnabled()
+    show(client, LOGGED_IN)  # a fresh state
+    assert window.operator_button.isEnabled()
+    window.operator_button.click()
+    window.operator_button.click()
+    assert client.commands[-1] == "logout"
+
+
 def test_a_supervisor_chip_says_so(window, client):
     show(client, LOGGED_IN, operator=MEERA)
     assert window.operator_button.hint_text == "Supervisor - Log out"

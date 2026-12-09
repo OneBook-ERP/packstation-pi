@@ -140,8 +140,9 @@ a station must have reached ERPNext once. A fresh station that never did shows "
 - Five wrong PINs in a row lock that operator for 60 s (shown as a countdown; survives a restart).
 - Ten unknown badges within a minute pause badge login at the station for 60 s ("Too many unknown
   badges - badge login paused for 60 s, use your PIN"); PIN login keeps working, a recognised badge
-  resets the count, and the pause survives a restart. ERPNext refuses badge codes shorter than 8
-  characters.
+  does not reset the count (only the minute passing does), and the pause survives a restart.
+  An operator with only a badge cannot log in during the pause: give every operator a PIN too.
+  ERPNext refuses new badge codes shorter than 8 characters; badges set earlier keep working.
 - The same operator scanning their badge again while logged in changes nothing (the pack on the
   scale still counts).
 - While nobody is logged in the screen shows the weight, but no pack is counted and no carton opens.
