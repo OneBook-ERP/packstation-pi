@@ -460,10 +460,10 @@ def test_the_serial_scale_reports_why_its_port_cannot_be_opened(tmp_path):
         ({"printer_port": "/dev/ttyUSB1"}, (False, False),
          DeviceChoice("serial", None), DeviceChoice("usb", "/dev/ttyUSB1")),
         ({"scale_kind": "serial", "scale_port": "/dev/ttyACM0", "printer_kind": "simulated",
-          "printer_path": "/dev/usb/lp0"}, (True, False),
+          "printer_path": "/dev/usb/lp0"}, (True, True),
          DeviceChoice("serial", "/dev/ttyACM0"), DeviceChoice("simulated")),
         ({"scale_kind": "simulated", "printer_kind": "bluetooth", "printer_port": MAC},
-         (False, False), DeviceChoice("simulated"), DeviceChoice("bluetooth", MAC)),
+         (True, False), DeviceChoice("simulated"), DeviceChoice("bluetooth", MAC)),
         ({}, (False, False), DeviceChoice("serial", None), DeviceChoice("usb", None)),
     ],
 )
@@ -471,6 +471,28 @@ def test_the_saved_kind_wins_over_the_installer_flags(options, flags, scale, pri
     resolved = entry.resolve_devices(entry.DeviceOptions(**options), *flags)
 
     assert resolved == (scale, printer)
+
+
+@pytest.mark.parametrize(
+    ("options", "flags", "scale", "printer"),
+    [
+        ({"printer_kind": "simulated", "printer_path": "/dev/usb/lp0"}, (True, False),
+         DeviceChoice("simulated"), DeviceChoice("usb", "/dev/usb/lp0")),
+        ({"printer_kind": "simulated", "printer_port": MAC}, (False, False),
+         DeviceChoice("serial", None), DeviceChoice("bluetooth", MAC)),
+        ({"printer_kind": "simulated"}, (False, False),
+         DeviceChoice("serial", None), DeviceChoice("usb", None)),
+        ({"scale_kind": "simulated", "scale_port": "/dev/ttyUSB0"}, (False, True),
+         DeviceChoice("serial", "/dev/ttyUSB0"), DeviceChoice("simulated")),
+    ],
+)
+def test_a_saved_simulated_kind_is_ignored_without_its_simulate_flag(
+    options, flags, scale, printer, caplog
+):
+    resolved = entry.resolve_devices(entry.DeviceOptions(**options), *flags)
+
+    assert resolved == (scale, printer)
+    assert "Ignoring the saved simulated" in caplog.text
 
 
 def test_an_invalid_saved_device_stops_the_service_with_a_clear_message(tmp_path):

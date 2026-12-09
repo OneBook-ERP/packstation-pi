@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from packstation.devices import DeviceChoice, describe
 from packstation.service import DEVICE_COMMANDS, StationState
 from packstation.ui import theme
 from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
@@ -225,7 +226,10 @@ class OperatorWindow(QWidget):
             devices=self._open_devices,
         )
         self._build_confirmation()
-        self.devices_overlay = DevicesOverlay(self, self._client.send_command)
+        self.devices_overlay = DevicesOverlay(
+            self, self._client.send_command,
+            ask_supervisor=lambda fields: self._ask_supervisor("set_device", fields),
+        )
         self.supervisor_overlay = SupervisorOverlay(self, self._supervisor_confirmed)
         self.login_overlay = LoginOverlay(self, self._log_in, self._refresh_config)
         self._build_stale()
@@ -614,7 +618,7 @@ class OperatorWindow(QWidget):
         if overlay.isVisible() and overlay.command:
             command, fields = overlay.command, overlay.fields
             overlay.hide()
-            self._send(command, **fields, supervisor_badge=code)
+            self._send_confirmed(command, {**fields, "supervisor_badge": code})
             return
         self._client.send_command("login_badge", code=code)
 
@@ -631,6 +635,8 @@ class OperatorWindow(QWidget):
 
     def _supervisor_action_allowed(self, state: StationState) -> bool:
         command = self.supervisor_overlay.command
+        if command == "set_device":
+            return self.devices_overlay.isVisible()
         if command not in SUPERVISOR_COMMANDS or not self._allowed_actions(state)[command]:
             return False
         if command == "select_item":
@@ -643,6 +649,8 @@ class OperatorWindow(QWidget):
         if command == "select_item":
             entry = next((e for e in state.items if e["item"] == fields.get("item")), None)
             title = f"Switch to {(entry or {}).get('item_name') or fields.get('item')}"
+        elif command == "set_device":
+            title = f"Change the {fields.get('device')} to {describe(DeviceChoice(fields.get('kind'), fields.get('port')))}"
         else:
             title = f"Skip the label for {unbroken(state.carton_code)}"
         self.supervisor_overlay.open(command, fields, title, state)
@@ -652,7 +660,14 @@ class OperatorWindow(QWidget):
         command, fields = overlay.command, overlay.fields
         overlay.hide()
         if command:
-            self._send(command, **fields, supervisor_id=operator_id, supervisor_pin=pin)
+            self._send_confirmed(command, {**fields, "supervisor_id": operator_id, "supervisor_pin": pin})
+
+    def _send_confirmed(self, command: str, fields: dict) -> None:
+        """A supervisor-confirmed command; a device change goes back through the Devices dialog."""
+        if command == "set_device":
+            self.devices_overlay.send_confirmed(fields)
+        else:
+            self._send(command, **fields)
 
     def _check_devices_at_start(self, state: StationState) -> None:
         """Open the Devices dialog once at start when a real device is missing; never in simulation."""

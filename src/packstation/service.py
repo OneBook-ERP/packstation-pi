@@ -23,6 +23,7 @@ from packstation.devices import (
     PRINTER,
     SCALE,
     SCAN_SECONDS,
+    SIMULATED,
     DeviceChoice,
     DeviceSetup,
     describe,
@@ -61,6 +62,7 @@ LOGIN_MESSAGE = "Log in to start packing - packs are not counted"
 NO_OPERATORS_MESSAGE = "No operators loaded - connect to ERP once"
 NO_OPERATORS_HERE_MESSAGE = "No operators are set up for this station in ERPNext"
 SUPERVISOR_NEEDED = "A supervisor must confirm this"
+SIMULATION_ONLY = "Only on a station started in simulation mode"
 NO_SCALE_READING = "No reading from the scale"
 LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
 LABEL_NOT_MADE = "The label could not be made"
@@ -80,6 +82,9 @@ def default_counter_factory(
 class RuntimeOptions:
     label_language: str = "zpl"
     allow_simulation: bool = False
+    # Devices that may be switched to the simulated kind: those the service was started to
+    # simulate (--simulate, --simulate-scale, --simulate-printer). Never on a production station.
+    simulated_devices: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -551,7 +556,7 @@ class StationService:
         if name == "test_device":
             return self.test_device(request.get("device"))
         if name == "set_device":
-            return self.set_device(request.get("device"), request.get("kind"), request.get("port"))
+            return self._set_device_command(request)
         if name == "scan_devices":
             return self.scan_devices(request.get("bluetooth", True))
         if name == "sim_weight" and self._allow_simulation:
@@ -642,6 +647,11 @@ class StationService:
                 "command": problem["command"] if problem else None,
             },
             "kinds": {device: list(kinds) for device, kinds in KINDS.items()},
+            "unavailable_kinds": {
+                device: {} if device in self._options.simulated_devices
+                else {SIMULATED: SIMULATION_ONLY}
+                for device in KINDS
+            },
         }
 
     def scan_devices(self, with_bluetooth: bool = True) -> dict:
@@ -710,15 +720,46 @@ class StationService:
             raise PrinterError(error)
         LOGGER.info("Test label printed on %s", describe(self._devices.printer))
 
-    def set_device(self, device: object, kind: object, port: object) -> dict:
+    def _set_device_command(self, request: dict) -> dict:
+        """set_device from the interface: a real change needs a supervisor when login is on.
+
+        Reconnecting the same device is not a change. A choice the station refuses anyway (a
+        simulated device on a production station) is refused before a supervisor is asked.
+        """
+        device, kind, port = request.get("device"), request.get("kind"), request.get("port")
+        choice = validate_choice(device, kind, port)
+        self._require_allowed_kind(device, choice)
+        changed_by = self._operator_id()
+        if choice != self._device_choice(device):
+            changed_by = self._authorize_supervisor(request) or changed_by
+        return self.set_device(device, kind, port, changed_by=changed_by)
+
+    def _device_choice(self, device: str) -> DeviceChoice:
+        return self._devices.scale if device == SCALE else self._devices.printer
+
+    def _require_allowed_kind(self, device: str, choice: DeviceChoice) -> None:
+        """A simulated device only on a station started to simulate it, whatever asks."""
+        if choice.is_simulated and device not in self._options.simulated_devices:
+            raise ValueError(
+                f"A simulated {device} is not allowed: {SIMULATION_ONLY.lower()}"
+                f" (--simulate or --simulate-{device})"
+            )
+
+    def set_device(
+        self, device: object, kind: object, port: object, changed_by: str | None = None
+    ) -> dict:
         """Check, save and apply a device choice; the station keeps running throughout.
 
         The choice is written to the config file first (atomically), then the new transport
         replaces the old one. A scale of another kind waits for the open carton; a change
         between a real and a simulated printer waits for unprinted labels (as at start-up).
-        A Bluetooth address is paired first (only that device).
+        A Bluetooth address is paired first (only that device). A simulated device is refused
+        unless the service was started to simulate it. Every change is journalled with
+        changed_by (the confirming supervisor, else the operator logged in) and the old and
+        new kind.
         """
         choice = validate_choice(device, kind, port)
+        self._require_allowed_kind(device, choice)
         setup = self._devices
         if setup.config_path is None or setup.build_scale is None or setup.build_printer is None:
             raise ValueError("Device changes need the station config file")
@@ -734,12 +775,20 @@ class StationService:
                     save_choice(setup.config_path, device, choice)
                 except (OSError, ValueError) as error:
                     raise ValueError(f"Could not save the device setting: {error}") from error
+                previous = self._device_choice(device)
                 replaced = self._apply_device(device, choice, built)
+                if choice != previous:
+                    self._store.add_event(
+                        "device_change", changed_by, None,
+                        f"{device}: {previous.kind} -> {choice.kind}"
+                        f" ({previous.port or '-'} -> {choice.port or '-'})",
+                    )
         except Exception:
             _close(built)
             raise
         _close(replaced)
-        LOGGER.info("%s set to %s", device.capitalize(), describe(choice))
+        LOGGER.info("%s set to %s by %s", device.capitalize(), describe(choice),
+                    changed_by or "(login off)")
         return {"device": device, "kind": choice.kind, "port": choice.port}
 
     def _check_device_change(self, device: str, choice: DeviceChoice) -> None:

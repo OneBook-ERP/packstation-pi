@@ -4,6 +4,7 @@ import json
 import threading
 
 import pytest
+from operator_fixtures import ASHA_PIN, MEERA_PIN
 from rig import FailingPrinter, Rig
 
 from packstation.devices import DeviceChoice, DeviceSetup
@@ -100,9 +101,13 @@ class DeviceRig(Rig):
         return json.loads(self.config_path.read_text())
 
 
+SIMULATE_BOTH = RuntimeOptions(allow_simulation=True, simulated_devices=frozenset({"scale", "printer"}))
+
+
 @pytest.fixture
 def rig(tmp_path):
-    return DeviceRig(tmp_path, options=RuntimeOptions(allow_simulation=True))
+    """A station started with --simulate: both devices may be simulated."""
+    return DeviceRig(tmp_path, options=SIMULATE_BOTH)
 
 
 def statuses(state):
@@ -347,7 +352,8 @@ def test_a_scale_port_change_is_allowed_during_a_carton_and_needs_an_empty_platf
 
 def test_a_printer_change_to_simulated_is_refused_over_unprinted_labels(tmp_path):
     rig = DeviceRig(tmp_path, printer=FailingPrinter(),
-                    printer_choice=DeviceChoice("usb", "/dev/usb/lp0"))
+                    printer_choice=DeviceChoice("usb", "/dev/usb/lp0"),
+                    options=RuntimeOptions(simulated_devices=frozenset({"printer"})))
     rig.store.set_metadata("printer_mode", "real")
     rig.weigh_packs(10)
     rig.service.close_carton()
@@ -414,7 +420,8 @@ def test_a_config_that_cannot_be_saved_changes_nothing(rig):
 
 
 def test_switching_the_scale_to_simulated_enables_simulated_weights(tmp_path):
-    rig = DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB0"))
+    rig = DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB0"),
+                    options=RuntimeOptions(simulated_devices=frozenset({"scale"})))
     assert rig.command(cmd="sim_weight", grams=500)["ok"] is False
 
     rig.command(cmd="set_device", device="scale", kind="simulated")
@@ -433,6 +440,143 @@ def test_without_a_config_file_device_changes_are_refused(tmp_path):
     assert reply["ok"] is False
     assert "config file" in reply["error"]
     assert rig.service.handle_command({"cmd": "devices"})["devices"][0]["state"] == "simulated"
+
+
+# --- simulated devices only on a simulation station (I1) ---------------------------------------
+
+
+def real_station(tmp_path, **kwargs):
+    """A production station: started without any simulate flag, real scale and printer."""
+    return DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB0"),
+                     printer_choice=DeviceChoice("usb", "/dev/usb/lp0"), **kwargs)
+
+
+def test_a_real_station_refuses_a_simulated_printer_whatever_the_interface_sends(tmp_path):
+    rig = real_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="printer", kind="simulated")
+
+    assert reply["ok"] is False
+    assert "simulation" in reply["error"].lower()
+    assert "printer_kind" not in rig.saved()
+    assert rig.service._devices.printer == DeviceChoice("usb", "/dev/usb/lp0")
+    assert rig.store.events() == []
+
+
+def test_a_real_station_refuses_a_simulated_scale(tmp_path):
+    rig = real_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="scale", kind="simulated")
+
+    assert reply["ok"] is False
+    assert rig.command(cmd="sim_weight", grams=500)["ok"] is False
+
+
+def test_the_devices_overview_says_why_simulated_is_not_offered(tmp_path):
+    overview = real_station(tmp_path).command(cmd="devices")
+
+    assert set(overview["unavailable_kinds"]["printer"]) == {"simulated"}
+    assert "simulation" in overview["unavailable_kinds"]["printer"]["simulated"].lower()
+    assert set(overview["unavailable_kinds"]["scale"]) == {"simulated"}
+
+
+def test_a_simulation_station_still_offers_and_takes_the_simulated_printer(tmp_path):
+    rig = DeviceRig(tmp_path, printer_choice=DeviceChoice("usb", "/dev/usb/lp0"),
+                    options=SIMULATE_BOTH)
+
+    assert rig.command(cmd="devices")["unavailable_kinds"] == {"scale": {}, "printer": {}}
+    assert rig.command(cmd="set_device", device="printer", kind="simulated")["ok"] is True
+    assert rig.saved()["printer_kind"] == "simulated"
+
+
+def test_a_printer_only_simulation_station_still_refuses_a_simulated_scale(tmp_path):
+    rig = real_station(tmp_path, options=RuntimeOptions(simulated_devices=frozenset({"printer"})))
+
+    assert rig.command(cmd="set_device", device="scale", kind="simulated")["ok"] is False
+    assert rig.command(cmd="set_device", device="printer", kind="simulated")["ok"] is True
+
+
+# --- who may change a device, and the journal (I1) -----------------------------------------------
+
+
+def login_station(tmp_path, **kwargs):
+    rig = real_station(tmp_path, login=True, **kwargs)
+    assert rig.command(cmd="login", operator_id="OP-ASHA", pin=ASHA_PIN)["ok"] is True
+    return rig
+
+
+def test_with_login_a_device_change_needs_a_supervisor(tmp_path):
+    rig = login_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="printer", kind="bluetooth", port=MAC)
+
+    assert reply["ok"] is False
+    assert reply["supervisor_needed"] is True
+    assert reply["cmd"] == "set_device"
+    assert "printer_kind" not in rig.saved()
+    assert rig.bluetooth.paired == []
+
+
+def test_a_supervisor_pin_confirms_a_device_change_and_it_is_journalled(tmp_path):
+    rig = login_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="printer", kind="bluetooth", port=MAC,
+                        supervisor_id="OP-MEERA", supervisor_pin=MEERA_PIN)
+
+    assert reply["ok"] is True
+    assert rig.saved()["printer_kind"] == "bluetooth"
+    events = [event for event in rig.store.events() if event[1] == "device_change"]
+    assert len(events) == 1
+    _at, _kind, operator, carton, detail = events[0]
+    assert operator == "OP-MEERA"
+    assert carton is None
+    assert "printer" in detail and "usb -> bluetooth" in detail and MAC in detail
+
+
+def test_an_operator_pin_does_not_confirm_a_device_change(tmp_path):
+    rig = login_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyACM0",
+                        supervisor_id="OP-ASHA", supervisor_pin=ASHA_PIN)
+
+    assert reply["ok"] is False
+    assert "scale_port" not in rig.saved() or rig.saved()["scale_port"] == "/dev/ttyUSB0"
+
+
+def test_a_logged_in_supervisor_changes_a_device_without_a_second_pin(tmp_path):
+    rig = real_station(tmp_path, login=True)
+    rig.command(cmd="login", operator_id="OP-MEERA", pin=MEERA_PIN)
+
+    reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyACM0")
+
+    assert reply["ok"] is True
+    assert [event[2] for event in rig.store.events() if event[1] == "device_change"] == ["OP-MEERA"]
+
+
+def test_reconnecting_the_same_device_needs_no_supervisor_and_is_not_a_change(tmp_path):
+    rig = login_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyUSB0")
+
+    assert reply["ok"] is True
+    assert [event for event in rig.store.events() if event[1] == "device_change"] == []
+
+
+def test_a_simulated_printer_is_refused_before_a_supervisor_is_asked(tmp_path):
+    rig = login_station(tmp_path)
+
+    reply = rig.command(cmd="set_device", device="printer", kind="simulated")
+
+    assert reply["ok"] is False
+    assert not reply.get("supervisor_needed")
+    assert "simulation" in reply["error"].lower()
+
+
+def test_without_login_a_device_change_is_journalled_without_an_operator(rig):
+    rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyACM0")
+
+    events = [event for event in rig.store.events() if event[1] == "device_change"]
+    assert [(event[2], "simulated -> serial" in event[4]) for event in events] == [(None, True)]
 
 
 # --- scan_devices ---------------------------------------------------------------------------------
@@ -482,7 +626,7 @@ def test_device_flow_over_the_socket_with_the_real_builders(tmp_path):
     from packstation import __main__ as entry
     from packstation.ipc import IpcServer
 
-    rig = DeviceRig(tmp_path, options=RuntimeOptions(allow_simulation=True))
+    rig = DeviceRig(tmp_path, options=SIMULATE_BOTH)
     rig.service._devices.build_scale = lambda choice: entry.build_scale_for(choice, 9600, 0.5)
     rig.service._devices.build_printer = entry.build_printer_for
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="dev") as directory:

@@ -95,3 +95,48 @@ def test_main_refuses_to_start_a_simulated_printer_over_real_unprinted_cartons(t
 
     with pytest.raises(SystemExit, match="unprinted"):
         entry.main(["--config", str(path), "--simulate"])
+
+
+def test_main_starts_a_real_printer_over_a_saved_simulated_kind_without_the_flag(
+    tmp_path, monkeypatch, caplog
+):
+    path = write_config(tmp_path, printer_kind="simulated", printer_path="/dev/usb/lp0")
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def capture(*arguments, **options):
+        captured.update(options, printer=arguments[2])
+        raise Stop
+
+    monkeypatch.setattr(entry, "StationService", capture)
+    with pytest.raises(Stop):
+        entry.main(["--config", str(path), "--simulate-scale"])
+
+    assert isinstance(captured["printer"], entry.RawDevicePrinter)
+    assert captured["devices"].printer == entry.DeviceChoice("usb", "/dev/usb/lp0")
+    assert captured["options"].simulated_devices == frozenset({"scale"})
+    assert "Ignoring the saved simulated printer" in caplog.text
+
+
+def test_main_tells_the_service_which_devices_may_be_simulated(tmp_path, monkeypatch):
+    path = write_config(tmp_path)
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def capture(*arguments, **options):
+        captured.update(options)
+        raise Stop
+
+    monkeypatch.setattr(entry, "StationService", capture)
+    for flags, allowed in (
+        (["--simulate"], {"scale", "printer"}),
+        (["--simulate-printer"], {"printer"}),
+        ([], set()),
+    ):
+        with pytest.raises(Stop):
+            entry.main(["--config", str(path), *flags])
+        assert captured["options"].simulated_devices == frozenset(allowed), flags

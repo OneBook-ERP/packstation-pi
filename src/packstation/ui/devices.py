@@ -174,6 +174,7 @@ class SetupPage(QWidget):
         self._is_applying = False
         self._error: str | None = None
         self._current: dict | None = None
+        self._unavailable: dict[str, dict[str, str]] = {}
         self.title_label = make_label(18, bold=True)
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.kind_buttons: dict[str, FitButton] = {}
@@ -240,14 +241,26 @@ class SetupPage(QWidget):
         self._is_scanning = self._is_applying = False
         self._error = None
         self.title_label.setText(f"How is the {device} connected?")
-        for kind, button in self.kind_buttons.items():
-            button.setVisible(kind in KINDS[device])
+        self._show_kinds()
         kind = current["kind"] if current and current["kind"] in KINDS[device] else KINDS[device][0]
         self._choose_kind(kind)
 
-    def set_overview(self, ports: dict, bluetooth: dict) -> None:
+    def _show_kinds(self) -> None:
+        """The device's kinds; one the station refuses is shown off, with the reason."""
+        unavailable = self._unavailable.get(self.device, {})
+        for kind, button in self.kind_buttons.items():
+            button.setVisible(kind in KINDS[self.device])
+            reason = unavailable.get(kind)
+            button.setEnabled(reason is None)
+            button.setText(f"{KIND_NAMES[kind]} - off" if reason else KIND_NAMES[kind])
+            button.setToolTip(reason or "")
+
+    def set_overview(self, ports: dict, bluetooth: dict, unavailable: dict | None = None) -> None:
         self._ports = ports
         self._bluetooth = bluetooth
+        if unavailable is not None:
+            self._unavailable = unavailable
+            self._show_kinds()
         if self.selected_kind != BLUETOOTH:
             self._error = None
         self._fill()
@@ -330,6 +343,9 @@ class SetupPage(QWidget):
             return self._error
         if kind == SIMULATED:
             return SIMULATED_SETUP[device]
+        off = self._unavailable.get(device, {}).get(SIMULATED)
+        if off and kind != BLUETOOTH and self.choices:
+            return f"Choose the port the {device} is plugged into.\nSimulated: {off.lower()}."
         if kind == BLUETOOTH:
             if not self._bluetooth.get("available", True):
                 command = self._bluetooth.get("command")
@@ -372,18 +388,24 @@ class SetupPage(QWidget):
 
     def _apply(self) -> None:
         port = None if self.selected_kind == SIMULATED else self._selected_value()
+        self.begin_apply()
+        self._on_apply(self.device, self.selected_kind, port)
+
+    def begin_apply(self) -> None:
         self._is_applying = True
         self._error = None
         self._fill()
-        self._on_apply(self.device, self.selected_kind, port)
 
 
 class DevicesOverlay(Overlay):
     """Full-screen Devices dialog; every action is a command to the station service."""
 
-    def __init__(self, parent: QWidget, send: Callable[..., bool]):
+    def __init__(self, parent: QWidget, send: Callable[..., bool],
+                 ask_supervisor: Callable[[dict], None] | None = None):
         super().__init__(parent)
         self._send = send
+        self._ask_supervisor = ask_supervisor
+        self._last_change: dict | None = None
         self._state: StationState | None = None
         self._ports: dict = {}
         self._bluetooth: dict = {"available": True, "reason": None, "command": None}
@@ -474,7 +496,7 @@ class DevicesOverlay(Overlay):
         if command == "devices" and reply.get("ok"):
             self._ports = reply.get("ports", {})
             self._bluetooth = reply.get("bluetooth", self._bluetooth)
-            self.setup.set_overview(self._ports, self._bluetooth)
+            self.setup.set_overview(self._ports, self._bluetooth, reply.get("unavailable_kinds", {}))
             return
         self.reply_timer.stop()
         if command == "scan_devices":
@@ -495,6 +517,9 @@ class DevicesOverlay(Overlay):
                 self.setup.finish_apply(reply.get("error"))
             else:
                 self.result_label.set_full_text(f"{name} not changed: {reply.get('error')}")
+            if (not reply.get("ok") and reply.get("supervisor_needed")
+                    and self._ask_supervisor is not None and self._last_change is not None):
+                self._ask_supervisor(dict(self._last_change))
 
     @staticmethod
     def _test_result(name: str, reply: dict) -> str:
@@ -524,7 +549,7 @@ class DevicesOverlay(Overlay):
         if not status or status["kind"] == SIMULATED:
             return
         self.result_label.set_full_text(f"Reconnecting the {device}...")
-        self._command("set_device", device=device, kind=status["kind"], port=status["port"])
+        self._change_device({"device": device, "kind": status["kind"], "port": status["port"]})
 
     def _change(self, device: str) -> None:
         self.setup.start(device, self.rows[device].status, self._ports, self._bluetooth)
@@ -540,6 +565,16 @@ class DevicesOverlay(Overlay):
         fields = {"device": device, "kind": kind}
         if port is not None:
             fields["port"] = port
+        self._change_device(fields)
+
+    def _change_device(self, fields: dict) -> None:
+        self._last_change = fields
+        self._command("set_device", **fields)
+
+    def send_confirmed(self, fields: dict) -> None:
+        """Send a device change again, now with the supervisor's PIN or badge."""
+        if self.pages.currentWidget() is self.setup:
+            self.setup.begin_apply()
         self._command("set_device", **fields)
 
     def _reply_overdue(self) -> None:

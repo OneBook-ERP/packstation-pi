@@ -511,3 +511,82 @@ def test_a_simulated_device_says_what_simulated_means(qtbot, client, wide_fonts)
 
     assert dialog.rows["scale"].detail_text == "Weights from sim_weight.py"
     assert dialog.rows["printer"].detail_text == "Labels are not printed"
+
+
+# --- simulated only on a simulation station, supervisor for a change (I1) ----------------------
+
+
+REAL_STATION_REPLY = {
+    **DEVICES_REPLY,
+    "unavailable_kinds": {"scale": {"simulated": "Only on a station started in simulation mode"},
+                          "printer": {"simulated": "Only on a station started in simulation mode"}},
+}
+
+
+def test_a_real_station_offers_no_simulated_printer_and_says_why(window, client):
+    show(client, devices=SCALE_MISSING)
+    window.scale_icon.clicked.emit()
+    reply(client, **REAL_STATION_REPLY)
+    dialog = window.devices_overlay
+
+    dialog.rows["printer"].change_button.click()
+    simulated = dialog.setup.kind_buttons["simulated"]
+
+    assert simulated.isVisible()
+    assert not simulated.isEnabled()
+    assert "simulation" in simulated.text().lower() or "simulation" in simulated.toolTip().lower()
+    simulated.click()
+    assert dialog.setup.selected_kind == "usb"
+
+
+def test_a_simulation_station_still_offers_simulated(window, client):
+    dialog = open_dialog(window, client)
+    dialog.rows["printer"].change_button.click()
+
+    assert dialog.setup.kind_buttons["simulated"].isEnabled()
+
+
+SUPERVISOR_TILES = [
+    {"id": "OP-ASHA", "name": "Asha Kumar", "supervisor": False},
+    {"id": "OP-MEERA", "name": "Meera Iyer", "supervisor": True},
+]
+
+
+def test_a_device_change_refused_for_want_of_a_supervisor_asks_for_one(window, client):
+    dialog = open_dialog(window, client, login_required=True, operators=SUPERVISOR_TILES,
+                         operator={"id": "OP-ASHA", "name": "Asha Kumar", "role": "Operator"})
+    dialog.rows["scale"].change_button.click()
+    dialog.setup.choices[1].click()
+    dialog.setup.apply_button.click()
+
+    reply(client, ok=False, cmd="set_device", device="scale",
+          error="A supervisor must confirm this", supervisor_needed=True)
+    overlay = window.supervisor_overlay
+    assert overlay.isVisible()
+    assert "scale" in overlay.title_label.text().lower()
+    next(b for b in overlay.panel.tiles.buttons if b.operator_id == "OP-MEERA").click()
+    for digit in "975310":
+        overlay.panel.pad.digit_buttons[int(digit)].click()
+    overlay.panel.pad.ok_button.click()
+
+    assert client.payloads[-1] == {"cmd": "set_device", "device": "scale", "kind": "serial",
+                                   "port": "/dev/ttyACM0", "supervisor_id": "OP-MEERA",
+                                   "supervisor_pin": "975310"}
+    assert not overlay.isVisible()
+    reply(client, ok=True, cmd="set_device", device="scale", kind="serial", port="/dev/ttyACM0")
+    assert dialog.result_text == "Scale set to USB serial (RS-232) - /dev/ttyACM0"
+
+
+def test_the_device_supervisor_prompt_stays_while_the_dialog_is_open(window, client):
+    state = {"login_required": True, "operators": SUPERVISOR_TILES,
+             "operator": {"id": "OP-ASHA", "name": "Asha Kumar", "role": "Operator"}}
+    dialog = open_dialog(window, client, **state)
+    dialog.rows["scale"].reconnect_button.click()
+    reply(client, ok=False, cmd="set_device", device="scale",
+          error="A supervisor must confirm this", supervisor_needed=True)
+
+    show(client, devices=SCALE_MISSING, **state)
+    assert window.supervisor_overlay.isVisible()
+    dialog.hide()
+    show(client, devices=SCALE_MISSING, **state)
+    assert not window.supervisor_overlay.isVisible()

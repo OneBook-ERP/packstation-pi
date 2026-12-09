@@ -79,6 +79,11 @@ def resolve_devices(
     Without a saved kind the installer flags decide (simulated), else the configured port; a
     Bluetooth address or /dev/rfcomm port means Bluetooth. A real device without a port starts
     as "not found", so the Devices dialog can be used to choose one.
+
+    A saved simulated kind counts only when the service was started with that device's simulate
+    flag. Otherwise it is ignored with a warning and the configured real device is used: a
+    simulated printer reports every label printed, so a production station must never start on
+    one because of a choice saved earlier.
     """
     return (
         _resolve(SCALE, options.scale_kind, simulate_scale, options.scale_port, "serial"),
@@ -95,6 +100,13 @@ def resolve_devices(
 def _resolve(
     device: str, kind: str | None, simulate: bool, port: str | None, wired: str
 ) -> DeviceChoice:
+    if kind == SIMULATED and not simulate:
+        LOGGER.warning(
+            "Ignoring the saved simulated %s: this station was not started with --simulate"
+            " or --simulate-%s; using the configured %s instead",
+            device, device, f"port {port}" if port else "device (none chosen yet)",
+        )
+        kind = None
     if kind is None:
         if simulate:
             return DeviceChoice(SIMULATED)
@@ -201,7 +213,8 @@ def main(arguments: list[str] | None = None) -> None:
     except ValueError as error:
         raise SystemExit(f"Invalid configuration: {error}") from error
     devices = DeviceOptions.from_file(args.config)
-    scale_choice, printer_choice = resolve_devices(devices, *simulation_modes(args))
+    simulate_scale, simulate_printer = simulation_modes(args)
+    scale_choice, printer_choice = resolve_devices(devices, simulate_scale, simulate_printer)
     store = CartonStore(config.db_path, station_code=config.station_code)
     ensure_printer_mode(store, printer_choice.is_simulated)
     worker = SyncWorker(store, config)
@@ -215,7 +228,13 @@ def main(arguments: list[str] | None = None) -> None:
         build_printer_for(printer_choice),
         store,
         options=RuntimeOptions(
-            devices.label_language, allow_simulation=scale_choice.is_simulated
+            devices.label_language,
+            allow_simulation=scale_choice.is_simulated,
+            simulated_devices=frozenset(
+                device
+                for device, allowed in ((SCALE, simulate_scale), (PRINTER, simulate_printer))
+                if allowed
+            ),
         ),
         online_probe=lambda: worker.last_attempt_succeeded is not False,
         config_refresher=worker.pull_config_now,
