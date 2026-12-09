@@ -56,6 +56,33 @@ was seeded with a made-up item cannot be matched to an ERPNext item later.
 5. Cut the Pi's network, close another carton (the label still prints, the screen shows
    "waiting to sync"), restore the network: exactly one new Carton arrives, no duplicate.
 
+## ERPNext posting
+
+ERPNext can turn each synced carton into stock: a Stock Entry per carton and a Serial No named
+by the carton code. All of it happens in the ERPNext app (`ob_packstation`), after the carton has
+synced. The app README's "Stock posting" section is the full guide.
+
+- **What the station does:** the same as before. It syncs each closed carton once
+  (`receive_carton`), and the reply is unchanged. A posting failure in ERPNext never refuses,
+  delays or blocks a carton, so packing goes on.
+- **What it does not do:** it posts no stock, picks no Work Order and knows nothing about
+  posting. Posting has no setting, screen or log line on the station.
+- **Nothing changes on the Pi:** there is no new config key, service or step. Builds from
+  `b2939ea` on also send telemetry on the existing config pull: the unsynced backlog, the scale
+  and printer state words, and the software version. An ERPNext app without telemetry ignores
+  those values.
+- **Upgrade order:** upgrade the ERPNext app before the stations (see the 417 note under
+  "Printer and labels").
+- **Where to look in ERPNext:**
+  - The **Pack Station** entry on the ERPNext rail opens the **Packing** workspace, with cards,
+    charts and reports.
+  - The Carton form's Stock section shows the Stock Status, the Stock Entry, the Work Order,
+    the Serial No and any error.
+  - **Posting Exceptions** lists Failed and Held cartons, with Repost for managers.
+  - **Station Health** shows last seen, the sync backlog, the device states and the version.
+- Posting is off until a manager turns it on in Pack Station Settings. Cartons synced while it
+  is off stay "Not Applicable" until a manager runs "Post existing cartons".
+
 ## Run the offline demo (no ERPNext)
 
 A new config has operator login on (`"login_required": true`), and the offline demo has no
