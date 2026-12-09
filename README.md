@@ -32,9 +32,19 @@ All screens are 800x480 renders of the real operator app (the login screens are 
 ```bash
 cd station
 ./deploy/install.sh --simulate
+# A new config has operator login on, and the simulator demo has no operators: turn it off.
+sed -i 's/"login_required": true/"login_required": false/' ~/packstation/config.json
+# No ERPNext either: seed the item to weigh (use the real ERPNext item code if you have one).
+~/packstation/venv/bin/python -m packstation.seed --config ~/packstation/config.json \
+    --code "DEMO-4500" --item "Demo pack 4.5 kg" --target 4500 --tolerance 100 --packs 10
+systemctl --user restart packstation.service
 python3 ~/packstation/sim_weight.py 4500   # a pack on the platform; it counts after the hold
 python3 ~/packstation/sim_weight.py 0      # lift it off before the next pack
 ```
+
+Without `"login_required": false` the screen stays locked ("No operators loaded - connect to ERP
+once"). The default `erp_url` (`http://127.0.0.1:1`) is unreachable on purpose: offline that is
+fine, the top bar just counts the cartons waiting to sync.
 
 The full steps (seeding an item, ERPNext connection, several items, operator login, devices, labels, troubleshooting) are in [docs/demo-runbook.md](docs/demo-runbook.md).
 

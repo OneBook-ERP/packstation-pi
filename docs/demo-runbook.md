@@ -46,16 +46,29 @@ was seeded with a made-up item cannot be matched to an ERPNext item later.
    `systemctl --user stop packstation.service && rm -f ~/packstation/station.db*`.
 3. Put `erp_url`, `api_key` and `api_secret` into `~/packstation/config.json` and start the
    service. The station pulls the item, target, tolerance and packs per carton from ERPNext;
-   do not seed. Values that are not valid (packs per carton of 0, a negative tolerance, a
-   target of 0) are ignored with a log line and the last good config stays in use.
+   do not seed. Values that are not valid (packs per carton of 0, a tolerance of 0 or not below
+   the target, a target of 0) are ignored with a log line and the last good config stays in use.
+   ERPNext itself refuses such a tolerance on the Pack Station and its Items rows.
 4. Run the packs, close the carton: one Carton with its Carton Pack rows appears and
-   `lookup_carton` returns it as a guest.
+   `lookup_carton` returns it as a guest. Its Label section shows Label Status "Printed" and the
+   print time (or "Skipped" with the supervisor and the reason after "Label done by hand"); a
+   carton synced before its label is done shows "Pending" until the station reports it.
 5. Cut the Pi's network, close another carton (the label still prints, the screen shows
    "waiting to sync"), restore the network: exactly one new Carton arrives, no duplicate.
 
 ## Run the offline demo (no ERPNext)
 
-Seed the item the station should weigh. `--code` is required and must be the item code exactly
+A new config has operator login on (`"login_required": true`), and the offline demo has no
+operators, so the screen would stay locked with "No operators loaded - connect to ERP once".
+Turn login off first:
+
+    sed -i 's/"login_required": true/"login_required": false/' ~/packstation/config.json
+
+(or edit `~/packstation/config.json` by hand; a missing key also means off). Leave `erp_url` at
+its default `http://127.0.0.1:1`: it is unreachable on purpose, the station works offline and the
+top bar only counts the cartons waiting to sync.
+
+Then seed the item the station should weigh. `--code` is required and must be the item code exactly
 as it is in ERPNext, so the cartons stay valid if the station is connected later:
 
     cd ~/packstation
@@ -92,7 +105,8 @@ The choice survives a restart and each switch is logged (journal line "Active it
 X to Y", and the `item_switches` table: time, old item, new item). Every carton keeps the item and
 settings it was opened with. A config refresh never changes the chosen item; if the item is
 removed or disabled in ERPNext, the station keeps it until the carton boundary, then falls back to
-the default and says so under the target line. Over the socket: `{"cmd": "select_item", "item": "<code>"}`.
+the default and says so under the target line. The notice stays until the first carton of the
+default item closes, or until the operator taps it ("tap to hide"). Over the socket: `{"cmd": "select_item", "item": "<code>"}`.
 
 After seeding, restart the service:
 
@@ -196,9 +210,16 @@ Simulated), the connection in use and the reason or the live reading, with three
 The choice is applied at once (no restart) and saved in `config.json` as `scale_kind` /
 `printer_kind` plus `scale_port` / `printer_path` or `printer_port` (written atomically, mode
 kept). A saved kind wins over the installer's `--simulate` flags; delete the `*_kind` keys to go
-back to the flags. Refused: a scale of another kind while a carton is open, any printer change
-while a label prints, and a change between a real and a simulated printer while labels are
-unprinted. Ports must look like a serial, USB printer or Bluetooth device; anything else is
+back to the flags. Simulated is offered only on a station started with `--simulate` (or
+`--simulate-scale` / `--simulate-printer` for that device); on a real station the button shows
+"Simulated - off" and the service refuses it whatever asks, because a simulated printer reports
+every label as printed. A saved `simulated` kind on a station started without that flag is
+ignored with a log line ("Ignoring the saved simulated printer") and the configured real device
+is used. With operator login on, changing a device needs a supervisor (the logged-in supervisor,
+or a supervisor's PIN or badge on the prompt); Reconnect of the same device does not. Every
+change is journalled (`device_change` in `operator_events`: who, old and new kind and port).
+Refused: a scale of another kind while a carton is open, any printer change while a label prints,
+and a change between a real and a simulated printer while labels are unprinted. Ports must look like a serial, USB printer or Bluetooth device; anything else is
 refused. Over the socket: `{"cmd": "devices"}`, `{"cmd": "scan_devices"}`,
 `{"cmd": "test_device", "device": "scale"}`,
 `{"cmd": "set_device", "device": "printer", "kind": "usb", "port": "/dev/usb/lp0"}`.
@@ -234,6 +255,14 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
   shown then) and confirm twice: the carton counts as printed, the supervisor reason and time are
   stored in the database (`label_skipped_reason`, `label_skipped_at`), and packing resumes. The
   carton must then be labelled by hand.
+- ERPNext learns each label outcome: the Carton's Label Status (Pending, Printed, Skipped), Label
+  Printed At, Label Skipped By and Label Skip Reason. A label done before the carton syncs travels
+  with it; otherwise the station sends it once afterwards (`update_label`, retried like a carton
+  while ERPNext is unreachable). An ERPNext app older than this keeps every label Pending; the
+  station logs that once and keeps the outcomes until the app is upgraded. The guest
+  `lookup_carton` does not show who skipped a label or why.
+- "Void carton" is journalled (`void` in `operator_events`: operator, carton code, pack count and
+  reason); the voided carton is never synced.
 - "Station not responding" over the whole screen means no state arrived from the service for
   3 s; the buttons are off until it recovers. Check `journalctl --user -u packstation.service`.
 - Changing between a real and a simulated printer is refused while any closed carton is still
