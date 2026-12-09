@@ -669,3 +669,72 @@ def test_device_flow_over_the_socket_with_the_real_builders(tmp_path):
                        "simulated": True}
     assert rig.saved()["scale_kind"] == "simulated"
     assert rig.saved()["scale_port"] == "/dev/ttyUSB7"
+
+
+# --- telemetry for the ERP (Task 5) -------------------------------------------------------------
+
+
+def test_the_telemetry_reports_backlog_device_states_and_version(tmp_path):
+    from importlib.metadata import version
+
+    rig = DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB3"))
+    rig.service.tick()
+    rig.store.count_unsynced = lambda: 4
+
+    assert rig.service.telemetry() == {
+        "sync_pending": 4,
+        "scale_state": "not_found",
+        "printer_state": "simulated",
+        "software_version": version("packstation"),
+    }
+
+
+def test_the_telemetry_holds_no_port_reason_or_operator(tmp_path):
+    rig = DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB3"))
+    rig.service.tick()
+
+    text = json.dumps(rig.service.telemetry())
+
+    assert "/dev/" not in text
+    assert "Nothing connected" not in text
+    assert set(rig.service.telemetry()) == {
+        "sync_pending",
+        "scale_state",
+        "printer_state",
+        "software_version",
+    }
+
+
+def test_before_the_first_poll_the_telemetry_has_no_device_states(tmp_path):
+    rig = DeviceRig(tmp_path)
+    service = rig.new_service()
+
+    telemetry = service.telemetry()
+
+    assert "scale_state" not in telemetry and "printer_state" not in telemetry
+    assert telemetry["sync_pending"] == 0
+
+
+def test_the_telemetry_never_waits_for_the_service_lock(tmp_path):
+    rig = DeviceRig(tmp_path)
+    rig.service.tick()
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with rig.service._lock:
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(5)
+    try:
+        result = {}
+        reader = threading.Thread(target=lambda: result.update(rig.service.telemetry()))
+        reader.start()
+        reader.join(1)
+        assert not reader.is_alive()
+        assert result["printer_state"] == "simulated"
+    finally:
+        release.set()
+        holder.join()

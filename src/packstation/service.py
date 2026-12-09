@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 
 from packstation.config import StationConfig
 from packstation.devices import (
@@ -79,6 +80,17 @@ LABEL_NOT_SENT = "The label could not be sent"
 LABEL_NOT_RECORDED = "The label print could not be recorded"
 PRINT_DEADLINE_S = 15.0  # a printer without its own write deadline
 CounterFactory = Callable[[float, float, int], PackCounter]
+
+
+def installed_version() -> str | None:
+    """The version of the installed packstation package, if it is installed."""
+    try:
+        return version("packstation")
+    except PackageNotFoundError:
+        return None
+
+
+SOFTWARE_VERSION = installed_version()
 
 
 def default_counter_factory(
@@ -696,6 +708,24 @@ class StationService:
         if carton is None or carton.operator_id is None:
             return None
         return {"id": carton.operator_id, "name": carton.operator_name or carton.operator_id}
+
+    # --- telemetry -----------------------------------------------------------------------------
+
+    def telemetry(self) -> dict:
+        """The sync backlog, device states and software version, for the ERP's Station Health.
+
+        Read from the last polled state without the service lock, so the sync thread never
+        waits for weighing. Only the state words of the Devices screen leave the station: no
+        port, reason or operator. A state not polled yet is left out.
+        """
+        state = self._last_state
+        telemetry = {"sync_pending": self._store.count_unsynced()}
+        for entry in state.devices if state else []:
+            if entry.get("device") in (SCALE, PRINTER) and entry.get("state"):
+                telemetry[f"{entry['device']}_state"] = entry["state"]
+        if SOFTWARE_VERSION:
+            telemetry["software_version"] = SOFTWARE_VERSION
+        return telemetry
 
     # --- devices -------------------------------------------------------------------------------
 

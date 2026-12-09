@@ -233,7 +233,8 @@ def main(arguments: list[str] | None = None) -> None:
     scale_choice, printer_choice = resolve_devices(devices, simulate_scale, simulate_printer)
     store = CartonStore(config.db_path, station_code=config.station_code)
     ensure_printer_mode(store, printer_choice.is_simulated)
-    worker = SyncWorker(store, config)
+    # The service is built below; the worker reads its telemetry only once it runs.
+    worker = SyncWorker(store, config, telemetry=lambda: service.telemetry())
 
     def make_scale(choice: DeviceChoice) -> Scale:
         return build_scale_for(

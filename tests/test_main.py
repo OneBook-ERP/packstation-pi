@@ -195,3 +195,32 @@ def test_an_unknown_protocol_stops_the_service_with_a_clear_message(tmp_path):
 
     with pytest.raises(SystemExit, match="scale_protocol"):
         entry.main(["--config", str(path), "--simulate"])
+
+
+# --- telemetry (Task 5) ---------------------------------------------------------------------------
+
+
+def test_main_gives_the_sync_worker_the_service_telemetry(tmp_path, monkeypatch):
+    path = write_config(tmp_path)
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    real_worker = entry.SyncWorker
+
+    def capture_worker(*arguments, **options):
+        captured.update(options)
+        return real_worker(*arguments, **options)
+
+    def stop(*arguments, **options):
+        raise Stop
+
+    monkeypatch.setattr(entry, "SyncWorker", capture_worker)
+    monkeypatch.setattr(entry, "IpcServer", stop)
+    with pytest.raises(Stop):
+        entry.main(["--config", str(path), "--simulate"])
+
+    telemetry = captured["telemetry"]()
+    assert set(telemetry) >= {"sync_pending", "software_version"}
+    assert telemetry["sync_pending"] == 0

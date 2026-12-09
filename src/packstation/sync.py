@@ -25,6 +25,9 @@ TRANSIENT_STATUSES = (404, 408, 425, 429)
 SYNCED, STOP, QUARANTINED, MISSING = "synced", "stop", "quarantined", "missing"
 METHOD_PATH = "/api/method/ob_packstation.api."
 DESCRIPTION_LIMIT = 300
+# Telemetry sent with each config pull for the ERP's Station Health; nothing else leaves.
+TELEMETRY_TEXT_FIELDS = ("scale_state", "printer_state", "software_version")
+TELEMETRY_TEXT_LIMIT = 64
 CREDENTIAL_PATTERN = re.compile(
     r"(?i)(?:authorization\s*[:=]\s*)?token\s+\S+|authorization\s*[:=]\s*\S+"
 )
@@ -54,6 +57,7 @@ class SyncWorker:
         session: requests.Session | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], object] | None = None,
+        telemetry: Callable[[], dict] | None = None,
     ):
         self._store = store
         self._config = config
@@ -68,6 +72,7 @@ class SyncWorker:
         self.last_attempt_succeeded: bool | None = None
         self._label_taken: str | None = None
         self._label_endpoint_missing = False
+        self._telemetry = telemetry
 
     def push_pending(self) -> int:
         """Send unsynced cartons oldest first, then later reprints; stop at a transient failure."""
@@ -188,7 +193,7 @@ class SyncWorker:
     def _pull_config(self) -> ItemConfig | None:
         """The item config, then (when the ERP answered at all) the operator list."""
         try:
-            reply = self._request("get", "get_station_config", None)
+            reply = self._request("get", "get_station_config", None, self._telemetry_query())
         except requests.RequestException as error:
             LOGGER.warning("Config pull failed: %s", self._describe(error))
             self.config_retry_delay_s = next_delay(self.config_retry_delay_s)
@@ -213,6 +218,20 @@ class SyncWorker:
         self._store.save_item_list([vars(item) for item in items])
         self._store.mark_config_pulled()
         return item_config
+
+    def _telemetry_query(self) -> dict:
+        """The station's telemetry as query values of the config pull; none when it fails.
+
+        An ERP app older than telemetry ignores the values (Frappe passes a whitelisted method
+        only the arguments it names), so the pull works against either app.
+        """
+        if self._telemetry is None:
+            return {}
+        try:
+            return telemetry_query(self._telemetry())
+        except Exception as error:  # noqa: BLE001 - telemetry must never stop the pull
+            LOGGER.warning("Telemetry not sent: %s", type(error).__name__)
+            return {}
 
     def _pull_operators(self) -> None:
         """Cache the operators allowed at this station; any failure keeps the cached list.
@@ -300,14 +319,33 @@ class SyncWorker:
     def _describe(self, error: Exception) -> str:
         return describe(error, (self._config.api_key, self._config.api_secret))
 
-    def _request(self, verb: str, method: str, body: dict | None):
+    def _request(self, verb: str, method: str, body: dict | None, query: dict | None = None):
         send = getattr(self._session, verb)
         return send(
             self._config.erp_url.rstrip("/") + METHOD_PATH + method,
             headers={"Authorization": f"token {self._config.api_key}:{self._config.api_secret}"},
             timeout=REQUEST_TIMEOUT_S,
             **({"json": body} if body is not None else {}),
+            **({"params": query} if query else {}),
         )
+
+
+def telemetry_query(values: dict) -> dict:
+    """Only the known telemetry: a whole backlog from 0, and texts cut to their cap.
+
+    Anything else (another key, a wrong type, an empty text) is left out.
+    """
+    if not isinstance(values, dict):
+        return {}
+    query = {}
+    pending = values.get("sync_pending")
+    if isinstance(pending, int) and not isinstance(pending, bool) and pending >= 0:
+        query["sync_pending"] = pending
+    for key in TELEMETRY_TEXT_FIELDS:
+        text = values.get(key)
+        if isinstance(text, str) and text.strip():
+            query[key] = text.strip()[:TELEMETRY_TEXT_LIMIT]
+    return query
 
 
 def parse_station_config(reply) -> tuple[ItemConfig, list[ItemConfig]]:

@@ -1005,3 +1005,107 @@ def test_labels_pending_across_a_restart_are_sent_by_the_next_worker(erp, store,
 
     assert len(erp.label_requests()) == 1
     assert reopened.labels_to_sync() == []
+
+
+# --- telemetry on the config pull (Task 5) ------------------------------------------------------
+
+
+def config_queries(erp):
+    """The query of every config pull the fake ERP saw."""
+    from urllib.parse import parse_qs, urlsplit
+
+    return [
+        parse_qs(urlsplit(path).query)
+        for path, _, _ in erp.requests
+        if urlsplit(path).path.endswith("get_station_config")
+    ]
+
+
+TELEMETRY = {
+    "sync_pending": 3,
+    "scale_state": "connected",
+    "printer_state": "not_found",
+    "software_version": "0.1.0",
+}
+
+
+def test_the_config_pull_carries_the_station_telemetry(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url), telemetry=lambda: dict(TELEMETRY))
+
+    assert worker.pull_config().item == "RICE-1KG"
+
+    assert config_queries(erp) == [
+        {
+            "sync_pending": ["3"],
+            "scale_state": ["connected"],
+            "printer_state": ["not_found"],
+            "software_version": ["0.1.0"],
+        }
+    ]
+
+
+def test_telemetry_adds_no_request(erp, store, tmp_path):
+    erp.operators_message = {"operators": [], "hashing": {}}
+    worker = SyncWorker(store, make_config(tmp_path, erp.url), telemetry=lambda: dict(TELEMETRY))
+
+    worker.pull_config()
+
+    paths = [path.split("?")[0].rsplit(".", 1)[-1] for path, _, _ in erp.requests]
+    assert paths == ["get_station_config", "get_station_operators"]
+    assert erp.requests[1][2] == {}
+
+
+def test_an_old_erp_app_that_ignores_the_telemetry_still_gives_the_config(erp, store, tmp_path):
+    # The fake ERP, like an app without telemetry, ignores the extra query values.
+    worker = SyncWorker(store, make_config(tmp_path, erp.url), telemetry=lambda: dict(TELEMETRY))
+
+    assert worker.pull_config_now() is True
+    assert store.get_item_config()["item"] == "RICE-1KG"
+    assert worker.last_attempt_succeeded is True
+
+
+def test_without_a_telemetry_source_the_pull_sends_no_query(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    worker.pull_config()
+
+    assert erp.requests[0][0] == "/api/method/ob_packstation.api.get_station_config"
+
+
+def test_a_failing_telemetry_source_never_stops_the_pull(erp, store, tmp_path, caplog):
+    def broken():
+        raise RuntimeError("token key:secret leaked")
+
+    worker = SyncWorker(store, make_config(tmp_path, erp.url), telemetry=broken)
+
+    assert worker.pull_config().item == "RICE-1KG"
+    assert config_queries(erp) == [{}]
+    assert "secret" not in caplog.text
+
+
+def test_only_known_well_formed_telemetry_is_sent(erp, store, tmp_path):
+    values = {
+        "sync_pending": True,
+        "scale_state": "x" * 500,
+        "printer_state": None,
+        "software_version": 1.5,
+        "port": "/dev/ttyUSB0",
+        "operator": "Asha",
+    }
+    worker = SyncWorker(store, make_config(tmp_path, erp.url), telemetry=lambda: values)
+
+    worker.pull_config()
+
+    assert config_queries(erp) == [{"scale_state": ["x" * 64]}]
+
+
+def test_a_negative_or_fractional_backlog_is_not_sent(erp, store, tmp_path):
+    for count in (-1, 2.5, "3"):
+        erp.requests.clear()
+        worker = SyncWorker(
+            store,
+            make_config(tmp_path, erp.url),
+            telemetry=lambda count=count: {"sync_pending": count},
+        )
+        worker.pull_config()
+        assert config_queries(erp) == [{}], count
