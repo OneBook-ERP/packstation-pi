@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import logging
 import os
@@ -110,12 +111,16 @@ BUSY_RETRIES = 2
 RELEASE_TIMEOUT_SECONDS = 5.0
 STATUS_WAIT_SECONDS = 2.0
 NOT_FOUND_ERRNOS = frozenset({errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ETIMEDOUT,
-                              errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET})
+                              errno.ENOENT, errno.ECONNRESET})
 # TSPL status byte (ESC ! ?): bits that stop a label. 0x08 (no ribbon) is ignored on purpose:
 # a direct thermal printer has none; 0x20 means printing, which is fine.
+# 0x40 is not in the base TSPL table (model specific), hence the guess.
 STATUS_FAULTS = ((0x01, "head open"), (0x02, "paper jam"), (0x04, "out of paper"),
-                 (0x10, "paused - press the feed button"), (0x40, "cover open"),
+                 (0x10, "paused"), (0x40, "printer error 0x40 (cover open?)"),
                  (0x80, "printer error"))
+STATUS_HINTS = ((0x01, "close the print head"),
+                (0x06, "reseat the roll, press feed or calibrate (check label_row_gap_mm)"),
+                (0x10, "press the feed button"), (0xC0, "switch the printer off and on"))
 
 
 def release_bluetooth_link(address: str, timeout: float) -> None:
@@ -127,6 +132,13 @@ def release_bluetooth_link(address: str, timeout: float) -> None:
 
 def status_faults(status: int) -> list[str]:
     return [reason for bit, reason in STATUS_FAULTS if status & bit]
+
+
+def status_message(status: int) -> str:
+    """'Printer reports: paper jam, out of paper (status 06) - reseat the roll, ..., then Retry'."""
+    hints = [hint for bits, hint in STATUS_HINTS if status & bits]
+    return (f"Printer reports: {', '.join(status_faults(status))} (status {status:02x})"
+            f" - {'; '.join(hints)}, then Retry")
 
 
 class BluetoothPrinter:
@@ -182,6 +194,12 @@ class BluetoothPrinter:
                         f"Bluetooth link to the printer {self.address} stays busy ({error})."
                         " Run: bluetoothctl power off; bluetoothctl power on"
                     ) from error
+                if error.errno == errno.ECONNREFUSED:
+                    raise PrinterError(
+                        f"Bluetooth printer {self.address} refused the connection on channel"
+                        f" {self.channel} ({error}) - check printer_channel, and that this is"
+                        " the classic address, not the '-LE' one"
+                    ) from error
                 if isinstance(error, TimeoutError) or error.errno in NOT_FOUND_ERRNOS:
                     raise PrinterError(
                         f"Bluetooth printer {self.address} not found - is it switched on and"
@@ -195,23 +213,44 @@ class BluetoothPrinter:
         with self._socket_factory() as connection:
             connection.settimeout(self._left(deadline, self.timeout_seconds))
             connection.connect((self.address, self.channel))
+            answered = True
             if self.status_query is not None:
-                self._check_status(connection, deadline)
+                status = self._query_status(connection, deadline)
+                if status == b"":
+                    raise OSError(errno.ECONNRESET, "the printer closed the connection")
+                answered = status is not None
+                if status and status_faults(status[0]):
+                    raise PrinterError(status_message(status[0]))
             connection.settimeout(self._left(deadline, self.timeout_seconds))
             connection.sendall(data)
             if self.status_query is not None:
-                self._check_status(connection, deadline)
+                if not answered:
+                    self._drain(connection)  # a late answer to the first query
+                status = self._query_status(connection, deadline)
+                if not status:
+                    LOGGER.warning("Bluetooth printer %s: no status after the label (%s);"
+                                   " counted as sent", self.address,
+                                   "closed" if status == b"" else "no answer")
+                elif status_faults(status[0]):
+                    raise PrinterError(
+                        f"{status_message(status[0])}. The row may have printed partly: check"
+                        " the labels before Retry, or skip the label"
+                    )
 
-    def _check_status(self, connection: socket.socket, deadline: float) -> None:
+    def _query_status(self, connection: socket.socket, deadline: float) -> bytes | None:
+        """The status byte, b"" if the printer closed the connection, None if no answer."""
         connection.sendall(self.status_query)
         connection.settimeout(self._left(deadline, STATUS_WAIT_SECONDS))
         try:
-            answer = connection.recv(1)
+            return connection.recv(1)
         except TimeoutError:
-            return  # some firmware does not answer; the label is sent all the same
-        faults = status_faults(answer[0]) if answer else []
-        if faults:
-            raise PrinterError(f"Printer reports: {', '.join(faults)}")
+            return None  # some firmware does not answer; the label is sent all the same
+
+    def _drain(self, connection: socket.socket) -> None:
+        connection.settimeout(0.05)
+        with contextlib.suppress(TimeoutError):
+            while connection.recv(64):
+                pass
 
     def _left(self, deadline: float, limit: float) -> float:
         return max(0.05, min(limit, deadline - self._clock()))

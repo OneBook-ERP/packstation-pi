@@ -37,7 +37,7 @@ def render_tspl(content: LabelContent, size: LabelSize = DEFAULT_LABEL_SIZE) -> 
         f"GAP {size.row_gap_mm:g} mm,0 mm",
         f"DENSITY {size.density}",
         f"SPEED {size.speed}",
-        "DIRECTION 0",
+        f"DIRECTION {size.direction}",
         "CLS",
     ]
     for offset in size.column_offsets_dots:

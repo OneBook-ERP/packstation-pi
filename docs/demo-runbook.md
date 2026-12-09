@@ -327,7 +327,8 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 ## Printer and labels
 
 - The label size is `label_width_mm` x `label_height_mm` in `config.json` (default 100 x 75 mm,
-  whole mm, width 25-120, height 20-300); set it to the media loaded in the printer and restart
+  whole mm, width 25-120, height 20-300, and the whole row at most `label_head_width_mm`,
+  default 104 mm); set it to the media loaded in the printer and restart
   the service. The layout scales to the size; on a short label the station line is left out
   first, then the closed time. Below 50 x 30 mm the compact layout is used (see the Helett
   section below). Several labels across the roll: see `label_columns` below.
@@ -381,31 +382,57 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 "label_language": "tspl",
 "label_width_mm": 35, "label_height_mm": 25, "label_columns": 3,
 "label_column_pitch_mm": 37, "label_margin_left_mm": 1, "label_row_gap_mm": 3,
-"label_density": 8, "label_speed": 4
+"label_density": 8, "label_speed": 4, "label_direction": 0, "label_head_width_mm": 104
 ```
+
+  **Head width conflict (open):** this row is 111 mm (1 + 37 + 37 + 35 + 1), and three 35 mm
+  labels alone are 105 mm, but `label_head_width_mm` defaults to 104 mm (832 dots, a typical
+  4-inch head). The station REFUSES to start with a row wider than the head, rather than let
+  the right side of the third label (quantity, weight, time) silently not print. The H30C Pro's
+  real printable width is NOT verified: read it from the printer manual, the seller's spec
+  sheet or the SELFTEST page, and set `label_head_width_mm` to it. If it really is 104 mm, a
+  3-across 35 mm roll cannot be printed whole on this printer: use 2 columns or a 2-across roll.
+  The Pi runs the code before this check (2e8be9e); do not upgrade it until this is settled.
 
   `label_columns` 1-4 (default 1: one label per print, as before), `label_column_pitch_mm`
   left edge to left edge (default label width + 2 mm), `label_margin_left_mm` from the roll's
   left edge to the first label (default 1 mm; with one column it is not used unless
   `label_row_width_mm` is set), `label_row_width_mm` the TSPL page width (default margins +
   columns: 1 + 37 + 37 + 35 + 1 = 111 mm; at most 120), `label_row_gap_mm` the gap between rows
-  (TSPL `GAP`, default 3 mm), `label_density` 0-15 (darkness, default 8), `label_speed` 1-6
-  inches per second (default 4). Pitch and margin were not measured on the roll: measure them
+  (TSPL `GAP`, default 3 mm; `0` means continuous media with no gaps; it must match the roll,
+  and the printer remembers it), `label_density` 0-15 (darkness, default 8), `label_speed` 1-6
+  inches per second (default 4), `label_direction` 0 or 1 (TSPL `DIRECTION`: 1 prints rotated
+  180 degrees relative to the feed; default 0), `label_head_width_mm` the printable width of the
+  print head (default 104 mm, unverified for this printer, see above; 25-120). Pitch and margin were not measured on the roll: measure them
   (calibration below) and adjust. Restart `packstation.service` after a change.
 - Compact layout (each 35 x 25 mm cell, 280 x 200 dots): QR code of the carton code top left
   (4-dot modules, 4-module quiet zone), the carton code under it (font 2, split on two lines at
   the hyphen when too long, never cut), beside the QR code the pieces, packs, PARTIAL, weight
   and closed time (local), the item name last. Nothing comes nearer than 1 mm to a label edge.
-  When space runs out the lines get smaller, then the item name goes first, then the time.
+  The code, the quantity, PARTIAL and the weight are never smaller than TSPL font 2 (12 x 20
+  dots, about 2.5 mm tall); only the pack count and the closed time may use font 1. When space
+  runs out the closed time moves under the code, the pack count shrinks, then the item name is
+  left out. Previews: `docs/img/label-35x25-3up.png` (full) and
+  `docs/img/label-35x25-3up-partial.png` (partial).
   Preview: `.venv/bin/python deploy/label_preview.py --out row.png` draws the row from the real
   TSPL program at 203 dpi (`docs/img/label-35x25-3up.png`).
 - Status: before each label the station asks `ESC ! ?`; head open, paper jam, out of paper,
-  paused, cover open or printer error stop the label with that reason (and the usual Retry /
-  Printer setup / supervisor skip). Asked again after the label, so every byte reached the
+  paused, printer error (and bit 0x40, possibly cover open) stop the label with that reason, the
+  raw status byte and what to do, e.g. "Printer reports: paper jam, out of paper (status 06) -
+  reseat the roll, press feed or calibrate (check label_row_gap_mm), then Retry" (and the usual
+  Retry / Printer setup / supervisor skip). A fault reported after the label says the row may
+  have printed partly: look at the labels before Retry, or skip. Asked again after the label, so every byte reached the
   printer before the connection closes. No answer is not an error (the label is sent).
   Seen on 2026-12-09 with the blank-printing roll: after a row fed, the printer answered `06`
   (paper jam + out of paper), so the next label was refused with that reason; usually the gap
-  sensor lost the row. Reseat the roll and calibrate (below), then Retry.
+  sensor lost the row. Other cause: a GAP that does not match the roll (wrong
+  `label_row_gap_mm`, or continuous media with a non-zero gap). Reseat the roll, check the gap,
+  calibrate (below), then Retry.
+- GAP change: before Task 13 every TSPL job sent `GAP 0,0` (continuous media); now it sends
+  `GAP <label_row_gap_mm> mm,0 mm` (default 3 mm) plus `DENSITY` and `SPEED`. On die-cut labels
+  that is right; a station on continuous paper must set `"label_row_gap_mm": 0`.
+- "refused the connection on channel N": the wrong `printer_channel` (1-30, Helett: 1) or the
+  '-LE' address.
 - Link: every label opens its own connection, so a printer switched off and on is found again
   by the next label (or Retry). "Device or resource busy" (BlueZ kept a link up) runs
   `bluetoothctl disconnect DC:1D:30:0E:A2:92` and tries again, twice; if it stays busy the error
@@ -421,8 +448,9 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
   `GAPDETECT\r\n` the same way as SELFTEST; it feeds a few rows and learns the row and gap
   length. Then print a test label from Devices -> Printer -> Test and check that each of the
   three labels sits inside its cell; shift with `label_margin_left_mm` / `label_column_pitch_mm`
-  (8 dots per mm). If the print is upside down relative to the roll, the layout still fits; ask
-  for `DIRECTION 1` to be made configurable.
+  (8 dots per mm). Check the THIRD label's right side explicitly: if it is cut off, the head is
+  narrower than `label_head_width_mm` says. If the print is upside down relative to the roll,
+  set `"label_direction": 1` (this moves x = 0 to the other edge, so re-check the margin).
 
 ### Close and print animation
 

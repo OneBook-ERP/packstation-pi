@@ -56,6 +56,11 @@ class DeviceOptions:
     label_language: str = "zpl"
     socket_path: str = DEFAULT_SOCKET_PATH
 
+    def __post_init__(self) -> None:
+        channel = self.printer_channel
+        if isinstance(channel, bool) or not isinstance(channel, int) or not 1 <= channel <= 30:
+            raise ValueError(f"printer_channel must be a whole number from 1 to 30, got {channel!r}")
+
     @classmethod
     def from_file(cls, path: Path) -> "DeviceOptions":
         """Read the optional device settings from the same configuration file."""
@@ -158,7 +163,9 @@ def build_scale(
 
 
 def build_printer(options: DeviceOptions, simulate: bool) -> PrinterTransport:
-    return build_printer_for(resolve_devices(options, True, simulate)[1])
+    return build_printer_for(
+        resolve_devices(options, True, simulate)[1], options.label_language, options.printer_channel
+    )
 
 
 def run_tick_loop(service: StationService, server: IpcServer, stop: threading.Event) -> None:
@@ -213,7 +220,10 @@ def main(arguments: list[str] | None = None) -> None:
         config = StationConfig.from_file(args.config)
     except ValueError as error:
         raise SystemExit(f"Invalid configuration: {error}") from error
-    devices = DeviceOptions.from_file(args.config)
+    try:
+        devices = DeviceOptions.from_file(args.config)
+    except ValueError as error:
+        raise SystemExit(f"Invalid configuration: {error}") from error
     if devices.scale_protocol is not None and devices.scale_protocol not in PROTOCOLS:
         raise SystemExit(
             f"Invalid configuration: scale_protocol {devices.scale_protocol!r} is not one of"

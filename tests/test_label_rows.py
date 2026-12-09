@@ -63,7 +63,7 @@ def test_the_helett_three_across_stock_is_configured_not_defaulted(tmp_path):
     config = StationConfig.from_file(write_config(
         tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3,
         label_column_pitch_mm=37, label_margin_left_mm=1, label_row_gap_mm=3, label_density=8,
-        label_speed=4,
+        label_speed=4, label_head_width_mm=112,
     ))
     size = config.label_size
     assert (size.width_dots, size.height_dots) == (CELL_W, CELL_H)
@@ -75,14 +75,15 @@ def test_the_helett_three_across_stock_is_configured_not_defaulted(tmp_path):
 
 def test_the_column_pitch_defaults_to_the_label_width_plus_two_mm(tmp_path):
     config = StationConfig.from_file(write_config(
-        tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3))
+        tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3, label_head_width_mm=112))
     assert config.label_size.pitch_mm == 37
     assert config.label_size.margin_left_mm == 1
 
 
 def test_a_row_width_can_be_set_by_hand(tmp_path):
     config = StationConfig.from_file(write_config(
-        tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3, label_row_width_mm=110))
+        tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3, label_row_width_mm=110,
+        label_head_width_mm=112))
     assert config.label_size.row_width_mm == 110
     assert config.label_size.row_width_dots == 880
 
@@ -409,3 +410,177 @@ def test_the_printer_channel_is_read_from_the_config(tmp_path):
                         label_language="tspl")
     options = entry.DeviceOptions.from_file(path)
     assert options.printer_channel == 1 and options.label_language == "tspl"
+
+
+# ---- fix round 1 ---------------------------------------------------------------------------
+
+FONT_2_HEIGHT = 20
+
+
+def cell_boxes(content):
+    return tspl_cells(render_tspl(content, HELETT_ROW), HELETT_ROW)[0]["texts"]
+
+
+@pytest.mark.parametrize("code", [CODE_14, CODE_24])
+@pytest.mark.parametrize("is_partial", [False, True])
+def test_code_quantity_and_weight_keep_font_2_or_larger(code, is_partial):
+    content = make_content(carton_code=code, is_partial=is_partial,
+                           pack_count=3 if is_partial else 10, total_weight_g=13500)
+    boxes = cell_boxes(content)
+    by_text = {box[4]: box for box in boxes}
+    quantity = "300 pcs" if is_partial else "1000 pcs"
+    for text in (quantity, "13.500 kg", *(["PARTIAL"] if is_partial else [])):
+        assert by_text[text][3] - by_text[text][1] >= FONT_2_HEIGHT, text
+    code_boxes = [box for box in boxes if len(box[4]) >= 4 and box[4] in code]
+    assert "".join(box[4] for box in sorted(code_boxes, key=lambda box: box[1])) == code
+    assert all(box[3] - box[1] >= FONT_2_HEIGHT for box in code_boxes)
+    assert "2026-12-09 14:32" in by_text, "the closed time still fits (font 1 is fine for it)"
+    assert any(text.startswith("Round") for text in by_text), "the item name still fits"
+    assert_cell_fits(boxes, tspl_cells(render_tspl(content, HELETT_ROW), HELETT_ROW)[0]["qr"][0],
+                     CELL_W, CELL_H)
+
+
+def test_the_head_width_defaults_to_a_4_inch_head_and_refuses_a_wider_row(tmp_path):
+    assert StationConfig.from_file(write_config(tmp_path)).label_head_width_mm == 104
+    with pytest.raises(ValueError, match=r"111 mm.*label_head_width_mm 104"):
+        StationConfig.from_file(write_config(
+            tmp_path, label_width_mm=35, label_height_mm=25, label_columns=3,
+            label_column_pitch_mm=37, label_margin_left_mm=1))
+
+
+@pytest.mark.parametrize("value", [0, 24, 121, "104", True, None])
+def test_the_head_width_is_validated(tmp_path, value):
+    with pytest.raises(ValueError, match="label_head_width_mm"):
+        StationConfig.from_file(write_config(tmp_path, label_head_width_mm=value))
+
+
+def test_the_print_direction_is_configurable(tmp_path):
+    assert StationConfig.from_file(write_config(tmp_path)).label_size.direction == 0
+    config = StationConfig.from_file(write_config(tmp_path, label_direction=1))
+    assert "DIRECTION 1" in tspl_lines(render_tspl(make_content(), config.label_size))
+    for value in (2, -1, "1", True):
+        with pytest.raises(ValueError, match="label_direction"):
+            StationConfig.from_file(write_config(tmp_path, label_direction=value))
+
+
+def test_a_fault_after_the_label_says_the_row_may_have_printed_partly():
+    sock = FakeSocket(replies=[b"\x00", b"\x04"])
+    printer = BluetoothPrinter(MAC, socket_factory=lambda: sock, status_query=b"\x1b!?")
+    with pytest.raises(PrinterError, match="may have printed partly"):
+        printer.send(b"LABEL")
+
+
+def test_a_fault_message_has_the_status_byte_and_what_to_do():
+    sock = FakeSocket(replies=[b"\x06"])
+    printer = BluetoothPrinter(MAC, socket_factory=lambda: sock, status_query=b"\x1b!?")
+    with pytest.raises(PrinterError) as raised:
+        printer.send(b"LABEL")
+    message = str(raised.value)
+    assert "paper jam, out of paper" in message and "status 06" in message
+    assert "reseat the roll" in message
+
+
+def test_bit_6_is_named_as_a_guess():
+    sock = FakeSocket(replies=[b"\x40"])
+    printer = BluetoothPrinter(MAC, socket_factory=lambda: sock, status_query=b"\x1b!?")
+    with pytest.raises(PrinterError, match=r"printer error 0x40 \(cover open\?\)"):
+        printer.send(b"LABEL")
+
+
+class LateSocket(FakeSocket):
+    """The first status answer arrives only after the first wait has given up."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending = []
+        self.queries = 0
+
+    def sendall(self, data):
+        super().sendall(data)
+        if data == b"\x1b!?":
+            self.queries += 1
+            if self.queries == 2:
+                self.pending.append(b"\x04")  # the answer to the second query: out of paper
+
+    def recv(self, _size):
+        if self.queries == 1 and not getattr(self, "late_sent", False):
+            self.late_sent = True
+            self.pending.append(b"\x00")  # the late answer to the first query
+            raise TimeoutError
+        if self.pending:
+            return self.pending.pop(0)
+        raise TimeoutError
+
+
+def test_a_late_status_byte_is_not_taken_as_the_answer_after_the_label():
+    sock = LateSocket()
+    printer = BluetoothPrinter(MAC, socket_factory=lambda: sock, status_query=b"\x1b!?")
+    with pytest.raises(PrinterError, match="out of paper"):
+        printer.send(b"LABEL")
+
+
+def test_a_connection_closed_after_the_label_counts_as_sent_with_a_warning(caplog):
+    sock = FakeSocket(replies=[b"\x00", b""])
+    printer = BluetoothPrinter(MAC, socket_factory=lambda: sock, status_query=b"\x1b!?")
+    printer.send(b"LABEL")
+    assert "no status after the label" in caplog.text
+
+
+def test_a_refused_connection_mentions_the_channel():
+    sock = FakeSocket(fail_connect=OSError(errno.ECONNREFUSED, "Connection refused"))
+    printer = BluetoothPrinter(MAC, channel=3, socket_factory=lambda: sock)
+    with pytest.raises(PrinterError, match="channel 3"):
+        printer.send(b"x")
+
+
+@pytest.mark.parametrize("value", [0, 31, "1", True, 1.0])
+def test_the_printer_channel_is_validated(tmp_path, value):
+    from packstation import __main__ as entry
+
+    with pytest.raises(ValueError, match="printer_channel"):
+        entry.DeviceOptions.from_file(write_config(tmp_path, printer_channel=value))
+
+
+def test_build_printer_honours_the_channel_and_the_status_query():
+    from packstation import __main__ as entry
+
+    options = entry.DeviceOptions(printer_kind="bluetooth", printer_port=MAC, printer_channel=4,
+                                  label_language="tspl")
+    printer = entry.build_printer(options, False)
+    assert printer.channel == 4 and printer.status_query == b"\x1b!?"
+
+
+def test_the_station_prints_a_row_of_three_as_one_job(tmp_path):
+    import sys
+    from dataclasses import replace
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from rig import FailingPrinter, Rig
+
+    rig = Rig(tmp_path, options=__import__("packstation.service", fromlist=["RuntimeOptions"])
+              .RuntimeOptions(label_language="tspl"))
+    rig.config = replace(rig.config, label_width_mm=35, label_height_mm=25, label_columns=3,
+                         label_head_width_mm=112)
+    rig.service = rig.build_service()
+    rig.weigh_packs(2)
+    carton = rig.service.close_partial()
+    assert len(rig.printer.sent) == 1
+    row = rig.printer.sent[0].decode("ascii")
+    assert row.count("QRCODE") == 3 and row.count("PRINT 1,1") == 1
+    assert row.count(f'"{carton.code}"') == 6
+
+    rig.service.reprint_last()
+    assert len(rig.printer.sent) == 2
+    assert rig.store.last_closed_carton().reprint_count == 1
+
+    failing = FailingPrinter()
+    failing.send = lambda _data: (_ for _ in ()).throw(
+        PrinterError("Printer reports: paper jam, out of paper (status 06)"))
+    rig.printer = rig.service._printer = failing
+    rig.weigh_packs(1)
+    rig.service.close_partial()
+    assert rig.service.tick().is_label_unprinted
+    reply = rig.service.handle_command({"cmd": "skip_label", "reason": "Printer out of paper"})
+    assert reply == {"ok": True}
+    assert not rig.service.tick().is_label_unprinted

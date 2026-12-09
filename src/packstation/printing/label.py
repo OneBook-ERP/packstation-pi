@@ -51,6 +51,7 @@ class LabelSize:
     row_gap_mm: float = DEFAULT_ROW_GAP_MM
     density: int = DEFAULT_DENSITY
     speed: int = DEFAULT_SPEED
+    direction: int = 0  # TSPL DIRECTION: 0 or 1 (printed upside down relative to the feed)
 
     @property
     def width_dots(self) -> int:
@@ -364,6 +365,7 @@ COMPACT_GAP = 4
 CODE_LINE_GAP = 2
 COMPACT_CODE_HEIGHT = 20  # the code in TSPL font 2 at most, so the item name still fits
 COMPACT_LINE_HEIGHTS = (24, 20, 20, 20, 20)  # quantity, packs, PARTIAL, weight, closed time
+COMPACT_NAME_HEIGHT = 20
 
 
 def layout_for(
@@ -408,9 +410,11 @@ def compact_layout(content: LabelContent, size: LabelSize, fonts: Sequence[Font]
 
     QR code of the carton code top left with its quiet zone; the carton code under it, whole
     (one line, or two in a smaller font); beside the QR code the quantity, pack count,
-    PARTIAL, weight and closed time; the item name last, cut to the width. When the lines do
-    not fit they are made smaller, then the lowest-priority ones are left out: the item name
-    first, then the closed time, then the weight. Nothing comes nearer than 1 mm to an edge.
+    PARTIAL, weight and closed time; the item name last, cut to the width. On 35 x 25 mm the
+    code, quantity, PARTIAL and weight stay at font 2 (20 dots) or larger: when the lines do
+    not fit, the closed time moves under the code and the pack count shrinks first, and the
+    item name is the first line left out. Only on smaller labels does everything shrink and
+    lines drop from the end. Nothing comes nearer than 1 mm to an edge.
     """
     width, height = size.width_dots, size.height_dots
     margin = COMPACT_MARGIN
@@ -444,25 +448,72 @@ def compact_layout(content: LabelContent, size: LabelSize, fonts: Sequence[Font]
 
     column_x = qr.x + qr.size + quiet
     column_width = width - margin - column_x
+    column_bottom = code_top - COMPACT_GAP
     smallest = min(fonts, key=font_height)
     closed = f"{content.closed_at:%Y-%m-%d %H:%M}"
     times = [closed] if len(closed) * smallest.char_width <= column_width else [
         f"{content.closed_at:%Y-%m-%d}", f"{content.closed_at:%H:%M}"]
     packs = f"{content.pack_count} pack{'' if content.pack_count == 1 else 's'}"
-    entries = [f"{content.quantity} pcs", packs]
-    entries += ["PARTIAL"] if content.is_partial else []
-    entries += [format_weight(content.total_weight_g), *times]
-    column = fit_column(entries, fonts, column_x, column_width, margin, code_top - COMPACT_GAP)
+    # (text, preferred height, smallest height allowed before anything is dropped)
+    figures = [[f"{content.quantity} pcs", 24, 20], [packs, 20, 12]]
+    figures += [["PARTIAL", 20, 20]] if content.is_partial else []
+    figures += [[format_weight(content.total_weight_g), 20, 20]]
+    time_lines = [[text, 12, 12] for text in times]
+    bottom_lines: list[list] = []
+    column = None
+    # First use the room under the code: the closed time moves there when it and the item name
+    # both fit. Then shrink in priority order: the pack count to font 1, then the quantity to
+    # font 2; last the closed time moves under the code anyway (the item name may then go).
+    room = height - margin - (code_bottom + COMPACT_GAP)
+    time_room = len(time_lines) * (smallest.height + COMPACT_GAP) + smallest.height
+    steps = ("move", 1, 0) if room >= time_room else (1, 0, "move")
+    for shrink in (None, *steps):
+        if shrink == "move" and time_lines:
+            bottom_lines, time_lines = time_lines, []
+        elif shrink is not None:
+            figures[shrink][1] = figures[shrink][2]
+        column = stack_lines(figures + time_lines, fonts, column_x, column_width, margin,
+                             column_bottom)
+        if column is not None:
+            break
+    dropped = column is None
+    if dropped:  # a label smaller than 35 x 25 mm: everything smaller, then drop the last lines
+        column = fit_column([line[0] for line in figures], fonts, column_x, column_width, margin,
+                            column_bottom)
+        bottom_lines = time_lines + bottom_lines
     texts.extend(column)
 
-    name = sanitize_text(content.item_name).strip()
-    name_top = code_bottom + COMPACT_GAP
-    if name and len(column) == len(entries):  # the name goes before anything beside the QR
-        font = largest_font(fonts, min(COMPACT_LINE_HEIGHTS[1], height - margin - name_top),
-                            name, code_width)
-        if name_top + font.height <= height - margin:
-            texts.append(TextField(margin, name_top, font, cut_to_width(name, code_width, font)))
+    y = code_bottom + COMPACT_GAP
+    for text, preferred, _smallest in bottom_lines:
+        font = largest_font(fonts, preferred, text, code_width)
+        if y + font.height > height - margin:
+            break
+        texts.append(TextField(margin, y, font, cut_to_width(text, code_width, font)))
+        y += font.height + COMPACT_GAP
+    else:
+        name = sanitize_text(content.item_name).strip()
+        if name and not dropped:  # the item name is the first thing left out
+            for cap in (COMPACT_NAME_HEIGHT, smallest.height):
+                font = largest_font(fonts, min(cap, height - margin - y), name, code_width)
+                if y + font.height <= height - margin:
+                    texts.append(TextField(margin, y, font, cut_to_width(name, code_width, font)))
+                    break
     return LabelLayout(width, height, texts, qr)
+
+
+def stack_lines(
+    lines: list[list], fonts: Sequence[Font], x: int, width: int, top: int, bottom: int
+) -> list[TextField] | None:
+    """The lines stacked from top, each in the largest font up to its height that fits the
+    width; None when they do not fit above bottom or a line would fall below its smallest."""
+    placed, y = [], top
+    for text, preferred, smallest in lines:
+        font = largest_font(fonts, preferred, text, width)
+        if font.height < smallest or len(text) * font.char_width > width:
+            return None
+        placed.append(TextField(x, y, font, text))
+        y += font.height + COMPACT_GAP
+    return placed if y - COMPACT_GAP <= bottom else None
 
 
 def fit_column(

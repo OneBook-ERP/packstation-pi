@@ -22,6 +22,10 @@ LABEL_WIDTH_RANGE_MM = (25, 120)
 LABEL_HEIGHT_RANGE_MM = (20, 300)
 LABEL_COLUMNS_RANGE = (1, 4)
 LABEL_ROW_WIDTH_MAX_MM = 120  # the printer page: no 4-inch printer takes more
+# Printable width of the print head. 104 mm (832 dots) is a typical 4-inch head; the Helett
+# H30C Pro's real width is NOT verified - confirm it from the manual or the SELFTEST page.
+DEFAULT_LABEL_HEAD_WIDTH_MM = 104
+LABEL_HEAD_WIDTH_RANGE_MM = (25, 120)
 LABEL_MARGIN_RANGE_MM = (0, 10)
 LABEL_ROW_GAP_RANGE_MM = (0, 10)
 LABEL_DENSITY_RANGE = (0, 15)  # TSPL DENSITY: darkness
@@ -51,6 +55,8 @@ class StationConfig:
     label_row_gap_mm: float = DEFAULT_ROW_GAP_MM
     label_density: int = DEFAULT_DENSITY
     label_speed: int = DEFAULT_SPEED
+    label_direction: int = 0  # TSPL DIRECTION 0 or 1
+    label_head_width_mm: float = DEFAULT_LABEL_HEAD_WIDTH_MM
     reduce_motion: bool = False
     # Operator login. A config without the key keeps the earlier unlocked flow, so an upgraded
     # station never stops the line; new installs get "login_required": true from
@@ -72,6 +78,7 @@ class StationConfig:
             row_gap_mm=self.label_row_gap_mm,
             density=self.label_density,
             speed=self.label_speed,
+            direction=self.label_direction,
         )
 
     def _check_label_row(self) -> None:
@@ -79,6 +86,7 @@ class StationConfig:
             ("label_columns", LABEL_COLUMNS_RANGE),
             ("label_density", LABEL_DENSITY_RANGE),
             ("label_speed", LABEL_SPEED_RANGE),
+            ("label_direction", (0, 1)),
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -88,6 +96,7 @@ class StationConfig:
             ("label_row_gap_mm", LABEL_ROW_GAP_RANGE_MM),
             ("label_column_pitch_mm", (1, LABEL_ROW_WIDTH_MAX_MM)),
             ("label_row_width_mm", (1, LABEL_ROW_WIDTH_MAX_MM)),
+            ("label_head_width_mm", LABEL_HEAD_WIDTH_RANGE_MM),
         ):
             value = getattr(self, name)
             if value is None and name in ("label_column_pitch_mm", "label_row_width_mm"):
@@ -104,6 +113,16 @@ class StationConfig:
             raise ValueError(
                 f"label_row_width_mm {size.row_width_mm:g} must hold the {size.columns} column(s)"
                 f" ({size.cells_width_mm:g} mm) and be at most {LABEL_ROW_WIDTH_MAX_MM} mm"
+            )
+        if size.row_width_mm > self.label_head_width_mm:
+            raise ValueError(
+                f"the label row is {size.row_width_mm:g} mm wide ({size.columns} x"
+                f" {size.width_mm} mm labels, pitch {size.pitch_mm:g} mm, margin"
+                f" {size.margin_left_mm:g} mm) but the print head is label_head_width_mm"
+                f" {self.label_head_width_mm:g} mm: the right side would not print. Set"
+                " label_head_width_mm to the printer's real printable width (manual or SELFTEST"
+                " page), or narrow the row (label_row_width_mm, label_column_pitch_mm,"
+                " label_margin_left_mm, label_columns)"
             )
 
     def __post_init__(self) -> None:
@@ -159,6 +178,8 @@ class StationConfig:
             label_row_gap_mm=values.get("label_row_gap_mm", DEFAULT_ROW_GAP_MM),
             label_density=values.get("label_density", DEFAULT_DENSITY),
             label_speed=values.get("label_speed", DEFAULT_SPEED),
+            label_direction=values.get("label_direction", 0),
+            label_head_width_mm=values.get("label_head_width_mm", DEFAULT_LABEL_HEAD_WIDTH_MM),
             reduce_motion=values.get("reduce_motion", False),
             login_required=values.get("login_required", False),
             auto_lock_minutes=values.get("auto_lock_minutes", DEFAULT_AUTO_LOCK_MINUTES),
