@@ -996,3 +996,20 @@ def test_the_socket_and_its_directory_are_private(rig, tmp_path):
         import shutil
 
         shutil.rmtree(directory)
+
+
+@pytest.mark.parametrize("tolerance", [0, 1000, 1500])
+def test_cached_settings_with_an_unusable_tolerance_are_refused_with_a_clear_message(
+    tmp_path, caplog, tolerance
+):
+    rig = Rig(tmp_path, with_config=False)
+    rig.store.save_item_config({**ITEM_CONFIG, "tolerance_g": tolerance})
+    rig.service = rig.build_service()
+
+    state = rig.weigh_pack(1000)
+
+    assert state.pack_count == 0
+    assert rig.store.current_open_carton() is None
+    assert "tolerance" in state.message.lower()
+    assert "ERPNext" in state.message
+    assert "tolerance_grams" in caplog.text

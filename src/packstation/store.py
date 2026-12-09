@@ -108,6 +108,9 @@ ADDED_COLUMNS = {
         ("operator_name", "TEXT"),
         ("closed_by_id", "TEXT"),
         ("label_skipped_by", "TEXT"),
+        # The label outcome the ERP acknowledged (Printed / Skipped), or "rejected <status>";
+        # NULL while the ERP has not heard it.
+        ("label_synced", "TEXT"),
     ),
     "reprints": (("operator_id", "TEXT"),),
     "item_switches": (("operator_id", "TEXT"),),
@@ -349,13 +352,33 @@ class CartonStore:
             sql = "SELECT COUNT(*) FROM cartons WHERE sync_failed_status IS NOT NULL"
             return self._connection.execute(sql).fetchone()[0]
 
-    def mark_synced(self, code: str, reprint_count: int | None = None) -> None:
-        """The ERP has the carton; reprint_count is the count its payload carried."""
+    def mark_synced(
+        self, code: str, reprint_count: int | None = None, label_synced: str | None = None
+    ) -> None:
+        """The ERP has the carton; reprint_count is the count its payload carried and
+        label_synced the label outcome the ERP took with it (None: it still needs sending)."""
         with self._lock, self._connection:
             self._connection.execute(
                 "UPDATE cartons SET synced = 1,"
-                " reprint_synced_count = COALESCE(?, reprint_synced_count) WHERE code = ?",
-                (reprint_count, code),
+                " reprint_synced_count = COALESCE(?, reprint_synced_count),"
+                " label_synced = COALESCE(?, label_synced) WHERE code = ?",
+                (reprint_count, label_synced, code),
+            )
+
+    def labels_to_sync(self) -> list[CartonRecord]:
+        """Synced cartons whose label was printed or skipped since, oldest first."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id FROM cartons WHERE status = 'closed' AND synced = 1"
+                " AND printed_at IS NOT NULL AND label_synced IS NULL ORDER BY id"
+            ).fetchall()
+            return [self._load(row["id"]) for row in rows]
+
+    def mark_label_synced(self, code: str, outcome: str) -> None:
+        """The ERP has the label outcome (or refused it for good: "rejected <status>")."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE cartons SET label_synced = ? WHERE code = ?", (outcome, code)
             )
 
     def reprints_to_sync(self) -> list[tuple[str, int]]:

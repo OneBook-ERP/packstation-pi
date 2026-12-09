@@ -42,7 +42,7 @@ from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.scale.simulated import SimulatedScale
 from packstation.store import CartonRecord, CartonStore, complete_item_config
-from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict
+from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict, settings_problem
 
 LOGGER = logging.getLogger(__name__)
 NO_CONFIGURATION_MESSAGE = "No station configuration yet"
@@ -227,6 +227,7 @@ class StationService:
         self._item_notice = store.get_item_notice()
         self._devices = devices or default_device_setup(scale, printer)
         self._allow_simulation = options.allow_simulation
+        self._logged_settings_problem: str | None = None
         self._printer_fault: str | None = None
         self._printer_ok: bool | None = None
         self._job_prefix = uuid.uuid4().hex[:8]
@@ -287,6 +288,9 @@ class StationService:
         if self._login.is_locked:
             # The weight is shown, but nothing is counted until someone logs in.
             return self._state(self._idle_verdict(), item_config, LOGIN_MESSAGE)
+        problem = self._settings_problem(item_config)
+        if problem is not None:
+            return self._state(self._idle_verdict(), item_config, problem)
         counter = self._counter_for(item_config)
         if counter is None:
             return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
@@ -294,6 +298,24 @@ class StationService:
         if verdict.state == State.ACCEPTED:
             self._record_pack(verdict.accepted_weight_g, item_config)
         return self._state(verdict, item_config)
+
+    def _settings_problem(self, item_config: dict | None) -> str | None:
+        """Refuse to weigh against a tolerance ERPNext would not accept (0, or not below the
+        target), e.g. one cached by an older station; logged once per setting."""
+        values = self._carton_values(self._open) if self._open else self._config_values(item_config)
+        if values is None:
+            return None
+        target_g, tolerance_g, _packs = values
+        problem = settings_problem(target_g, tolerance_g)
+        if problem is None:
+            return None
+        if problem != self._logged_settings_problem:
+            LOGGER.error("Refusing the item settings: %s", problem)
+            self._logged_settings_problem = problem
+        return (
+            f"Tolerance {tolerance_g:g} g must be above 0 and below the target {target_g:g} g"
+            " - fix the item in ERPNext, then Refresh"
+        )
 
     def _begin_closed_screen(self) -> None:
         """Show the closed screen until the platform changes between empty and loaded."""

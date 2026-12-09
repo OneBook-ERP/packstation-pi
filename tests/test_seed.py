@@ -82,3 +82,13 @@ def test_seed_add_before_a_default_is_refused(tmp_path, capsys):
              "--tolerance", "15", "--packs", "12")
 
     assert "seed the default item first" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tolerance", ["0", "500", "600"])
+def test_seed_refuses_a_tolerance_not_above_zero_and_below_the_target(tmp_path, capsys, tolerance):
+    with pytest.raises(SystemExit):
+        seed(tmp_path, "--code", "RO-500", "--item", "Round", "--target", "500",
+             "--tolerance", tolerance, "--packs", "24")
+
+    assert "tolerance" in capsys.readouterr().err
+    assert CartonStore(tmp_path / "station.db").get_item_config() is None

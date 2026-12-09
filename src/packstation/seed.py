@@ -6,6 +6,7 @@ from pathlib import Path
 
 from packstation.config import StationConfig
 from packstation.store import CartonStore
+from packstation.weighing import settings_problem
 
 
 def seed_item_config(config: StationConfig, item_config: dict, add: bool = False) -> None:
@@ -13,6 +14,9 @@ def seed_item_config(config: StationConfig, item_config: dict, add: bool = False
 
     The default is listed first; other listed items are kept. Mirrors what a pull from the ERP caches.
     """
+    problem = settings_problem(item_config["target_g"], item_config["tolerance_g"])
+    if problem:
+        raise ValueError(problem)
     store = CartonStore(config.db_path, station_code=config.station_code)
     default = store.get_item_config()
     if add and default is None:

@@ -34,6 +34,9 @@ class FakeErp:
         self.reprint_counts = {}
         self.operators_status = 200
         self.operators_message = None  # None: an ERP app without get_station_operators (404)
+        self.old_app = False  # True: an ERP app without update_label (404) or label_status
+        self.label_status = 200
+        self.labels = {}
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -44,6 +47,20 @@ class FakeErp:
         code = body["carton_code"]
         self.reprint_counts[code] = max(self.reprint_counts.get(code, 0), body["reprint_count"])
         return 200, {"message": {"carton_code": code, "reprint_count": self.reprint_counts[code]}}
+
+    def label_reply(self, body):
+        if self.old_app:
+            return 404, {"exc": "no such method"}
+        if self.label_status != 200:
+            return self.label_status, {"exc": "nope"}
+        code = body["carton_code"]
+        stored = self.labels.setdefault(code, body)
+        if stored != body:
+            return 417, {"exc": "label already recorded"}
+        return 200, {"message": {"carton_code": code, "label_status": body["label_status"]}}
+
+    def label_requests(self):
+        return [request[2] for request in self.requests if request[0].endswith("update_label")]
 
     def reprint_requests(self):
         return [request[2] for request in self.requests if request[0].endswith("update_reprint")]
@@ -77,6 +94,8 @@ class FakeErp:
                     return self._reply(200, {"message": erp.operators_message})
                 if self.path.endswith("update_reprint"):
                     return self._reply(*erp.reprint_reply(body))
+                if self.path.endswith("update_label"):
+                    return self._reply(*erp.label_reply(body))
                 carton = body["carton"]
                 if carton["carton_code"] in erp.carton_replies:
                     return self._reply(*erp.carton_replies[carton["carton_code"]])
@@ -87,8 +106,12 @@ class FakeErp:
                     self.close_connection = True
                     self.connection.close()
                     return
-                self._reply(200, {"message": {"carton_code": carton["carton_code"],
-                                              "created": created}})
+                message = {"carton_code": carton["carton_code"], "created": created}
+                if not erp.old_app:
+                    message["label_status"] = (
+                        carton.get("label_status") or "Pending" if created else "Pending"
+                    )
+                self._reply(200, {"message": message})
 
             def _reply(self, status, payload):
                 data = json.dumps(payload).encode()
@@ -522,10 +545,17 @@ def test_invalid_master_data_is_ignored_and_the_cached_config_kept(
     assert worker.last_attempt_succeeded is True
 
 
-def test_zero_tolerance_is_valid_master_data(erp, store, tmp_path):
-    erp.config_message = {**CONFIG_REPLY, "tolerance_grams": 0}
+@pytest.mark.parametrize("tolerance", [0, 1000.0, 1200])
+def test_default_tolerance_must_be_above_zero_and_below_the_target(
+    erp, store, tmp_path, caplog, tolerance
+):
+    store.save_item_config(GOOD_CONFIG)
+    erp.config_message = {**CONFIG_REPLY, "tolerance_grams": tolerance}
 
-    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is not None
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is None
+
+    assert store.get_item_config() == GOOD_CONFIG
+    assert "tolerance_grams" in caplog.text
 
 
 class BrokenSession:
@@ -821,3 +851,157 @@ def test_payload_carries_the_cartons_own_settings_snapshot(store, tmp_path):
         "items_per_pack", "qty")} == {
         "item": "BEANS-1KG", "item_name": "Beans 1kg", "target_weight_grams": 1000,
         "tolerance_grams": 20, "packs_per_carton": 6, "items_per_pack": 24, "qty": 24}
+
+
+# --- label outcome (update_label) -----------------------------------------------------------------
+
+
+def label_requests_for(erp, code):
+    return [body for body in erp.label_requests() if body["carton_code"] == code]
+
+
+def test_a_label_printed_before_the_first_push_travels_with_the_carton(erp, store, tmp_path):
+    carton = close_carton(store)
+    store.mark_printed(carton.id)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    worker.push_pending()
+    worker.push_pending()
+
+    payload = erp.saved[carton.code]
+    assert payload["label_status"] == "Printed"
+    assert payload["label_printed_at"] == store.last_closed_carton().printed_at
+    assert payload["label_skipped_by"] is None and payload["label_skip_reason"] is None
+    assert erp.label_requests() == []
+    assert store.labels_to_sync() == []
+
+
+def test_an_unprinted_carton_is_pushed_without_label_fields(erp, store, tmp_path):
+    carton = close_carton(store)
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+
+    assert "label_status" not in erp.saved[carton.code]
+
+
+def test_a_label_printed_after_the_push_is_sent_once(erp, store, tmp_path):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_printed(carton.id)
+
+    worker.push_pending()
+    worker.push_pending()
+
+    printed_at = store.last_closed_carton().printed_at
+    assert erp.label_requests() == [{
+        "carton_code": carton.code, "label_status": "Printed", "label_printed_at": printed_at,
+        "skipped_by": None, "reason": None,
+    }]
+
+
+def test_a_skipped_label_sends_the_supervisor_and_the_reason(erp, store, tmp_path):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.skip_label(carton.id, "Label done by hand", "SUP-1")
+
+    worker.push_pending()
+
+    skipped = store.last_closed_carton()
+    assert erp.label_requests() == [{
+        "carton_code": carton.code, "label_status": "Skipped",
+        "label_printed_at": skipped.label_skipped_at, "skipped_by": "SUP-1",
+        "reason": "Label done by hand",
+    }]
+
+
+def test_a_skip_before_the_first_push_travels_with_the_carton(erp, store, tmp_path):
+    carton = close_carton(store)
+    store.skip_label(carton.id, "Label done by hand", "SUP-1")
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+
+    payload = erp.saved[carton.code]
+    assert (payload["label_status"], payload["label_skipped_by"], payload["label_skip_reason"]) == (
+        "Skipped", "SUP-1", "Label done by hand")
+
+
+def test_a_label_the_erp_did_not_take_with_the_carton_is_sent_separately(erp, store, tmp_path):
+    carton = close_carton(store)
+    erp.saved[carton.code] = {"carton_code": carton.code}  # already there: the label is not taken
+    store.mark_printed(carton.id)
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+
+    assert len(label_requests_for(erp, carton.code)) == 1
+    assert store.labels_to_sync() == []
+
+
+def test_a_label_update_that_fails_is_retried_with_backoff(erp, store, tmp_path):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_printed(carton.id)
+    erp.label_status = 503
+
+    worker.push_pending()
+    assert worker.retry_delay_s == 5
+    assert worker.last_attempt_succeeded is False
+    assert [entry.code for entry in store.labels_to_sync()] == [carton.code]
+    erp.label_status = 200
+    worker.push_pending()
+
+    assert worker.retry_delay_s == 0
+    assert store.labels_to_sync() == []
+    assert len(erp.label_requests()) == 2
+
+
+def test_a_refused_label_update_is_logged_and_not_retried_and_the_carton_stays_synced(
+    erp, store, tmp_path, caplog
+):
+    carton = close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_printed(carton.id)
+    erp.label_status = 417
+
+    worker.push_pending()
+    worker.push_pending()
+
+    assert len(erp.label_requests()) == 1
+    assert f"label of {carton.code}" in caplog.text
+    assert store.labels_to_sync() == []
+    assert store.failed_cartons() == [] and store.count_unsynced() == 0
+
+
+def test_an_erp_without_update_label_keeps_labels_pending_and_logs_once(
+    erp, store, tmp_path, caplog
+):
+    erp.old_app = True
+    first, second = close_carton(store), close_carton(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    worker.push_pending()
+    store.mark_printed(first.id)
+    store.mark_printed(second.id)
+    third = close_carton(store)
+
+    worker.push_pending()
+    worker.push_pending()
+
+    assert third.code in erp.saved  # cartons keep flowing
+    assert worker.retry_delay_s == 0
+    assert [entry.code for entry in store.labels_to_sync()] == [first.code, second.code]
+    assert store.failed_cartons() == []
+    assert caplog.text.count("update_label") == 1
+
+
+def test_labels_pending_across_a_restart_are_sent_by_the_next_worker(erp, store, tmp_path):
+    carton = close_carton(store)
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+    store.mark_printed(carton.id)
+    reopened = CartonStore(tmp_path / "station.db", station_code="S1")
+
+    SyncWorker(reopened, make_config(tmp_path, erp.url)).push_pending()
+
+    assert len(erp.label_requests()) == 1
+    assert reopened.labels_to_sync() == []

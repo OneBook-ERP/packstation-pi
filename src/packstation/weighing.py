@@ -104,3 +104,19 @@ class PackCounter:
         self._hold_started_at = None
         self._awaiting_empty = True
         return Verdict(State.ACCEPTED, accepted_weight_g=weight_g)
+
+
+def settings_problem(target_g, tolerance_g) -> str | None:
+    """Why a target and tolerance cannot be weighed against, or None.
+
+    The tolerance must be above zero and below the target, as ERPNext requires for every item:
+    a tolerance as large as the target would count two packs on the platform as one.
+    """
+    def is_number(value) -> bool:
+        return isinstance(value, int | float) and not isinstance(value, bool)
+
+    if not is_number(target_g) or target_g <= 0:
+        return f"target_weight_grams {target_g!r} must be above 0"
+    if not is_number(tolerance_g) or not 0 < tolerance_g < target_g:
+        return f"tolerance_grams {tolerance_g!r} must be above 0 and below the target {target_g!r}"
+    return None

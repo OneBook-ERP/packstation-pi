@@ -464,3 +464,31 @@ def test_a_carton_keeps_every_setting_it_was_opened_with(store):
             reloaded.packs_per_carton, reloaded.items_per_pack) == (
         "BEANS", "Beans", 1000.0, 20.0, 6, 24)
     assert reloaded.code == carton.code
+
+
+def test_label_sync_state_is_an_additive_nullable_column(tmp_path):
+    store = CartonStore(tmp_path / "station.db")
+    carton = store.open_carton("RICE", 1000, 5, 1)
+    store.add_pack(carton.id, 1000)
+    store.close_carton(carton.id, is_partial=False)
+    store.mark_synced(carton.code)
+    assert store.labels_to_sync() == []
+    store.mark_printed(carton.id)
+
+    assert [entry.code for entry in store.labels_to_sync()] == [carton.code]
+    store.mark_label_synced(carton.code, "Printed")
+    assert store.labels_to_sync() == []
+    columns = {row[1]: row for row in store._connection.execute("PRAGMA table_info(cartons)")}
+    assert columns["label_synced"][3] == 0  # nullable
+
+
+def test_marking_synced_with_the_label_sent_settles_the_label(tmp_path):
+    store = CartonStore(tmp_path / "station.db")
+    carton = store.open_carton("RICE", 1000, 5, 1)
+    store.add_pack(carton.id, 1000)
+    store.close_carton(carton.id, is_partial=False)
+    store.mark_printed(carton.id)
+
+    store.mark_synced(carton.code, 0, label_synced="Printed")
+
+    assert store.labels_to_sync() == []

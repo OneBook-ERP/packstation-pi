@@ -12,6 +12,7 @@ import requests
 from packstation.config import StationConfig
 from packstation.operators import parse_operator_reply
 from packstation.store import CartonRecord, CartonStore
+from packstation.weighing import settings_problem
 
 LOGGER = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ REQUEST_TIMEOUT_S = 10
 EXCERPT_LIMIT = 200
 AUTH_STATUSES = (401, 403)
 TRANSIENT_STATUSES = (404, 408, 425, 429)
-SYNCED, STOP, QUARANTINED = "synced", "stop", "quarantined"
+SYNCED, STOP, QUARANTINED, MISSING = "synced", "stop", "quarantined", "missing"
 METHOD_PATH = "/api/method/ob_packstation.api."
 DESCRIPTION_LIMIT = 300
 CREDENTIAL_PATTERN = re.compile(
@@ -65,6 +66,8 @@ class SyncWorker:
         self.retry_delay_s = 0
         self.config_retry_delay_s = 0
         self.last_attempt_succeeded: bool | None = None
+        self._label_taken: str | None = None
+        self._label_endpoint_missing = False
 
     def push_pending(self) -> int:
         """Send unsynced cartons oldest first, then later reprints; stop at a transient failure."""
@@ -76,10 +79,68 @@ class SyncWorker:
             if outcome == STOP:
                 return synced
             if outcome == SYNCED:
-                self._store.mark_synced(carton.code, carton.reprint_count)
+                self._store.mark_synced(carton.code, carton.reprint_count, self._label_taken)
                 synced += 1
+        if self.push_labels() == STOP:
+            return synced
         self.push_reprints()
         return synced
+
+    def push_labels(self) -> str | None:
+        """Tell the ERP the label outcome of cartons it already has (update_label).
+
+        Sent once per carton; a transient failure backs off like a carton push (STOP), a refusal
+        is logged and not repeated (the carton stays synced). An ERP app without update_label
+        (404) keeps every label pending, is logged once, and never slows the carton pushes.
+        """
+        for carton in self._store.labels_to_sync():
+            if self._stop.is_set():
+                return STOP
+            outcome = self._push_label(carton)
+            if outcome == STOP:
+                return STOP
+            if outcome == MISSING:
+                return None
+        return None
+
+    def _push_label(self, carton: CartonRecord) -> str:
+        label = label_fields(carton)
+        body = {
+            "carton_code": carton.code,
+            "label_status": label["label_status"],
+            "label_printed_at": label["label_printed_at"],
+            "skipped_by": label["label_skipped_by"],
+            "reason": label["label_skip_reason"],
+        }
+        try:
+            reply = self._request("post", "update_label", body)
+        except requests.RequestException as error:
+            LOGGER.warning("Label of %s not sent: %s", carton.code, self._describe(error))
+            return self._back_off()
+        status = reply.status_code
+        if status == 404:
+            if not self._label_endpoint_missing:
+                LOGGER.warning(
+                    "The ERP has no update_label (older ob_packstation app): label outcomes"
+                    " stay pending on the station until it is upgraded"
+                )
+                self._label_endpoint_missing = True
+            return MISSING
+        if status >= 500 or status in AUTH_STATUSES or status in TRANSIENT_STATUSES:
+            LOGGER.warning("ERP returned %s for the label of %s", status, carton.code)
+            return self._back_off()
+        self._label_endpoint_missing = False
+        if status == 200:
+            self._store.mark_label_synced(carton.code, label["label_status"])
+        else:
+            LOGGER.error(
+                "ERP refused the label of %s with %s, not retried: %s",
+                carton.code, status, getattr(reply, "text", "")[:EXCERPT_LIMIT],
+            )
+            self._store.mark_label_synced(carton.code, f"rejected {status}")
+        self.retry_delay_s = 0
+        self.last_attempt_succeeded = True
+        return SYNCED
 
     def push_reprints(self) -> None:
         """Tell the ERP the new reprint count of cartons it already has (update_reprint).
@@ -200,11 +261,17 @@ class SyncWorker:
     def _push(self, carton: CartonRecord) -> str:
         """Posting is safe to repeat: ERPNext dedupes on the carton code."""
         body = {"carton": carton_payload(carton, self._config)}
+        self._label_taken = None
         try:
             reply = self._request("post", "receive_carton", body)
             status = reply.status_code
             if status == 200:
-                require_created(reply.json()["message"])
+                message = reply.json()["message"]
+                require_created(message)
+                sent = body["carton"].get("label_status")
+                # The ERP took the label with the carton only when its reply says so.
+                if sent is not None and message.get("label_status") == sent:
+                    self._label_taken = sent
                 self.retry_delay_s = 0
                 self.last_attempt_succeeded = True
                 return SYNCED
@@ -295,8 +362,9 @@ def require_valid_master_data(item_config: ItemConfig) -> None:
         problems.append("item is empty")
     if not is_number(item_config.target_g) or item_config.target_g <= 0:
         problems.append(f"target_weight_grams {item_config.target_g!r} must be above 0")
-    if not is_number(item_config.tolerance_g) or item_config.tolerance_g < 0:
-        problems.append(f"tolerance_grams {item_config.tolerance_g!r} must be 0 or more")
+    tolerance = settings_problem(item_config.target_g, item_config.tolerance_g)
+    if tolerance and "tolerance" in tolerance:
+        problems.append(tolerance)
     if not isinstance(item_config.packs_per_carton, int) or item_config.packs_per_carton <= 0:
         problems.append(
             f"packs_per_carton {item_config.packs_per_carton!r} must be a whole number above 0"
@@ -333,10 +401,28 @@ def describe(error: Exception, secrets: tuple[str, ...] = ()) -> str:
     return text[:DESCRIPTION_LIMIT]
 
 
+def label_fields(carton: CartonRecord) -> dict:
+    """The label outcome of a carton whose label printed or was skipped (by hand), else {}.
+
+    A skip carries the supervisor who confirmed it and the fixed reason; its time is the skip.
+    """
+    if carton.printed_at is None:
+        return {}
+    skipped = carton.label_skipped_reason is not None
+    return {
+        "label_status": "Skipped" if skipped else "Printed",
+        "label_printed_at": carton.label_skipped_at or carton.printed_at if skipped
+        else carton.printed_at,
+        "label_skipped_by": carton.label_skipped_by if skipped else None,
+        "label_skip_reason": carton.label_skipped_reason if skipped else None,
+    }
+
+
 def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
-    """Build the receive_carton payload for a closed carton."""
+    """Build the receive_carton payload for a closed carton (with its label once done)."""
     weights = [round(pack.weight_g) for pack in carton.packs]
     return {
+        **label_fields(carton),
         "carton_code": carton.code,
         "station_code": config.station_code,
         "item": carton.item,
