@@ -327,9 +327,10 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 ## Printer and labels
 
 - The label size is `label_width_mm` x `label_height_mm` in `config.json` (default 100 x 75 mm,
-  whole mm, width 50-120, height 30-300); set it to the media loaded in the printer and restart
+  whole mm, width 25-120, height 20-300); set it to the media loaded in the printer and restart
   the service. The layout scales to the size; on a short label the station line is left out
-  first, then the closed time.
+  first, then the closed time. Below 50 x 30 mm the compact layout is used (see the Helett
+  section below). Several labels across the roll: see `label_columns` below.
 - The label prints the closed time in the station's local time zone (set it with
   `timedatectl`), and the item name the carton was opened with, even if the item changes later.
 - A write to the printer gives up after 5 s ("Printer device ... did not accept data"); the
@@ -355,6 +356,73 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
   3 s; the buttons are off until it recovers. Check `journalctl --user -u packstation.service`.
 - Changing between a real and a simulated printer is refused while any closed carton is still
   unprinted. Print or skip those labels first, or start from a fresh database.
+
+## The real printer: Helett H30C Pro over Bluetooth (TSPL, 35 x 25 mm, three across)
+
+- Bluetooth: use the CLASSIC address `DC:1D:30:0E:A2:92` (name `H30C Pro_A292`, Serial Port
+  profile, RFCOMM channel 1). The printer also advertises a Bluetooth LE address (a name ending
+  in `-LE`): that one is for phone apps and cannot take an RFCOMM connection; do not pair it.
+  The printer is paired once (`bluetoothctl pair DC:1D:30:0E:A2:92`); never remove or re-pair it
+  to fix a busy link (see below).
+- Language: TSPL. `ESC ! ?` (bytes `1B 21 3F`) answers one status byte, `00` = ready. ZPL
+  (`~HS`) gets garbage back, so `label_language` must be `tspl`.
+- Media: DIRECT THERMAL labels, 35 x 25 mm, three across one roll. Thermal-transfer stock (which
+  needs a ribbon) prints NOTHING: the printer feeds blank labels and reports no error. Test a
+  label before loading it: scratch it hard with a fingernail; direct thermal turns grey/black,
+  thermal-transfer stays white. The stock loaded on 2026-12-09 failed this test (even the
+  printer's own SELFTEST came out blank), so no real print could be checked yet.
+- One print is one ROW: the same carton label three times (identical code and QR), printed
+  once. A reprint prints the row again. Peel all three; spares can go on the other sides of the
+  carton.
+- `config.json` on the Pi:
+
+```
+"printer_kind": "bluetooth", "printer_port": "DC:1D:30:0E:A2:92", "printer_channel": 1,
+"label_language": "tspl",
+"label_width_mm": 35, "label_height_mm": 25, "label_columns": 3,
+"label_column_pitch_mm": 37, "label_margin_left_mm": 1, "label_row_gap_mm": 3,
+"label_density": 8, "label_speed": 4
+```
+
+  `label_columns` 1-4 (default 1: one label per print, as before), `label_column_pitch_mm`
+  left edge to left edge (default label width + 2 mm), `label_margin_left_mm` from the roll's
+  left edge to the first label (default 1 mm; with one column it is not used unless
+  `label_row_width_mm` is set), `label_row_width_mm` the TSPL page width (default margins +
+  columns: 1 + 37 + 37 + 35 + 1 = 111 mm; at most 120), `label_row_gap_mm` the gap between rows
+  (TSPL `GAP`, default 3 mm), `label_density` 0-15 (darkness, default 8), `label_speed` 1-6
+  inches per second (default 4). Pitch and margin were not measured on the roll: measure them
+  (calibration below) and adjust. Restart `packstation.service` after a change.
+- Compact layout (each 35 x 25 mm cell, 280 x 200 dots): QR code of the carton code top left
+  (4-dot modules, 4-module quiet zone), the carton code under it (font 2, split on two lines at
+  the hyphen when too long, never cut), beside the QR code the pieces, packs, PARTIAL, weight
+  and closed time (local), the item name last. Nothing comes nearer than 1 mm to a label edge.
+  When space runs out the lines get smaller, then the item name goes first, then the time.
+  Preview: `.venv/bin/python deploy/label_preview.py --out row.png` draws the row from the real
+  TSPL program at 203 dpi (`docs/img/label-35x25-3up.png`).
+- Status: before each label the station asks `ESC ! ?`; head open, paper jam, out of paper,
+  paused, cover open or printer error stop the label with that reason (and the usual Retry /
+  Printer setup / supervisor skip). Asked again after the label, so every byte reached the
+  printer before the connection closes. No answer is not an error (the label is sent).
+  Seen on 2026-12-09 with the blank-printing roll: after a row fed, the printer answered `06`
+  (paper jam + out of paper), so the next label was refused with that reason; usually the gap
+  sensor lost the row. Reseat the roll and calibrate (below), then Retry.
+- Link: every label opens its own connection, so a printer switched off and on is found again
+  by the next label (or Retry). "Device or resource busy" (BlueZ kept a link up) runs
+  `bluetoothctl disconnect DC:1D:30:0E:A2:92` and tries again, twice; if it stays busy the error
+  says `bluetoothctl power off; bluetoothctl power on` (this also drops the scale for a moment;
+  it reconnects). The whole send gives up after 10 s (twice the 5 s transport timeout), inside
+  the screen's print deadline.
+- Printer checks without the station (stop `packstation.service` first: the printer takes one
+  connection). SELFTEST prints the printer's settings page (on blank-staying media it is blank
+  too):
+  `~/packstation/venv/bin/python -c "import socket; s=socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM); s.settimeout(5); s.connect(('DC:1D:30:0E:A2:92', 1)); s.sendall(b'\x1b!?'); print(s.recv(1)); s.sendall(b'SELFTEST\r\n'); s.close()"`
+- Calibration (once per roll type): with the printer on and the roll loaded, hold the feed
+  button until it beeps (gap sensor calibration on most Helett models) or send
+  `GAPDETECT\r\n` the same way as SELFTEST; it feeds a few rows and learns the row and gap
+  length. Then print a test label from Devices -> Printer -> Test and check that each of the
+  three labels sits inside its cell; shift with `label_margin_left_mm` / `label_column_pitch_mm`
+  (8 dots per mm). If the print is upside down relative to the roll, the layout still fits; ask
+  for `DIRECTION 1` to be made configurable.
 
 ### Close and print animation
 

@@ -10,6 +10,13 @@ DOTS_PER_INCH = 203
 MM_PER_INCH = 25.4
 DEFAULT_LABEL_WIDTH_MM = 100
 DEFAULT_LABEL_HEIGHT_MM = 75
+DEFAULT_COLUMN_SPACING_MM = 2  # column pitch = label width + 2 mm unless configured
+DEFAULT_MARGIN_LEFT_MM = 1
+DEFAULT_ROW_GAP_MM = 3
+DEFAULT_DENSITY = 8
+DEFAULT_SPEED = 4
+COMPACT_BELOW_WIDTH_MM = 50  # the full layout was tested down to 50 x 30 mm
+COMPACT_BELOW_HEIGHT_MM = 30
 FORBIDDEN_CHARACTERS = '^~"'
 ELLIPSIS = "..."
 QR_ALPHANUMERIC = re.compile(r"[0-9A-Z $%*+\-./:]*")
@@ -27,10 +34,23 @@ def mm_to_dots(mm: float) -> int:
 
 @dataclass(frozen=True)
 class LabelSize:
-    """Label media size; the renderers work in dots."""
+    """Label media: one label (cell) and the row it sits in; the renderers work in dots.
+
+    A roll can carry several labels across (the Helett stock: 35 x 25 mm, three across). One
+    print is then the whole row: the printer's page is row_width_mm wide, and the same label is
+    drawn in every column at margin_left_mm + n * pitch_mm. With one column and no row width
+    set, the page is the label itself, as before (margin and pitch are not used).
+    """
 
     width_mm: int = DEFAULT_LABEL_WIDTH_MM
     height_mm: int = DEFAULT_LABEL_HEIGHT_MM
+    columns: int = 1
+    column_pitch_mm: float | None = None  # None: the label width + DEFAULT_COLUMN_SPACING_MM
+    margin_left_mm: float = DEFAULT_MARGIN_LEFT_MM
+    fixed_row_width_mm: float | None = None  # None: margins + columns, see row_width_mm
+    row_gap_mm: float = DEFAULT_ROW_GAP_MM
+    density: int = DEFAULT_DENSITY
+    speed: int = DEFAULT_SPEED
 
     @property
     def width_dots(self) -> int:
@@ -39,6 +59,51 @@ class LabelSize:
     @property
     def height_dots(self) -> int:
         return mm_to_dots(self.height_mm)
+
+    @property
+    def is_single(self) -> bool:
+        """One label per print with the page the size of the label (no margin, no pitch)."""
+        return self.columns == 1 and self.fixed_row_width_mm is None
+
+    @property
+    def pitch_mm(self) -> float:
+        """Distance from one column's left edge to the next column's."""
+        if self.column_pitch_mm is None:
+            return self.width_mm + DEFAULT_COLUMN_SPACING_MM
+        return self.column_pitch_mm
+
+    @property
+    def cells_width_mm(self) -> float:
+        """From the page's left edge to the right edge of the last column."""
+        if self.is_single:
+            return self.width_mm
+        return self.margin_left_mm + (self.columns - 1) * self.pitch_mm + self.width_mm
+
+    @property
+    def row_width_mm(self) -> float:
+        """The printer page (TSPL SIZE width): set by hand, else the columns plus both margins."""
+        if self.fixed_row_width_mm is not None:
+            return self.fixed_row_width_mm
+        if self.is_single:
+            return self.width_mm
+        return self.cells_width_mm + self.margin_left_mm
+
+    @property
+    def row_width_dots(self) -> int:
+        return mm_to_dots(self.row_width_mm)
+
+    @property
+    def column_offsets_dots(self) -> list[int]:
+        """Left edge of each column on the page."""
+        if self.is_single:
+            return [0]
+        return [mm_to_dots(self.margin_left_mm + index * self.pitch_mm)
+                for index in range(self.columns)]
+
+    @property
+    def is_compact(self) -> bool:
+        """Too small for the full layout: QR code, code and the key figures only."""
+        return self.width_mm < COMPACT_BELOW_WIDTH_MM or self.height_mm < COMPACT_BELOW_HEIGHT_MM
 
 
 DEFAULT_LABEL_SIZE = LabelSize()
@@ -291,3 +356,128 @@ def scaled_fonts(
         for name, base_width, base_height in base
         for scale in scales
     ]
+
+
+COMPACT_MARGIN = 8  # 1 mm at 203 dpi: nothing is printed closer to a label's edge
+QR_QUIET_MODULES = 4  # blank modules the QR standard asks for on every side
+COMPACT_GAP = 4
+CODE_LINE_GAP = 2
+COMPACT_CODE_HEIGHT = 20  # the code in TSPL font 2 at most, so the item name still fits
+COMPACT_LINE_HEIGHTS = (24, 20, 20, 20, 20)  # quantity, packs, PARTIAL, weight, closed time
+
+
+def layout_for(
+    content: LabelContent, size: LabelSize, fonts: Sequence[Font], compact_fonts: Sequence[Font]
+) -> LabelLayout:
+    """The full layout, or the compact one on a label smaller than 50 x 30 mm."""
+    if size.is_compact:
+        return compact_layout(content, size, compact_fonts)
+    return layout_label(content, size, fonts)
+
+
+def split_code(code: str, font: Font, width: int) -> list[str]:
+    """The code on one line, else in two halves split at the hyphen nearest the middle."""
+    if len(code) * font.char_width <= width:
+        return [code]
+    hyphens = [index + 1 for index, character in enumerate(code) if character == "-"]
+    split = min(hyphens or [len(code) // 2], key=lambda index: abs(index - len(code) / 2))
+    if max(split, len(code) - split) * font.char_width > width:
+        split = len(code) // 2
+    return [code[:split], code[split:]]
+
+
+def compact_code(
+    code: str, fonts: Sequence[Font], width: int, height: int
+) -> tuple[Font, list[str]] | None:
+    """The largest font (up to COMPACT_CODE_HEIGHT) that shows the whole code in one or two
+    lines within width x height; one line wins a tie. None when nothing fits."""
+    best = None
+    for font in sorted(fonts, key=font_height):
+        if font.height > COMPACT_CODE_HEIGHT:
+            continue
+        lines = split_code(code, font, width)
+        tall = len(lines) * font.height + (len(lines) - 1) * CODE_LINE_GAP
+        fits = max(len(line) for line in lines) * font.char_width <= width and tall <= height
+        if fits and (best is None or (font.height, -len(lines)) > (best[0].height, -len(best[1]))):
+            best = (font, lines)
+    return best
+
+
+def compact_layout(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) -> LabelLayout:
+    """A small label (the Helett 35 x 25 mm stock): what matters, in priority order.
+
+    QR code of the carton code top left with its quiet zone; the carton code under it, whole
+    (one line, or two in a smaller font); beside the QR code the quantity, pack count,
+    PARTIAL, weight and closed time; the item name last, cut to the width. When the lines do
+    not fit they are made smaller, then the lowest-priority ones are left out: the item name
+    first, then the closed time, then the weight. Nothing comes nearer than 1 mm to an edge.
+    """
+    width, height = size.width_dots, size.height_dots
+    margin = COMPACT_MARGIN
+    code = sanitize_text(content.carton_code)
+    modules = qr_modules(code)
+    code_width = width - 2 * margin
+    choice = None
+    for magnification in range(QR_MAX_MAGNIFICATION, QR_MIN_MAGNIFICATION - 1, -1):
+        quiet = QR_QUIET_MODULES * magnification
+        if (modules + 2 * QR_QUIET_MODULES) * magnification > width // 2 and magnification > (
+            QR_MIN_MAGNIFICATION
+        ):
+            continue
+        code_top = quiet + modules * magnification + quiet
+        placed = compact_code(code, fonts, code_width, height - margin - code_top)
+        if placed is not None:
+            choice = magnification, code_top, placed
+            break
+    if choice is None:
+        raise ValueError(f"label {size.width_mm} x {size.height_mm} mm is too small for {code}")
+    magnification, code_top, (code_font, code_lines) = choice
+    quiet = QR_QUIET_MODULES * magnification
+    qr = QrField(quiet, quiet, magnification, modules, code)
+
+    texts: list[TextField] = []
+    y = code_top
+    for line in code_lines:
+        texts.append(TextField(margin, y, code_font, line))
+        y += code_font.height + CODE_LINE_GAP
+    code_bottom = y - CODE_LINE_GAP
+
+    column_x = qr.x + qr.size + quiet
+    column_width = width - margin - column_x
+    smallest = min(fonts, key=font_height)
+    closed = f"{content.closed_at:%Y-%m-%d %H:%M}"
+    times = [closed] if len(closed) * smallest.char_width <= column_width else [
+        f"{content.closed_at:%Y-%m-%d}", f"{content.closed_at:%H:%M}"]
+    packs = f"{content.pack_count} pack{'' if content.pack_count == 1 else 's'}"
+    entries = [f"{content.quantity} pcs", packs]
+    entries += ["PARTIAL"] if content.is_partial else []
+    entries += [format_weight(content.total_weight_g), *times]
+    column = fit_column(entries, fonts, column_x, column_width, margin, code_top - COMPACT_GAP)
+    texts.extend(column)
+
+    name = sanitize_text(content.item_name).strip()
+    name_top = code_bottom + COMPACT_GAP
+    if name and len(column) == len(entries):  # the name goes before anything beside the QR
+        font = largest_font(fonts, min(COMPACT_LINE_HEIGHTS[1], height - margin - name_top),
+                            name, code_width)
+        if name_top + font.height <= height - margin:
+            texts.append(TextField(margin, name_top, font, cut_to_width(name, code_width, font)))
+    return LabelLayout(width, height, texts, qr)
+
+
+def fit_column(
+    entries: list[str], fonts: Sequence[Font], x: int, width: int, top: int, bottom: int
+) -> list[TextField]:
+    """Stack the lines from top; make them smaller, then drop the last ones, until they fit."""
+    while entries:
+        for limit in (99, 20, 12):
+            placed, y = [], top
+            for index, text in enumerate(entries):
+                cap = min(COMPACT_LINE_HEIGHTS[min(index, len(COMPACT_LINE_HEIGHTS) - 1)], limit)
+                font = largest_font(fonts, cap, text, width)
+                placed.append(TextField(x, y, font, cut_to_width(text, width, font)))
+                y += font.height + COMPACT_GAP
+            if y - COMPACT_GAP <= bottom:
+                return placed
+        entries = entries[:-1]
+    return []

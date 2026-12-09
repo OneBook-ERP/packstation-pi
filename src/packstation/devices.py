@@ -541,14 +541,14 @@ class BluetoothControl:
         if failure is not None:
             raise ValueError(f"Paired {address} but could not trust it: {failure}")
 
-    def disconnect(self, address: str) -> None:
+    def disconnect(self, address: str, timeout: float = 10) -> None:
         """Drop the link to one device (BlueZ can leave one up that makes RFCOMM busy).
 
         It never unpairs or removes the device.
         """
         if not BLUETOOTH_ADDRESS.fullmatch(address):
             raise ValueError(f"{address!r} is not a Bluetooth address")
-        self._run(["disconnect", address], 10)
+        self._run(["disconnect", address], timeout)
 
     def _require_usable(self) -> None:
         problem = self.problem()

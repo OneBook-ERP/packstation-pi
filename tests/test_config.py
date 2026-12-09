@@ -41,7 +41,7 @@ def test_label_size_can_be_configured(tmp_path):
 
 @pytest.mark.parametrize(
     "extra",
-    [{"label_width_mm": 0}, {"label_width_mm": 49}, {"label_width_mm": 121}, {"label_height_mm": 29},
+    [{"label_width_mm": 0}, {"label_width_mm": 24}, {"label_width_mm": 121}, {"label_height_mm": 19},
      {"label_height_mm": 301}, {"label_width_mm": 100.5}, {"label_height_mm": "75"},
      {"label_width_mm": True}],
 )

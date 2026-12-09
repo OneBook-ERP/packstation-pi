@@ -289,12 +289,13 @@ def test_a_short_label_drops_the_station_first_then_the_closed_time():
     content = make_content(item_name=LONG_NAME, carton_code=CODE_24, is_partial=True)
     short = render_tspl(content, LabelSize(50, 30)).decode("ascii")
     assert "STATION" not in short and "CLOSED 2026-12-08 14:30" in short
+    texts, qr = tspl_fields(short)
+    assert_inside(texts, qr, LabelSize(50, 30).width_dots, LabelSize(50, 30).height_dots)
+    # Below 30 mm the compact layout takes over (tests/test_label_rows.py): no station line,
+    # but the weight, PARTIAL and the quantity stay.
     shorter = render_tspl(content, LabelSize(50, 26)).decode("ascii")
-    assert "STATION" not in shorter and "CLOSED" not in shorter
-    assert "WEIGHT: 4.520 kg" in shorter and "PARTIAL" in shorter and "QTY: 10 pcs" in shorter
-    for size in (LabelSize(50, 30), LabelSize(50, 26)):
-        texts, qr = tspl_fields(render_tspl(content, size).decode("ascii"))
-        assert_inside(texts, qr, size.width_dots, size.height_dots)
+    assert "STATION" not in shorter
+    assert '"4.520 kg"' in shorter and '"PARTIAL"' in shorter and '"10 pcs"' in shorter
 
 
 @pytest.mark.parametrize("size", [LabelSize(50, 30), LabelSize(50, 75), LabelSize(60, 40)])

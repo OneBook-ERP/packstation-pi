@@ -5,16 +5,27 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from packstation.printing.label import (
+    DEFAULT_DENSITY,
     DEFAULT_LABEL_HEIGHT_MM,
     DEFAULT_LABEL_WIDTH_MM,
+    DEFAULT_MARGIN_LEFT_MM,
+    DEFAULT_ROW_GAP_MM,
+    DEFAULT_SPEED,
     LabelSize,
 )
 from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS
 from packstation.weighing import DEFAULT_STABLE_BAND_G, HOLD_MS
 
 DEFAULT_SCALE_STALE_AFTER_S = DEFAULT_STALE_AFTER_SECONDS
-LABEL_WIDTH_RANGE_MM = (50, 120)
-LABEL_HEIGHT_RANGE_MM = (30, 300)
+# One label (one column of the roll). Below 50 x 30 mm the compact layout is used.
+LABEL_WIDTH_RANGE_MM = (25, 120)
+LABEL_HEIGHT_RANGE_MM = (20, 300)
+LABEL_COLUMNS_RANGE = (1, 4)
+LABEL_ROW_WIDTH_MAX_MM = 120  # the printer page: no 4-inch printer takes more
+LABEL_MARGIN_RANGE_MM = (0, 10)
+LABEL_ROW_GAP_RANGE_MM = (0, 10)
+LABEL_DENSITY_RANGE = (0, 15)  # TSPL DENSITY: darkness
+LABEL_SPEED_RANGE = (1, 6)  # TSPL SPEED: inches per second
 DEFAULT_AUTO_LOCK_MINUTES = 15
 AUTO_LOCK_RANGE_MINUTES = (0, 720)  # 0: never lock on idle
 # How far a reading of the 1 s hold may stray from the hold's mean. 5 g is one division of the
@@ -32,6 +43,14 @@ class StationConfig:
     scale_stale_after_s: float = DEFAULT_SCALE_STALE_AFTER_S
     label_width_mm: int = DEFAULT_LABEL_WIDTH_MM
     label_height_mm: int = DEFAULT_LABEL_HEIGHT_MM
+    # Labels across the roll; the same label prints in every column (see LabelSize).
+    label_columns: int = 1
+    label_column_pitch_mm: float | None = None  # None: label width + 2 mm
+    label_margin_left_mm: float = DEFAULT_MARGIN_LEFT_MM
+    label_row_width_mm: float | None = None  # None: margins + columns
+    label_row_gap_mm: float = DEFAULT_ROW_GAP_MM
+    label_density: int = DEFAULT_DENSITY
+    label_speed: int = DEFAULT_SPEED
     reduce_motion: bool = False
     # Operator login. A config without the key keeps the earlier unlocked flow, so an upgraded
     # station never stops the line; new installs get "login_required": true from
@@ -43,7 +62,49 @@ class StationConfig:
 
     @property
     def label_size(self) -> LabelSize:
-        return LabelSize(self.label_width_mm, self.label_height_mm)
+        return LabelSize(
+            self.label_width_mm,
+            self.label_height_mm,
+            columns=self.label_columns,
+            column_pitch_mm=self.label_column_pitch_mm,
+            margin_left_mm=self.label_margin_left_mm,
+            fixed_row_width_mm=self.label_row_width_mm,
+            row_gap_mm=self.label_row_gap_mm,
+            density=self.label_density,
+            speed=self.label_speed,
+        )
+
+    def _check_label_row(self) -> None:
+        for name, (low, high) in (
+            ("label_columns", LABEL_COLUMNS_RANGE),
+            ("label_density", LABEL_DENSITY_RANGE),
+            ("label_speed", LABEL_SPEED_RANGE),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{name} must be a whole number from {low} to {high}, got {value!r}")
+        for name, (low, high) in (
+            ("label_margin_left_mm", LABEL_MARGIN_RANGE_MM),
+            ("label_row_gap_mm", LABEL_ROW_GAP_RANGE_MM),
+            ("label_column_pitch_mm", (1, LABEL_ROW_WIDTH_MAX_MM)),
+            ("label_row_width_mm", (1, LABEL_ROW_WIDTH_MAX_MM)),
+        ):
+            value = getattr(self, name)
+            if value is None and name in ("label_column_pitch_mm", "label_row_width_mm"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+                raise ValueError(f"{name} must be a number of mm from {low} to {high}, got {value!r}")
+        size = self.label_size
+        if size.columns > 1 and size.pitch_mm < size.width_mm:
+            raise ValueError(
+                f"label_column_pitch_mm {size.pitch_mm:g} is less than the label width"
+                f" {size.width_mm} mm: the columns would overlap"
+            )
+        if size.cells_width_mm > size.row_width_mm or size.row_width_mm > LABEL_ROW_WIDTH_MAX_MM:
+            raise ValueError(
+                f"label_row_width_mm {size.row_width_mm:g} must hold the {size.columns} column(s)"
+                f" ({size.cells_width_mm:g} mm) and be at most {LABEL_ROW_WIDTH_MAX_MM} mm"
+            )
 
     def __post_init__(self) -> None:
         for name, (low, high) in (
@@ -53,6 +114,7 @@ class StationConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError(f"{name} must be a whole number of mm from {low} to {high}, got {value!r}")
+        self._check_label_row()
         for name in ("reduce_motion", "login_required", "label_show_operator"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(  # noqa: TRY004 - every config error is a ValueError
@@ -90,6 +152,13 @@ class StationConfig:
             scale_stale_after_s=values.get("scale_stale_after_s", DEFAULT_SCALE_STALE_AFTER_S),
             label_width_mm=values.get("label_width_mm", DEFAULT_LABEL_WIDTH_MM),
             label_height_mm=values.get("label_height_mm", DEFAULT_LABEL_HEIGHT_MM),
+            label_columns=values.get("label_columns", 1),
+            label_column_pitch_mm=values.get("label_column_pitch_mm"),
+            label_margin_left_mm=values.get("label_margin_left_mm", DEFAULT_MARGIN_LEFT_MM),
+            label_row_width_mm=values.get("label_row_width_mm"),
+            label_row_gap_mm=values.get("label_row_gap_mm", DEFAULT_ROW_GAP_MM),
+            label_density=values.get("label_density", DEFAULT_DENSITY),
+            label_speed=values.get("label_speed", DEFAULT_SPEED),
             reduce_motion=values.get("reduce_motion", False),
             login_required=values.get("login_required", False),
             auto_lock_minutes=values.get("auto_lock_minutes", DEFAULT_AUTO_LOCK_MINUTES),

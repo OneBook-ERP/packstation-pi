@@ -21,6 +21,7 @@ from packstation.devices import (
 )
 from packstation.ipc import IpcServer
 from packstation.printing.transport import (
+    RFCOMM_CHANNEL,
     BluetoothPrinter,
     PrinterTransport,
     RawDevicePrinter,
@@ -28,6 +29,7 @@ from packstation.printing.transport import (
     SimulatedPrinter,
     UnconfiguredPrinter,
 )
+from packstation.printing.tspl import TSPL_STATUS_QUERY
 from packstation.scale.base import Scale
 from packstation.scale.protocols import PROTOCOLS, default_protocol, make_parser
 from packstation.scale.serial_scale import BluetoothScale, SerialScale, UnconfiguredScale
@@ -50,6 +52,7 @@ class DeviceOptions:
     printer_path: str | None = None
     printer_port: str | None = None
     printer_kind: str | None = None
+    printer_channel: int = RFCOMM_CHANNEL  # Bluetooth serial port channel (Helett H30C Pro: 1)
     label_language: str = "zpl"
     socket_path: str = DEFAULT_SOCKET_PATH
 
@@ -130,13 +133,18 @@ def build_scale_for(
     return SerialScale(choice.port, baud, parser, stale_after_seconds=stale_after_seconds)
 
 
-def build_printer_for(choice: DeviceChoice) -> PrinterTransport:
+def build_printer_for(
+    choice: DeviceChoice, label_language: str = "zpl", channel: int = RFCOMM_CHANNEL
+) -> PrinterTransport:
+    """The printer transport for a choice; a TSPL Bluetooth printer is asked for its status
+    around each label (paper out, head open)."""
     if choice.is_simulated:
         return SimulatedPrinter()
     if not choice.port:
         return UnconfiguredPrinter()
     if choice.is_address:
-        return BluetoothPrinter(choice.port)
+        status = TSPL_STATUS_QUERY if label_language == "tspl" else None
+        return BluetoothPrinter(choice.port, channel=channel, status_query=status)
     if is_serial_path(choice.port):
         return SerialPrinter(choice.port)
     return RawDevicePrinter(choice.port)
@@ -222,10 +230,13 @@ def main(arguments: list[str] | None = None) -> None:
             choice, devices.scale_baud, config.scale_stale_after_s, devices.scale_protocol
         )
 
+    def make_printer(choice: DeviceChoice) -> PrinterTransport:
+        return build_printer_for(choice, devices.label_language, devices.printer_channel)
+
     service = StationService(
         config,
         make_scale(scale_choice),
-        build_printer_for(printer_choice),
+        make_printer(printer_choice),
         store,
         options=RuntimeOptions(
             devices.label_language,
@@ -242,7 +253,7 @@ def main(arguments: list[str] | None = None) -> None:
             scale=scale_choice,
             printer=printer_choice,
             build_scale=make_scale,
-            build_printer=build_printer_for,
+            build_printer=make_printer,
             config_path=args.config,
             bluetooth=BluetoothControl(),
         ),

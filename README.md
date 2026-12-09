@@ -58,4 +58,4 @@ ruff check src deploy tests
 
 ## Status
 
-Built and tested against simulated devices on a Raspberry Pi 4 (800x480 touch display). Still to do on real hardware: the RS-232 scale protocol parser and the Helett H30C Pro label layout. Dashboard and Dispatch tabs are not part of this project yet.
+Runs on a Raspberry Pi 4 (800x480 touch display) with the real OPAL004 Bluetooth scale and the Helett H30C Pro Bluetooth printer (TSPL, 35 x 25 mm labels three across: one carton prints a row of three identical labels, see `docs/img/label-35x25-3up.png`). The printer link and TSPL were checked on the Pi; a printed label is not verified yet: the loaded roll is not direct thermal and prints blank (see the runbook). Still to do: the RS-232 scale protocol parser. Dashboard and Dispatch tabs are not part of this project yet.
