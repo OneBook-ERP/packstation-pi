@@ -30,6 +30,16 @@ simulate one of them. Leave the flags out for real hardware and set `scale_port`
 `printer_path` in the config. A database that still holds unprinted cartons refuses to start
 with a different printer mode (see "Printer and labels").
 
+**Before upgrading a Pi with the Helett printer past 2e8be9e, two things:**
+- The Helett 3-across row in "The real printer" section is 111 mm wide, but `label_head_width_mm`
+  defaults to 104 mm. With that config the station REFUSES TO START ("Invalid configuration") and
+  the line has no station. First confirm the printer's real printable width (from the manual, the
+  seller's spec sheet or the SELFTEST page) and set `label_head_width_mm` to it, or move to 2
+  columns.
+- TSPL jobs now send `GAP <label_row_gap_mm> mm` (default 3 mm) instead of `GAP 0,0`, on every
+  TSPL station, not only the Helett. A station on continuous paper must set
+  `"label_row_gap_mm": 0` before the upgrade.
+
 The default config points `erp_url` at `http://127.0.0.1:1` on purpose, so the station works
 offline. Set the real `erp_url`, `api_key` and `api_secret` in `~/packstation/config.json`, then
 `systemctl --user restart packstation.service`.
@@ -412,7 +422,7 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 "label_density": 8, "label_speed": 4, "label_direction": 0, "label_head_width_mm": 104
 ```
 
-  **Head width conflict (open):** this row is 111 mm (1 + 37 + 37 + 35 + 1), and three 35 mm
+  **Head width conflict (open): with this config as written the station will not start.** This row is 111 mm (1 + 37 + 37 + 35 + 1), and three 35 mm
   labels alone are 105 mm, but `label_head_width_mm` defaults to 104 mm (832 dots, a typical
   4-inch head). The station REFUSES to start with a row wider than the head, rather than let
   the right side of the third label (quantity, weight, time) silently not print. The H30C Pro's
