@@ -1,0 +1,186 @@
+"""Pairing a Bluetooth device that asks for a PIN, through a keyboard agent (Task 12).
+
+A fake bluetoothctl session stands in for BlueZ: it prints the prompts a real agent prints and
+records every line written to it. The PIN only ever goes to the session's input.
+"""
+
+import errno
+import logging
+import subprocess
+
+import pytest
+
+from packstation.devices import BluetoothControl, KeyboardAgent
+
+MAC = "AA:BB:CC:DD:EE:01"
+SHOW_OK = (0, "Controller DC:A6:32:D5:FB:46 (public)\n\tPowered: yes\n")
+
+
+class FakeSession:
+    """Scripted bluetoothctl: replies to a written line with output chunks."""
+
+    def __init__(self, script):
+        self.script = dict(script)
+        self.written: list[str] = []
+        self.pending: list[str] = ["Agent registered\n"]
+        self.closed = False
+
+    def write(self, line):
+        self.written.append(line)
+        for key, chunks in self.script.items():
+            if line.strip() == key or (key == "<pin>" and line.strip().isdigit()):
+                self.pending.extend(chunks)
+
+    def read(self, timeout):
+        return self.pending.pop(0) if self.pending else None
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRunner:
+    def __init__(self, outputs):
+        self.outputs = outputs
+        self.calls = []
+
+    def __call__(self, arguments, timeout):
+        self.calls.append(arguments)
+        code, text = self.outputs.get(" ".join(arguments[1:]), (0, ""))
+        return subprocess.CompletedProcess(arguments, code, text, "")
+
+
+def agent_for(session):
+    return KeyboardAgent(spawn=lambda: session)
+
+
+PIN_PROMPT = {f"pair {MAC}": ["Attempting to pair with AA:BB:CC:DD:EE:01\n",
+                              "[agent] Enter PIN ", "code: "],
+              "<pin>": ["[CHG] Device AA:BB:CC:DD:EE:01 Paired: yes\n", "Pairing successful\n"]}
+
+
+def test_a_pin_request_asks_once_and_sends_the_pin_to_the_agent_only(caplog):
+    caplog.set_level(logging.DEBUG)
+    session = FakeSession(PIN_PROMPT)
+    asked = []
+
+    agent_for(session).pair(MAC, lambda kind: asked.append(kind) or "4826", timeout=2)
+
+    assert asked == ["pin"]
+    assert session.written == ["agent KeyboardOnly\n", "default-agent\n", f"pair {MAC}\n",
+                               "4826\n", f"trust {MAC}\n", "quit\n"]
+    assert session.closed
+    assert "4826" not in caplog.text
+
+
+def test_a_passkey_request_is_asked_as_a_passkey():
+    session = FakeSession({
+        f"pair {MAC}": ["[agent] Enter passkey (number in 0-999999): "],
+        "<pin>": ["Pairing successful\n"],
+    })
+    asked = []
+
+    agent_for(session).pair(MAC, lambda kind: asked.append(kind) or "123456", timeout=2)
+
+    assert asked == ["passkey"]
+    assert "123456\n" in session.written
+
+
+def test_a_device_that_needs_no_pin_pairs_without_asking():
+    session = FakeSession({f"pair {MAC}": ["Pairing successful\n"]})
+
+    agent_for(session).pair(MAC, lambda kind: pytest.fail("asked for a PIN"), timeout=2)
+
+    assert f"trust {MAC}\n" in session.written
+
+
+def test_cancel_stops_the_pairing_without_sending_a_pin():
+    session = FakeSession(PIN_PROMPT)
+
+    with pytest.raises(ValueError, match="Pairing cancelled"):
+        agent_for(session).pair(MAC, lambda kind: None, timeout=2)
+
+    assert f"cancel-pairing {MAC}\n" in session.written
+    assert not any(line.strip().isdigit() for line in session.written)
+    assert session.closed
+
+
+def test_a_wrong_pin_fails_with_the_reason_but_not_the_pin(caplog):
+    session = FakeSession({
+        f"pair {MAC}": ["[agent] Enter PIN code: "],
+        "<pin>": ["Failed to pair: org.bluez.Error.AuthenticationFailed\n"],
+    })
+
+    with pytest.raises(ValueError) as raised:
+        agent_for(session).pair(MAC, lambda kind: "1111", timeout=2)
+
+    assert "AuthenticationFailed" in str(raised.value)
+    assert "1111" not in str(raised.value)
+    assert "1111" not in caplog.text
+    assert f"trust {MAC}\n" not in session.written
+
+
+def test_no_answer_from_the_device_times_out_and_cancels():
+    session = FakeSession({})
+
+    with pytest.raises(ValueError, match="no answer"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=0.2)
+
+    assert f"cancel-pairing {MAC}\n" in session.written
+    assert session.closed
+
+
+def test_a_yes_no_confirmation_is_declined():
+    session = FakeSession({
+        f"pair {MAC}": ["[agent] Confirm passkey 123456 (yes/no): "],
+        "no": ["Failed to pair: org.bluez.Error.AuthenticationRejected\n"],
+    })
+
+    with pytest.raises(ValueError, match="AuthenticationRejected"):
+        agent_for(session).pair(MAC, lambda kind: pytest.fail("asked"), timeout=2)
+
+    assert "no\n" in session.written
+
+
+def test_bluetoothctl_that_cannot_start_is_reported():
+    def spawn():
+        raise OSError(errno.ENOENT, "No such file or directory")
+
+    with pytest.raises(ValueError, match="could not be used"):
+        KeyboardAgent(spawn=spawn).pair(MAC, lambda kind: "0000", timeout=1)
+
+
+def test_the_control_pairs_through_the_agent_when_a_pin_can_be_asked():
+    session = FakeSession(PIN_PROMPT)
+    runner = FakeRunner({"show": SHOW_OK, "devices Paired": (0, "")})
+    control = BluetoothControl(runner=runner, which=lambda _n: "/x", agent=agent_for(session))
+
+    control.pair(MAC, ask_pin=lambda kind: "0000")
+
+    assert "0000\n" in session.written
+    assert not any("pair" in call for call in runner.calls if call[1:2] != ["devices"])
+
+
+def test_the_control_never_pairs_an_already_paired_device_again():
+    session = FakeSession(PIN_PROMPT)
+    runner = FakeRunner({"show": SHOW_OK, "devices Paired": (0, f"Device {MAC} OPAL004\n")})
+    control = BluetoothControl(runner=runner, which=lambda _n: "/x", agent=agent_for(session))
+
+    control.pair(MAC, ask_pin=lambda kind: pytest.fail("asked"))
+
+    assert session.written == []
+
+
+def test_disconnect_releases_one_device_with_an_argument_list():
+    runner = FakeRunner({})
+
+    BluetoothControl(runner=runner, which=lambda _n: "/x").disconnect(MAC)
+
+    assert runner.calls == [["bluetoothctl", "disconnect", MAC]]
+
+
+def test_disconnect_refuses_anything_but_an_address():
+    runner = FakeRunner({})
+
+    with pytest.raises(ValueError):
+        BluetoothControl(runner=runner, which=lambda _n: "/x").disconnect("all; reboot")
+    assert runner.calls == []

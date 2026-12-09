@@ -1,10 +1,8 @@
 import argparse
 import json
 import logging
-import re
 import signal
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +28,8 @@ from packstation.printing.transport import (
     SimulatedPrinter,
     UnconfiguredPrinter,
 )
-from packstation.scale.base import Scale, ScaleReading
+from packstation.scale.base import Scale
+from packstation.scale.protocols import PROTOCOLS, default_protocol, make_parser
 from packstation.scale.serial_scale import BluetoothScale, SerialScale, UnconfiguredScale
 from packstation.scale.simulated import SimulatedScale
 from packstation.service import RuntimeOptions, StationService
@@ -40,7 +39,6 @@ from packstation.sync import SyncWorker
 LOGGER = logging.getLogger("packstation")
 TICK_SECONDS = 0.1
 DEFAULT_SOCKET_PATH = "/run/packstation/ui.sock"
-WEIGHT_PATTERN = re.compile(rb"(-?\d+(?:\.\d+)?)\s*(kg|g)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -48,6 +46,7 @@ class DeviceOptions:
     scale_kind: str | None = None
     scale_port: str | None = None
     scale_baud: int = 9600
+    scale_protocol: str | None = None  # None: opal_kg for Bluetooth, weight_unit for wired
     printer_path: str | None = None
     printer_port: str | None = None
     printer_kind: str | None = None
@@ -60,15 +59,6 @@ class DeviceOptions:
         known = cls.__dataclass_fields__
         values = json.loads(Path(path).read_text())
         return cls(**{name: value for name, value in values.items() if name in known})
-
-
-def parse_weight_line(line: bytes) -> ScaleReading | None:
-    """Read a line such as 'ST,GS, 1.012 kg' as grams; unstable lines contain US."""
-    match = WEIGHT_PATTERN.search(line)
-    if match is None:
-        return None
-    grams = float(match.group(1)) * (1000 if match.group(2).lower() == b"kg" else 1)
-    return ScaleReading(round(grams), b"US" not in line, time.monotonic())
 
 
 def resolve_devices(
@@ -125,16 +115,19 @@ def _resolve(
         raise SystemExit(f"Invalid {device} setting in the configuration file: {error}") from error
 
 
-def build_scale_for(choice: DeviceChoice, baud: int, stale_after_seconds: float) -> Scale:
+def build_scale_for(
+    choice: DeviceChoice, baud: int, stale_after_seconds: float, protocol: str | None = None
+) -> Scale:
+    """The scale transport for a choice, reading the configured protocol (each scale gets its
+    own parser); without one a Bluetooth scale reads opal_kg and a wired one weight_unit."""
     if choice.is_simulated:
         return SimulatedScale()
     if not choice.port:
         return UnconfiguredScale()
+    parser = make_parser(protocol or default_protocol(choice.is_address))
     if choice.is_address:
-        return BluetoothScale(choice.port, parse_weight_line, stale_after_seconds=stale_after_seconds)
-    return SerialScale(
-        choice.port, baud, parse_weight_line, stale_after_seconds=stale_after_seconds
-    )
+        return BluetoothScale(choice.port, parser, stale_after_seconds=stale_after_seconds)
+    return SerialScale(choice.port, baud, parser, stale_after_seconds=stale_after_seconds)
 
 
 def build_printer_for(choice: DeviceChoice) -> PrinterTransport:
@@ -213,6 +206,11 @@ def main(arguments: list[str] | None = None) -> None:
     except ValueError as error:
         raise SystemExit(f"Invalid configuration: {error}") from error
     devices = DeviceOptions.from_file(args.config)
+    if devices.scale_protocol is not None and devices.scale_protocol not in PROTOCOLS:
+        raise SystemExit(
+            f"Invalid configuration: scale_protocol {devices.scale_protocol!r} is not one of"
+            f" {', '.join(PROTOCOLS)}"
+        )
     simulate_scale, simulate_printer = simulation_modes(args)
     scale_choice, printer_choice = resolve_devices(devices, simulate_scale, simulate_printer)
     store = CartonStore(config.db_path, station_code=config.station_code)
@@ -220,7 +218,9 @@ def main(arguments: list[str] | None = None) -> None:
     worker = SyncWorker(store, config)
 
     def make_scale(choice: DeviceChoice) -> Scale:
-        return build_scale_for(choice, devices.scale_baud, config.scale_stale_after_s)
+        return build_scale_for(
+            choice, devices.scale_baud, config.scale_stale_after_s, devices.scale_protocol
+        )
 
     service = StationService(
         config,

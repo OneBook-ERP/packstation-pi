@@ -7,13 +7,17 @@ file. Bluetooth goes through `bluetoothctl` as the station user (BlueZ allows th
 OS without sudo); scanning only lists names, pairing happens only for the device chosen.
 """
 
+import contextlib
 import getpass
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -154,14 +158,26 @@ def scale_status(
     reading: object | None,
     last_error: str | None,
     exists: Callable[[str], bool] = os.path.exists,
+    link_state: str | None = None,
 ) -> dict:
-    """Connected while readings arrive; otherwise why not."""
+    """Connected while readings arrive; otherwise why not.
+
+    link_state comes from a transport that keeps its own link (the Bluetooth scale): searching
+    while it connects or reconnects, not_found when the scale is off or out of range, error
+    with the reason otherwise.
+    """
     if choice.is_simulated:
         return _status(SCALE, choice, SIMULATED, "Simulated scale")
     if not choice.port:
         return _status(SCALE, choice, "not_found", "No port chosen")
     if reading is not None:
         return _status(SCALE, choice, "connected", None)
+    if link_state == "not_found":
+        detail = f" ({last_error})" if last_error else ""
+        return _status(SCALE, choice, "not_found",
+                       f"Scale not found - is it switched on and in range?{detail}")
+    if link_state == "searching":
+        return _status(SCALE, choice, "searching", last_error or "Waiting for readings")
     if choice.port.startswith("/dev/") and not exists(choice.port):
         return _status(SCALE, choice, "not_found", f"Nothing connected at {choice.port}")
     if last_error:
@@ -218,6 +234,112 @@ def run_command(arguments: list[str], timeout: float) -> subprocess.CompletedPro
     )
 
 
+AskPin = Callable[[str], "str | None"]
+PIN_PROMPTS = (("Enter PIN code", "pin"), ("Enter passkey", "passkey"))
+CONFIRM_PROMPT = "(yes/no)"
+PAIRED_TEXT = "Pairing successful"
+FAILED_TEXT = "Failed to pair"
+
+
+class BluetoothctlSession:
+    """An interactive bluetoothctl started from an argument list; output is read in chunks,
+    because its prompts ('Enter PIN code: ') do not end with a newline."""
+
+    def __init__(self) -> None:
+        self._process = subprocess.Popen(
+            ["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self._chunks: queue.Queue[bytes] = queue.Queue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        stream = self._process.stdout
+        while chunk := os.read(stream.fileno(), 1024):
+            self._chunks.put(chunk)
+        self._chunks.put(b"")
+
+    def write(self, line: str) -> None:
+        self._process.stdin.write(line.encode())
+        self._process.stdin.flush()
+
+    def read(self, timeout: float) -> str | None:
+        """Output so far ('' once bluetoothctl has ended), or None if nothing came in time."""
+        try:
+            return self._chunks.get(timeout=timeout).decode(errors="replace")
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self._process.stdin.close()
+        try:
+            self._process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait(timeout=3)
+
+
+class KeyboardAgent:
+    """Pairs one device through bluetoothctl's own agent with keyboard input.
+
+    The agent is registered as KeyboardOnly, so a device that needs a PIN (legacy pairing) or
+    a passkey asks for one; a device without input pairs with no question. The PIN is written
+    only to bluetoothctl's input: it is never logged, kept or put in an error message. A
+    cancel or no answer within the timeout cancels the pairing at BlueZ.
+    """
+
+    def __init__(self, spawn: Callable[[], object] = BluetoothctlSession,
+                 clock: Callable[[], float] = time.monotonic):
+        self._spawn = spawn
+        self._clock = clock
+
+    def pair(self, address: str, ask_pin: AskPin, timeout: float = PAIR_SECONDS) -> None:
+        try:
+            session = self._spawn()
+        except OSError as error:
+            raise ValueError(f"Bluetooth could not be used: {error}") from error
+        try:
+            for line in ("agent KeyboardOnly", "default-agent", f"pair {address}"):
+                session.write(f"{line}\n")
+            self._converse(session, address, ask_pin, timeout)
+            session.write(f"trust {address}\n")
+            session.write("quit\n")
+        finally:
+            session.close()
+
+    def _converse(self, session, address: str, ask_pin: AskPin, timeout: float) -> None:
+        output = ""
+        deadline = self._clock() + timeout
+        while True:
+            chunk = session.read(max(0.0, min(0.5, deadline - self._clock())))
+            if chunk is None:
+                if self._clock() >= deadline:
+                    session.write(f"cancel-pairing {address}\n")
+                    raise ValueError(f"Could not pair {address}: no answer from the device")
+                continue
+            if chunk == "":
+                raise ValueError(f"Could not pair {address}: bluetoothctl ended")
+            output += chunk
+            if PAIRED_TEXT in output:
+                return
+            if FAILED_TEXT in output:
+                line = output[output.index(FAILED_TEXT):].splitlines()[0].strip()
+                raise ValueError(f"Could not pair {address}: {line}. Check the PIN and try again")
+            kind = next((kind for prompt, kind in PIN_PROMPTS if prompt in output), None)
+            if kind is not None:
+                output = ""
+                pin = ask_pin(kind)
+                if pin is None:
+                    session.write(f"cancel-pairing {address}\n")
+                    raise ValueError("Pairing cancelled")
+                session.write(f"{pin}\n")
+                deadline = self._clock() + timeout
+            elif CONFIRM_PROMPT in output:
+                output = ""
+                session.write("no\n")
+
+
 class BluetoothControl:
     """BlueZ through bluetoothctl as the station user; says what the installer must do if not."""
 
@@ -226,10 +348,12 @@ class BluetoothControl:
         runner: Runner = run_command,
         which: Callable[[str], str | None] = shutil.which,
         user: str | None = None,
+        agent: "KeyboardAgent | None" = None,
     ):
         self._runner = runner
         self._which = which
         self._user = user or getpass.getuser()
+        self._agent = agent or KeyboardAgent()
 
     def problem(self) -> dict | None:
         """None when Bluetooth can be used, else the reason and the one-time installer command."""
@@ -264,10 +388,18 @@ class BluetoothControl:
         ]
         return sorted(found, key=lambda entry: (not entry["paired"], entry["name"].lower()))
 
-    def pair(self, address: str) -> None:
-        """Pair and trust one chosen device, unless it is paired already."""
+    def pair(self, address: str, ask_pin: AskPin | None = None) -> None:
+        """Pair and trust one chosen device, unless it is paired already (never re-paired).
+
+        With ask_pin a keyboard agent answers the device: a PIN or passkey request calls
+        ask_pin(kind) and the answer goes to BlueZ only. Without it the device must pair with
+        no input at all.
+        """
         self._require_usable()
         if any(entry[0] == address for entry in self._devices(["devices", "Paired"])):
+            return
+        if ask_pin is not None:
+            self._agent.pair(address, ask_pin)
             return
         result = self._run(
             ["--agent", "NoInputNoOutput", "--timeout", str(PAIR_SECONDS), "pair", address],
@@ -285,6 +417,15 @@ class BluetoothControl:
                 f" again, or pair it once by hand: bluetoothctl pair {address}"
             )
         self._run(["trust", address], 10)
+
+    def disconnect(self, address: str) -> None:
+        """Drop the link to one device (BlueZ can leave one up that makes RFCOMM busy).
+
+        It never unpairs or removes the device.
+        """
+        if not BLUETOOTH_ADDRESS.fullmatch(address):
+            raise ValueError(f"{address!r} is not a Bluetooth address")
+        self._run(["disconnect", address], 10)
 
     def _require_usable(self) -> None:
         problem = self.problem()

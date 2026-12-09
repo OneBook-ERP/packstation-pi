@@ -31,6 +31,7 @@ from packstation.devices import (
 from packstation.service import StationState
 from packstation.ui import theme
 from packstation.ui.items import ElideLabel
+from packstation.ui.login import PinPad
 from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
 
 STATE_WORDS = {
@@ -57,6 +58,12 @@ SIMULATED_SETUP = {
 REPLY_TIMEOUT_MS = 45000
 ROW_BUTTON_WIDTH = {False: 124, True: 150}
 PORT_WORDS = {SCALE: "USB serial port", PRINTER: "USB printer"}
+# Digits the keypad takes for a Bluetooth pairing answer (min, max).
+PIN_LIMITS = {"pin": (4, 8), "passkey": (6, 6)}
+PIN_HINTS = {
+    "pin": "Type the device's pairing PIN (often 0000 or 1234 - see its manual), then OK.",
+    "passkey": "Type the 6-digit passkey the device shows or its manual gives, then OK.",
+}
 
 
 def needs_attention(devices: list[dict]) -> bool:
@@ -286,6 +293,11 @@ class SetupPage(QWidget):
         self._is_scanning = self._is_applying = False
         self._fill()
 
+    def name_for(self, address: str | None) -> str:
+        """The scanned name of a Bluetooth device, else its address."""
+        found = next((entry for entry in self._found or [] if entry["address"] == address), None)
+        return found["name"] if found else (address or f"the {self.device}")
+
     def _choose_kind(self, kind: str) -> None:
         self.selected_kind = kind
         self.kind_buttons[kind].setChecked(True)
@@ -397,6 +409,64 @@ class SetupPage(QWidget):
         self._fill()
 
 
+class PinPage(QWidget):
+    """On-screen keypad for a Bluetooth PIN or passkey; the digits stay in the keypad until
+    sent, and are cleared after sending, on cancel and when the request ends."""
+
+    def __init__(self, on_pin: Callable[[str], None], on_cancel: Callable[[], None]):
+        super().__init__()
+        self.request: dict | None = None
+        self.title_label = make_label(18, bold=True)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.hint_label = make_label(13)
+        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.timer_label = make_label(13)
+        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.message_label = make_label(13)
+        self.message_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.cancel_button = make_button("Cancel pairing", 16)
+        self.cancel_button.setObjectName("cancel")
+        self.cancel_button.clicked.connect(on_cancel)
+        self.pad = PinPad(*PIN_LIMITS["pin"])
+        self.pad.submitted.connect(on_pin)
+        self.pad.setFixedWidth(330)
+        text = QVBoxLayout()
+        text.setSpacing(6)
+        for label in (self.title_label, self.hint_label, self.timer_label, self.message_label):
+            text.addWidget(label)
+        text.addStretch(1)
+        text.addWidget(self.cancel_button)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        layout.addLayout(text, 1)
+        layout.addWidget(self.pad)
+
+    def start(self, request: dict, name: str) -> None:
+        self.request = request
+        kind = request.get("kind", "pin")
+        self.pad.set_limits(*PIN_LIMITS.get(kind, PIN_LIMITS["pin"]))
+        self.pad.set_open(True)
+        word = "passkey" if kind == "passkey" else "PIN"
+        self.title_label.setText(f"Enter the {word} for {name}")
+        self.hint_label.setText(PIN_HINTS.get(kind, PIN_HINTS["pin"]))
+        self.message_label.setText("")
+        self.update_request(request)
+
+    def update_request(self, request: dict) -> None:
+        self.request = request
+        self.timer_label.setText(f"Pairing is cancelled in {request.get('seconds_left', 0)} s"
+                                 " without an answer.")
+
+    def show_message(self, text: str) -> None:
+        self.message_label.setText(text)
+
+    def reset(self) -> None:
+        self.request = None
+        self.pad.set_open(False)
+        self.message_label.setText("")
+
+
 class DevicesOverlay(Overlay):
     """Full-screen Devices dialog; every action is a command to the station service."""
 
@@ -442,9 +512,11 @@ class DevicesOverlay(Overlay):
         overview_layout.addStretch(1)
         self.overview = overview
         self.setup = SetupPage(self.show_overview, self._refresh_setup, self._apply)
+        self.pin_page = PinPage(self._send_pin, self._cancel_pairing)
         self.pages = QStackedWidget()
         self.pages.addWidget(overview)
         self.pages.addWidget(self.setup)
+        self.pages.addWidget(self.pin_page)
         self.layout_.addWidget(self.pages)
 
     @property
@@ -471,6 +543,40 @@ class DevicesOverlay(Overlay):
             row = self.rows.get(status["device"])
             if row is not None:
                 row.show_status(status, *self._detail(status, state))
+        self._follow_pairing(state.pairing)
+
+    def _follow_pairing(self, request: dict | None) -> None:
+        """The keypad shows while a device being paired asks for a PIN, and only then."""
+        on_pin_page = self.pages.currentWidget() is self.pin_page
+        if request is None:
+            if on_pin_page:
+                self.pin_page.reset()
+                self.pages.setCurrentWidget(self.setup)
+            return
+        self.reply_timer.start(REPLY_TIMEOUT_MS)  # the change waits for the PIN, not the station
+        if on_pin_page:
+            self.pin_page.update_request(request)
+            return
+        self.pin_page.start(request, self.setup.name_for(request.get("address")))
+        self.pages.setCurrentWidget(self.pin_page)
+
+    def _send_pin(self, pin: str) -> None:
+        self.pin_page.show_message("PIN sent - waiting for the device...")
+        self._send("pairing_pin", pin=pin)
+
+    def _cancel_pairing(self) -> None:
+        self.pin_page.pad.clear()
+        self.pin_page.show_message("Cancelling...")
+        self._send("pairing_cancel")
+
+    def hide(self) -> None:
+        """Closing the dialog while a PIN is asked cancels that pairing."""
+        pages = getattr(self, "pages", None)  # Overlay hides itself before the pages exist
+        if pages is not None and pages.currentWidget() is self.pin_page and self.pin_page.request:
+            self._cancel_pairing()
+            self.pin_page.reset()
+            self.pages.setCurrentWidget(self.setup)
+        super().hide()
 
     @staticmethod
     def _detail(status: dict, state: StationState) -> tuple[str, bool]:
@@ -497,6 +603,10 @@ class DevicesOverlay(Overlay):
             self._ports = reply.get("ports", {})
             self._bluetooth = reply.get("bluetooth", self._bluetooth)
             self.setup.set_overview(self._ports, self._bluetooth, reply.get("unavailable_kinds", {}))
+            return
+        if command in ("pairing_pin", "pairing_cancel"):
+            if not reply.get("ok"):
+                self.pin_page.show_message(reply.get("error") or "Not accepted")
             return
         self.reply_timer.stop()
         if command == "scan_devices":

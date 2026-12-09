@@ -590,3 +590,129 @@ def test_the_device_supervisor_prompt_stays_while_the_dialog_is_open(window, cli
     dialog.hide()
     show(client, devices=SCALE_MISSING, **state)
     assert not window.supervisor_overlay.isVisible()
+
+
+# --- pairing PIN keypad (Task 12) ---------------------------------------------------------------
+
+PIN_REQUEST = {"device": "scale", "address": MAC, "kind": "pin", "seconds_left": 58}
+
+
+def start_bluetooth_pairing(window, client):
+    dialog = open_dialog(window, client)
+    dialog.rows["scale"].change_button.click()
+    dialog.setup.kind_buttons["bluetooth"].click()
+    reply(client, ok=True, cmd="scan_devices", ports=DEVICES_REPLY["ports"],
+          bluetooth=[{"address": MAC, "name": "OPAL004", "paired": False}])
+    dialog.setup.choices[0].click()
+    dialog.setup.apply_button.click()
+    return dialog
+
+
+def type_pin(pad, digits):
+    for digit in digits:
+        pad.digit_buttons[int(digit)].click()
+
+
+def test_a_pin_request_opens_the_keypad_with_the_device_name(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+
+    assert dialog.pin_page.isVisible()
+    assert "OPAL004" in dialog.pin_page.title_label.text()
+    assert "58 s" in dialog.pin_page.timer_label.text()
+    assert not dialog.setup.isVisible()
+
+
+def test_the_pin_is_typed_on_the_keypad_and_sent_to_the_station(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+    pad = dialog.pin_page.pad
+
+    type_pin(pad, "0000")
+    assert pad.dots.filled == 4
+    pad.ok_button.click()
+
+    assert client.payloads[-1] == {"cmd": "pairing_pin", "pin": "0000"}
+    assert pad.filled == 0
+
+
+def test_cancel_sends_pairing_cancel_and_clears_the_digits(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+    type_pin(dialog.pin_page.pad, "12")
+
+    dialog.pin_page.cancel_button.click()
+
+    assert client.payloads[-1] == {"cmd": "pairing_cancel"}
+    assert dialog.pin_page.pad.filled == 0
+    assert not any("12" == payload.get("pin") for payload in client.payloads)
+
+
+def test_the_keypad_closes_when_the_request_ends_and_pairing_continues(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+    type_pin(dialog.pin_page.pad, "99")
+
+    show(client, devices=SCALE_MISSING, pairing=None)
+
+    assert not dialog.pin_page.isVisible()
+    assert dialog.setup.isVisible()
+    assert dialog.pin_page.pad.filled == 0
+    assert "Pairing" in dialog.setup.message_text
+
+
+def test_a_passkey_needs_six_digits(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing={**PIN_REQUEST, "kind": "passkey"})
+    pad = dialog.pin_page.pad
+
+    type_pin(pad, "12345")
+    assert not pad.ok_button.isEnabled()
+    type_pin(pad, "67")
+    assert pad.filled == 6
+    assert pad.ok_button.isEnabled()
+    assert "passkey" in dialog.pin_page.hint_label.text().lower()
+
+
+def test_a_refused_pin_is_shown_and_the_keypad_stays(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+
+    reply(client, ok=False, cmd="pairing_pin", error="A PIN is 1 to 16 digits")
+
+    assert dialog.pin_page.isVisible()
+    assert "digits" in dialog.pin_page.message_label.text()
+
+
+def test_waiting_for_a_pin_keeps_the_reply_timer_alive(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    dialog.reply_timer.stop()
+
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+
+    assert dialog.reply_timer.isActive()
+
+
+def test_the_keypad_has_touch_sized_keys_and_no_text_field(window, client):
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+    page = dialog.pin_page
+
+    from PySide6.QtWidgets import QLineEdit
+
+    assert page.findChildren(QLineEdit) == []
+    for button in [*page.pad.digit_buttons.values(), page.pad.ok_button, page.pad.delete_button,
+                   page.cancel_button]:
+        assert button.height() >= theme.TOUCH_HEIGHT
+
+
+@pytest.mark.parametrize("size", [(800, 480), (1024, 600)])
+def test_the_keypad_fits_with_wide_fonts(qtbot, client, wide_fonts, size):
+    window = make_window(qtbot, client, size)
+    dialog = start_bluetooth_pairing(window, client)
+    show(client, devices=SCALE_MISSING, pairing=PIN_REQUEST)
+
+    assert dialog.pin_page.isVisible()
+    assert_dialog_fits(window, qtbot)
+    assert_text_fits(window, qtbot, dialog)

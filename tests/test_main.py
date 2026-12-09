@@ -140,3 +140,58 @@ def test_main_tells_the_service_which_devices_may_be_simulated(tmp_path, monkeyp
         with pytest.raises(Stop):
             entry.main(["--config", str(path), *flags])
         assert captured["options"].simulated_devices == frozenset(allowed), flags
+
+
+# --- scale protocol (Task 12) ------------------------------------------------------------------
+
+
+def capture_scales(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(entry, "BluetoothScale",
+                        lambda address, parser, **options: captured.update(bt=parser))
+    monkeypatch.setattr(entry, "SerialScale",
+                        lambda port, baud, parser, **options: captured.update(serial=parser))
+    return captured
+
+
+def test_a_bluetooth_scale_reads_the_opal_kilogram_stream_by_default(monkeypatch):
+    from packstation.scale.protocols.opal import OpalKgParser
+
+    captured = capture_scales(monkeypatch)
+
+    entry.build_scale_for(entry.DeviceChoice("bluetooth", "00:25:00:00:F3:A3"), 9600, 0.5)
+
+    assert isinstance(captured["bt"], OpalKgParser)
+
+
+def test_a_wired_scale_keeps_the_labelled_weight_line_by_default(monkeypatch):
+    from packstation.scale.protocols.weight_unit import parse_weight_line
+
+    captured = capture_scales(monkeypatch)
+
+    entry.build_scale_for(entry.DeviceChoice("serial", "/dev/ttyUSB0"), 9600, 0.5)
+
+    assert captured["serial"] is parse_weight_line
+
+
+def test_the_configured_protocol_wins(monkeypatch):
+    from packstation.scale.protocols.opal import OpalKgParser
+
+    captured = capture_scales(monkeypatch)
+
+    entry.build_scale_for(entry.DeviceChoice("serial", "/dev/ttyUSB0"), 9600, 0.5, "opal_kg")
+
+    assert isinstance(captured["serial"], OpalKgParser)
+
+
+def test_the_protocol_is_read_from_the_config_file(tmp_path):
+    path = write_config(tmp_path, scale_protocol="opal_kg")
+
+    assert entry.DeviceOptions.from_file(path).scale_protocol == "opal_kg"
+
+
+def test_an_unknown_protocol_stops_the_service_with_a_clear_message(tmp_path):
+    path = write_config(tmp_path, scale_protocol="mettler")
+
+    with pytest.raises(SystemExit, match="scale_protocol"):
+        entry.main(["--config", str(path), "--simulate"])

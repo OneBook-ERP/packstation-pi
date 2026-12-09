@@ -10,6 +10,7 @@ import contextlib
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -51,12 +52,13 @@ SKIP_REASON_LIMIT = 200
 SWITCH_REFUSED_MESSAGE = "Finish the open carton first"
 SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
 SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
-DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"})
+PAIRING_COMMANDS = frozenset({"pairing_pin", "pairing_cancel"})
+DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"}) | PAIRING_COMMANDS
 LOGIN_COMMANDS = frozenset({"login", "login_badge", "logout"})
 # What works on the login screen: logging in, looking at the devices, and pulling the operators.
 COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
     {"activity", "devices", "scan_devices", "refresh_config", "sim_weight"}
-)
+) | PAIRING_COMMANDS
 LOG_IN_FIRST = "Log in first"
 LOGIN_MESSAGE = "Log in to start packing - packs are not counted"
 NO_OPERATORS_MESSAGE = "No operators loaded - connect to ERP once"
@@ -65,6 +67,11 @@ SUPERVISOR_NEEDED = "A supervisor must confirm this"
 SIMULATION_ONLY = "Only on a station started in simulation mode"
 VOID_REASON = "Voided at the station"
 NO_SCALE_READING = "No reading from the scale"
+PIN_TIMEOUT_S = 60.0
+PIN_PATTERNS = {"pin": (re.compile(r"[0-9]{1,16}"), "A PIN is 1 to 16 digits"),
+                "passkey": (re.compile(r"[0-9]{1,6}"), "A passkey is 1 to 6 digits")}
+NO_PIN_REQUEST = "No device is asking for a PIN"
+PAIRING_TIMED_OUT = "No PIN entered in time - pairing cancelled"
 LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
 LABEL_NOT_MADE = "The label could not be made"
 LABEL_NOT_SENT = "The label could not be sent"
@@ -109,6 +116,8 @@ class StationState:
 
     devices holds one status per device (scale, printer): kind, port, state (connected,
     searching, not_found, error or simulated) and the reason when it is not connected.
+    pairing is set while a Bluetooth device being paired asks for a PIN or passkey: device,
+    address, kind (pin or passkey) and seconds_left; it never holds the PIN itself.
 
     label_job describes the latest carton label print, for the close/print animation: id (new
     for every print), kind (close: printed as the carton closed; print: an unprinted label
@@ -164,6 +173,7 @@ class StationState:
     lockouts: dict = field(default_factory=dict)
     login_message: str | None = None
     carton_operator: dict | None = None
+    pairing: dict | None = None
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -234,6 +244,10 @@ class StationService:
         self._job_prefix = uuid.uuid4().hex[:8]
         self._job_numbers = itertools.count(1)
         self._label_job: dict | None = None
+        self._pairing: dict | None = None
+        self._pairing_answer: str | None = None
+        self._pairing_event = threading.Event()
+        self.pin_timeout_s = PIN_TIMEOUT_S
         self._login = LoginManager(
             store,
             required=config.login_required,
@@ -298,7 +312,15 @@ class StationService:
         verdict = counter.feed(self._last_weight, self._last_is_stable)
         if verdict.state == State.ACCEPTED:
             self._record_pack(verdict.accepted_weight_g, item_config)
-        return self._state(verdict, item_config)
+        return self._state(verdict, item_config, self._scale_lost_message(verdict))
+
+    def _scale_lost_message(self, verdict: Verdict) -> str | None:
+        """While the scale is away the open carton stays as it is; nothing is counted."""
+        if verdict.state != State.SCALE_UNAVAILABLE or self._open is None:
+            return None
+        count = len(self._open.packs)
+        packs = "1 pack" if count == 1 else f"{count} packs"
+        return f"carton kept with {packs} - packing resumes when the scale is back"
 
     def _settings_problem(self, item_config: dict | None) -> str | None:
         """Refuse to weigh against a tolerance ERPNext would not accept (0, or not below the
@@ -601,6 +623,12 @@ class StationService:
             return self._set_device_command(request)
         if name == "scan_devices":
             return self.scan_devices(request.get("bluetooth", True))
+        if name == "pairing_pin":
+            self.answer_pairing(request.get("pin"))
+            return None
+        if name == "pairing_cancel":
+            self.answer_pairing(None, cancel=True)
+            return None
         if name == "sim_weight" and self._allow_simulation:
             self._scale.set_weight(int(request["grams"]))
             return None
@@ -808,7 +836,9 @@ class StationService:
         with self._lock:
             self._check_device_change(device, choice)
         if choice.is_address and setup.bluetooth is not None:
-            setup.bluetooth.pair(choice.port)
+            setup.bluetooth.pair(
+                choice.port, ask_pin=lambda kind: self._ask_pairing_pin(device, choice.port, kind)
+            )
         built = setup.build_scale(choice) if device == SCALE else setup.build_printer(choice)
         try:
             with self._lock:
@@ -832,6 +862,51 @@ class StationService:
         LOGGER.info("%s set to %s by %s", device.capitalize(), describe(choice),
                     changed_by or "(login off)")
         return {"device": device, "kind": choice.kind, "port": choice.port}
+
+    def _ask_pairing_pin(self, device: str, address: str, kind: str) -> str | None:
+        """Show the PIN request and wait for the keypad (called by the pairing agent).
+
+        Returns the PIN, or None when the operator cancels or nobody answers in time. The PIN
+        passes straight to the agent; it is never logged, stored or shown in the state.
+        """
+        with self._lock:
+            if self._pairing is not None:
+                return None
+            self._pairing_answer = None
+            self._pairing_event.clear()
+            self._pairing = {"device": device, "address": address,
+                             "kind": kind if kind in PIN_PATTERNS else "pin",
+                             "deadline": time.monotonic() + self.pin_timeout_s}
+        answered = self._pairing_event.wait(self.pin_timeout_s)
+        with self._lock:
+            pin = self._pairing_answer if answered else None
+            self._pairing = None
+            self._pairing_answer = None
+        if not answered:
+            LOGGER.info("No PIN entered for %s in %g s", address, self.pin_timeout_s)
+        return pin
+
+    def answer_pairing(self, pin: object, cancel: bool = False) -> None:
+        """The keypad's answer to the PIN request: its digits, or cancel."""
+        with self._lock:
+            if self._pairing is None:
+                raise ValueError(NO_PIN_REQUEST)
+            if cancel:
+                pin = None
+            else:
+                pattern, message = PIN_PATTERNS[self._pairing["kind"]]
+                if not isinstance(pin, str) or not pattern.fullmatch(pin):
+                    raise ValueError(message)
+            self._pairing_answer = pin
+            self._pairing_event.set()
+
+    def _pairing_view(self) -> dict | None:
+        request = self._pairing
+        if request is None:
+            return None
+        left = max(0, round(request["deadline"] - time.monotonic()))
+        return {"device": request["device"], "address": request["address"],
+                "kind": request["kind"], "seconds_left": left}
 
     def _check_device_change(self, device: str, choice: DeviceChoice) -> None:
         if device == SCALE:
@@ -873,7 +948,7 @@ class StationService:
         return [
             scale_status(
                 setup.scale, self._last_weight, getattr(self._scale, "last_error", None),
-                exists=setup.exists,
+                exists=setup.exists, link_state=getattr(self._scale, "link_state", None),
             ),
             printer_status(
                 setup.printer, self._printer_fault, self._printer_ok,
@@ -1115,6 +1190,7 @@ class StationService:
             devices=self._device_statuses(),
             label_job=self._label_job,
             reduce_motion=self._config.reduce_motion,
+            pairing=self._pairing_view(),
             **self._login_fields(),
         )
 

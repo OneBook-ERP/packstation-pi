@@ -31,7 +31,7 @@ class FakeBluetooth:
         self.scans += 1
         return [{"address": MAC, "name": "HL-Scale", "paired": False}]
 
-    def pair(self, address):
+    def pair(self, address, ask_pin=None):
         self.paired.append(address)
 
 
@@ -392,7 +392,7 @@ def test_changing_the_printer_mode_is_remembered(rig):
 
 
 def test_a_failed_pairing_changes_nothing(rig):
-    def refuse(_address):
+    def refuse(_address, ask_pin=None):
         raise ValueError("Pairing failed")
 
     rig.bluetooth.pair = refuse

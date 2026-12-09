@@ -49,8 +49,9 @@ def kilograms(grams: int | None) -> str:
 class PinDots(QWidget):
     """One dot per possible digit; the typed ones are filled. Shakes after a wrong PIN."""
 
-    def __init__(self):
+    def __init__(self, count: int = PIN_MAX):
         super().__init__()
+        self.count = count
         self.filled = 0
         self.offset = 0.0
         self.setFixedHeight(34)
@@ -60,10 +61,10 @@ class PinDots(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         diameter, gap = 18, 14
-        total = PIN_MAX * diameter + (PIN_MAX - 1) * gap
+        total = self.count * diameter + (self.count - 1) * gap
         left = (self.width() - total) / 2 + self.offset
         top = (self.height() - diameter) / 2
-        for index in range(PIN_MAX):
+        for index in range(self.count):
             painter.setPen(QColor("white"))
             painter.setBrush(QColor("white") if index < self.filled else Qt.BrushStyle.NoBrush)
             painter.drawEllipse(round(left + index * (diameter + gap)), round(top), diameter, diameter)
@@ -74,12 +75,13 @@ class PinPad(QWidget):
 
     submitted = Signal(str)
 
-    def __init__(self):
+    def __init__(self, pin_min: int = PIN_MIN, pin_max: int = PIN_MAX):
         super().__init__()
         self._digits = ""
+        self._min, self._max = pin_min, pin_max
         self.shakes = 0
         self.reduce_motion = False
-        self.dots = PinDots()
+        self.dots = PinDots(pin_max)
         self.digit_buttons = {digit: make_button(str(digit), 22) for digit in range(10)}
         self.delete_button = make_button(DELETE, 22)
         self.delete_button.setObjectName("keyAction")
@@ -128,6 +130,12 @@ class PinPad(QWidget):
         self._digits = ""
         self._update()
 
+    def set_limits(self, pin_min: int, pin_max: int) -> None:
+        """How many digits an answer has (a Bluetooth PIN or passkey differs from a login PIN)."""
+        self._min, self._max = pin_min, pin_max
+        self.dots.count = pin_max
+        self.clear()
+
     def shake(self) -> None:
         if self.reduce_motion:
             return
@@ -140,7 +148,7 @@ class PinPad(QWidget):
         self.dots.update()
 
     def _type(self, digit: str) -> None:
-        if self._is_open and len(self._digits) < PIN_MAX:
+        if self._is_open and len(self._digits) < self._max:
             self._digits += digit
             self._update()
 
@@ -149,7 +157,7 @@ class PinPad(QWidget):
         self._update()
 
     def _submit(self) -> None:
-        if not self._is_open or len(self._digits) < PIN_MIN:
+        if not self._is_open or len(self._digits) < self._min:
             return
         pin, self._digits = self._digits, ""
         self._update()
@@ -159,9 +167,9 @@ class PinPad(QWidget):
         self.dots.filled = len(self._digits)
         self.dots.update()
         for button in self.digit_buttons.values():
-            button.setEnabled(self._is_open and len(self._digits) < PIN_MAX)
+            button.setEnabled(self._is_open and len(self._digits) < self._max)
         self.delete_button.setEnabled(self._is_open and bool(self._digits))
-        self.ok_button.setEnabled(self._is_open and len(self._digits) >= PIN_MIN)
+        self.ok_button.setEnabled(self._is_open and len(self._digits) >= self._min)
 
 
 class OperatorTile(QPushButton):

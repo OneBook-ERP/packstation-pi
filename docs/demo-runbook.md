@@ -204,8 +204,8 @@ Simulated), the connection in use and the reason or the live reading, with three
 - Change: Scale = USB serial (RS-232) | Bluetooth | Simulated; Printer = USB | Bluetooth |
   Simulated. USB lists the ports found (`/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/serial/by-id/*`,
   `/dev/usb/lp*`); Bluetooth scans for about 10 s and lists device names only; "Use this" pairs
-  only the device chosen (`bluetoothctl --agent NoInputNoOutput pair`, then `trust`) and talks to
-  it over RFCOMM channel 1 without `rfcomm bind`.
+  only the device chosen, unless it is paired already (see the pairing PIN keypad below), then
+  `trust`, and talks to it over RFCOMM channel 1 without `rfcomm bind`.
 
 The choice is applied at once (no restart) and saved in `config.json` as `scale_kind` /
 `printer_kind` plus `scale_port` / `printer_path` or `printer_port` (written atomically, mode
@@ -228,9 +228,70 @@ At start the operator app opens Devices by itself when a configured real device 
 never does in simulation. Bluetooth works for the `pi` user without sudo on Raspberry Pi OS
 (trixie). If it does not, the Bluetooth page shows the one-time command for the installer, for
 example `sudo apt-get install -y bluez`, `sudo rfkill unblock bluetooth && sudo systemctl enable
---now bluetooth` or `sudo usermod -aG bluetooth pi` (then log in again). A device that needs a
-PIN cannot be paired from the screen: pair it once by hand with `bluetoothctl` (agent on,
-`pair <address>`, `trust <address>`), then choose it in Devices.
+--now bluetooth` or `sudo usermod -aG bluetooth pi` (then log in again).
+
+### Pairing PIN keypad
+
+"Use this" on a Bluetooth device that is not paired yet pairs it through `bluetoothctl`'s own
+agent registered as KeyboardOnly (started from an argument list, never a shell string). A device
+that needs no input pairs without a question. When the device asks for a PIN (legacy pairing)
+or a passkey, Devices shows an on-screen keypad (56 px keys, no system keyboard): "Enter the PIN
+for <name>", a hint (often 0000 or 1234 - see the device's manual), the seconds left, OK and
+"Cancel pairing". A PIN is 4 to 8 digits on the keypad (the service accepts 1 to 16), a passkey
+6 digits. The PIN goes only to the agent's input: it is not logged, not saved in `config.json`
+or the journal, and the station state carries only the request (`pairing`: device, address,
+kind, seconds_left). Cancel, closing the dialog, or no answer within 60 s cancels the pairing at
+BlueZ (`cancel-pairing <address>`) and nothing is changed. A wrong PIN fails with BlueZ's reason
+(for example `AuthenticationFailed`); tap Use this again. A device that is already paired is never
+paired again. Over the socket: `{"cmd": "pairing_pin", "pin": "0000"}` and
+`{"cmd": "pairing_cancel"}` (only while a request is shown). The keypad is unit-tested with a fake
+agent; no PIN device has been paired on the Pi yet.
+
+## The real scale: OPAL004 over Bluetooth
+
+The customer's scale is a Bluetooth Classic SPP device named OPAL004 (`00:25:00:00:F3:A3`,
+RFCOMM channel 1). Protocol, measured on the Pi: it streams about ten lines a second, each an
+ASCII weight in kilograms with three decimals and CRLF, for example `0.125\r\n` - 5 g steps, no
+header, no unit, no stability flag; an empty platform shows `0.000` with an occasional `0.005`.
+The station reads it with `scale_protocol` `opal_kg` (the default for a Bluetooth scale; a wired
+scale keeps `weight_unit`, the labelled `ST,GS, 1.012 kg` line). `opal_kg` rounds kilograms to
+whole grams, accepts surrounding spaces, LF or CR endings, an optional `kg`/`g` suffix and a
+negative value (tare drift: anything under 50 g is an empty platform). Any other line is a parse
+failure: logged at most once every 10 s, it never refreshes the reading, so a scale sending only
+garbage goes stale and Devices shows Error "Scale data not understood". As the scale sends no
+stability flag, a reading counts as stable once the last half second of readings (at least a
+quarter second of them) stays within 20 g; the 1.0 s hold then applies as usual. Captured lines
+are in `tests/fixtures/opal004.txt`.
+
+Set up (the scale is already paired on the demo Pi; never `bluetoothctl remove` it):
+
+1. Switch the scale on. In Devices tap Scale > Change > Bluetooth > Scan, choose OPAL004, Use
+   this. Or in `~/packstation/config.json` set `"scale_kind": "bluetooth"`,
+   `"scale_port": "00:25:00:00:F3:A3"` (optionally `"scale_protocol": "opal_kg"`) and restart
+   `packstation.service`.
+2. Check it without the station: stop the service (`systemctl --user stop packstation.service`,
+   the scale takes one connection), then
+   `~/packstation/venv/bin/python ~/packstation/source/deploy/scale_probe.py --address
+   00:25:00:00:F3:A3 --seconds 10` prints the parsed grams, the lines per second and the longest
+   gap. It never pairs or removes anything; add `--release-link` to let it clear an EBUSY link.
+   Start the service again afterwards.
+
+The link is kept by the scale's reader thread; weighing and the interface never wait for it:
+- EBUSY: after pairing, BlueZ can leave an ACL link up and RFCOMM `connect()` fails with
+  "Device or resource busy". The station then runs `bluetoothctl disconnect <address>` (argument
+  list, 10 s timeout) and retries with back-off (0.5, 1, 2, 4, then every 5 s). Devices shows
+  Searching "Bluetooth link busy - releasing it and retrying", and Error with the recovery
+  command if it stays busy. A stuck link is cleared by `bluetoothctl power off` then
+  `bluetoothctl power on` (this also drops a Bluetooth printer; the station reconnects).
+- Link loss: a socket error, the scale closing the connection, or no bytes for 2 s (it normally
+  sends ten lines a second) closes the connection and connects again with the same back-off.
+- States in Devices: Searching (connecting, reconnecting, or connected and waiting for the first
+  weight), Connected (live reading), Not found (switched off or out of range: "is it switched on
+  and in range?"), Error (with the reason).
+- Mid-carton: while the scale is away the screen shows "Scale not connected - carton kept with N
+  packs - packing resumes when the scale is back"; the open carton stays as it is, nothing is
+  counted and the carton buttons are off. When readings return, packing continues on the same
+  carton; a pack that was already counted and is still on the platform is not counted again.
 
 ## Scale readings
 
@@ -238,6 +299,7 @@ The service only accepts a pack while readings keep arriving and are marked stab
 1.0 s hold. `scale_stale_after_s` in `config.json` (default 0.5, must be above 0 and below the
 1.0 s hold; the service refuses to start otherwise) is how old a reading may be before the scale
 counts as not connected. Set it per scale model to a little over the scale's reporting interval.
+OPAL004 reports every 100 ms, so the default 0.5 s is right for it.
 An unstable (settling) reading restarts the hold but is not a scale fault.
 
 ## Printer and labels
