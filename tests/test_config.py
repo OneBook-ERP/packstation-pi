@@ -63,3 +63,12 @@ def test_the_stability_band_can_be_set(tmp_path):
 def test_the_stability_band_must_be_whole_grams_from_one_to_fifty(tmp_path, value):
     with pytest.raises(ValueError, match="scale_stable_band_g"):
         StationConfig.from_file(write_config(tmp_path, scale_stable_band_g=value))
+
+
+def test_the_stability_band_error_says_what_is_allowed(tmp_path):
+    with pytest.raises(ValueError) as raised:
+        StationConfig.from_file(write_config(tmp_path, scale_stable_band_g=0))
+
+    assert str(raised.value) == (
+        "scale_stable_band_g must be a whole number of grams from 1 to 50, got 0"
+    )

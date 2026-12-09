@@ -235,29 +235,92 @@ def run_command(arguments: list[str], timeout: float) -> subprocess.CompletedPro
 
 
 AskPin = Callable[[str], "str | None"]
-PIN_PROMPTS = (("Enter PIN code", "pin"), ("Enter passkey", "passkey"))
-CONFIRM_PROMPT = "(yes/no)"
-PAIRED_TEXT = "Pairing successful"
-FAILED_TEXT = "Failed to pair"
-AGENT_TEXT = "Agent registered"
-DEFAULT_AGENT_TEXT = "Default agent request successful"
-DEFAULT_AGENT_FAILED = "Failed to request default agent"
-TRUSTED_TEXT = "trust succeeded"
-TRUST_FAILED = ("Failed to set trust", "not available")
 STEP_SECONDS = 10
+
+# bluetoothctl output is matched only as whole agent or result lines. A nearby device chooses
+# its own name, and bluetoothctl prints names in [NEW]/[CHG]/[DEL] lines and in its prompt
+# ("[<name>]> "), so a substring match would let a name such as "Pairing successful" or
+# "Enter PIN code" steer the pairing. Colours are stripped, every line is split at CR (the tool
+# redraws its prompt with CR), any line carrying a device event is ignored as a whole, a leading
+# prompt is removed, and the rest must match one of these patterns in full. Results are taken
+# from finished lines only; only the agent's questions (which end without a newline) are also
+# looked for in the line still being printed.
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+EVENT_LINE = re.compile(r"\[(?:NEW|CHG|DEL)\]")
+# Greedy: a name may itself contain "]> ", the prompt ends at the last one.
+LEADING_PROMPT = re.compile(r"^\[.*\]>\s*")
+AGENT_REGISTERED = re.compile(r"Agent registered")
+DEFAULT_AGENT_OK = re.compile(r"Default agent request successful")
+DEFAULT_AGENT_FAILED = re.compile(r"Failed to request default agent(?:: [\w.]+)?")
+PAIRED = re.compile(r"Pairing successful")
+PAIR_FAILED = re.compile(r"Failed to pair: [\w.]+")
+PIN_PROMPT = re.compile(r"\[agent\] Enter PIN code:\s*")
+PASSKEY_PROMPT = re.compile(r"\[agent\] Enter passkey \(number in 0-999999\):\s*")
+CONFIRM_PROMPT = re.compile(r"\[agent\] (?:Confirm passkey \d{1,6}|Accept pairing) \(yes/no\):\s*")
+QUESTIONS = (PIN_PROMPT, PASSKEY_PROMPT, CONFIRM_PROMPT)
+
+
+def trust_patterns(address: str) -> tuple[re.Pattern, re.Pattern]:
+    """'trust <address>' succeeded / failed, for that address only."""
+    mac = re.escape(address)
+    return (re.compile(rf"Changing {mac} trust succeeded"),
+            re.compile(rf"Device {mac} not available|Failed to set trust(?:: [\w.]+)?"))
+
+
+class AgentOutput:
+    """bluetoothctl output cut into clean segments that can be trusted (see above)."""
+
+    def __init__(self) -> None:
+        self._partial = ""
+        self._ready: list[str] = []
+
+    def feed(self, chunk: str) -> None:
+        lines = (self._partial + chunk).split("\n")
+        self._partial = lines.pop()
+        for line in lines:
+            self._ready.extend(_segments(line))
+
+    def take(self) -> tuple[list[str], list[str]]:
+        """Finished segments not looked at yet, and those of the unfinished line (an agent
+        question ends with no newline); the unfinished line stays until it is consumed or
+        completes."""
+        ready, self._ready = self._ready, []
+        return ready, _segments(self._partial)
+
+    def consume_partial(self) -> None:
+        self._partial = ""
+
+
+def _segments(line: str) -> list[str]:
+    clean = ANSI.sub("", line.replace("\r", "\n"))
+    if EVENT_LINE.search(clean):
+        return []
+    parts = (LEADING_PROMPT.sub("", part, count=1).strip() for part in clean.split("\n"))
+    return [part for part in parts if part]
+
+
+def find_result(output: str, *patterns: re.Pattern) -> tuple[re.Pattern, str] | None:
+    """The first whole segment of a finished command's output matching one of the patterns."""
+    reader = AgentOutput()
+    reader.feed(output + "\n")
+    for segment in reader.take()[0]:
+        for pattern in patterns:
+            if pattern.fullmatch(segment):
+                return pattern, segment
+    return None
 
 
 class PairingTimedOut(ValueError):
     """Nobody answered the PIN request in time (as opposed to a cancel)."""
 
 
-def trust_failure(output: str) -> str | None:
-    """Why `trust` failed, None when it succeeded."""
-    if TRUSTED_TEXT in output:
-        return None
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    return next((line for line in lines if any(text in line for text in TRUST_FAILED)),
-                "no answer")
+def trust_failure(output: str, address: str) -> str | None:
+    """Why `trust <address>` failed, None when it succeeded."""
+    succeeded, failed = trust_patterns(address)
+    found = find_result(output, succeeded, failed)
+    if found is None:
+        return "no answer"
+    return None if found[0] is succeeded else found[1]
 
 
 class BluetoothctlSession:
@@ -325,36 +388,42 @@ class KeyboardAgent:
             session = self._spawn()
         except OSError as error:
             raise ValueError(f"Bluetooth could not be used: {error}") from error
-        self._output = ""
+        self._reader = AgentOutput()
         try:
             step = min(timeout, STEP_SECONDS)
-            if self._wait(session, (AGENT_TEXT,), (), step) is None:
+            if self._wait(session, (AGENT_REGISTERED,), step) is None:
                 raise ValueError("The Bluetooth agent could not be registered")
             session.write("default-agent\n")
-            answer = self._wait(session, (DEFAULT_AGENT_TEXT,), (DEFAULT_AGENT_FAILED,), step)
-            if answer != DEFAULT_AGENT_TEXT:
-                raise ValueError("Bluetooth refused the default agent request"
-                                 f" ({self._line_with(DEFAULT_AGENT_FAILED) or 'no answer'})")
+            found = self._wait(session, (DEFAULT_AGENT_OK, DEFAULT_AGENT_FAILED), step)
+            if found is None or found[0] is not DEFAULT_AGENT_OK:
+                reason = found[1] if found else "no answer"
+                raise ValueError(f"Bluetooth refused the default agent request ({reason})")
             session.write(f"pair {address}\n")
             self._converse(session, address, ask_pin, timeout)
             session.write(f"trust {address}\n")
-            self._wait(session, (TRUSTED_TEXT,), TRUST_FAILED, step)
-            failure = trust_failure(self._output)
+            succeeded, failed = trust_patterns(address)
+            found = self._wait(session, (succeeded, failed), step)
             session.write("quit\n")
-            if failure is not None:
-                raise ValueError(f"Paired {address} but could not trust it: {failure}")
+            if found is None or found[0] is not succeeded:
+                reason = found[1] if found else "no answer"
+                raise ValueError(f"Paired {address} but could not trust it: {reason}")
         finally:
             session.close()
 
-    def _wait(self, session, done: tuple[str, ...], failed: tuple[str, ...],
-              timeout: float) -> str | None:
-        """Read until one of the texts appears (returned) or the time is up (None)."""
-        self._output = ""
+    def _wait(self, session, patterns: tuple[re.Pattern, ...],
+              timeout: float) -> tuple[re.Pattern, str] | None:
+        """Read until a whole segment matches one of the patterns, or the time is up (None)."""
         deadline = self._clock() + timeout
         while True:
-            for text in (*done, *failed):
-                if text in self._output:
-                    return text
+            finished, unfinished = self._reader.take()
+            questions = tuple(pattern for pattern in patterns if pattern in QUESTIONS)
+            candidates = [(segment, patterns) for segment in finished]
+            candidates += [(segment, questions) for segment in unfinished]
+            for segment, allowed in candidates:
+                for pattern in allowed:
+                    if pattern.fullmatch(segment):
+                        self._reader.consume_partial()
+                        return pattern, segment
             chunk = session.read(max(0.0, min(0.5, deadline - self._clock())))
             if chunk is None:
                 if self._clock() >= deadline:
@@ -362,29 +431,27 @@ class KeyboardAgent:
                 continue
             if chunk == "":
                 raise ValueError("bluetoothctl ended unexpectedly")
-            self._output += chunk
-
-    def _line_with(self, text: str) -> str | None:
-        return next((line.strip() for line in self._output.splitlines() if text in line), None)
+            self._reader.feed(chunk)
 
     def _converse(self, session, address: str, ask_pin: AskPin, timeout: float) -> None:
-        prompts = (PAIRED_TEXT, FAILED_TEXT, CONFIRM_PROMPT, *(text for text, _k in PIN_PROMPTS))
+        kinds = {PIN_PROMPT: "pin", PASSKEY_PROMPT: "passkey"}
         while True:
-            seen = self._wait(session, (PAIRED_TEXT,), prompts[1:], timeout)
-            if seen is None:
+            found = self._wait(
+                session, (PAIRED, PAIR_FAILED, CONFIRM_PROMPT, PIN_PROMPT, PASSKEY_PROMPT), timeout
+            )
+            if found is None:
                 session.write(f"cancel-pairing {address}\n")
                 raise ValueError(f"Could not pair {address}: no answer from the device")
-            if seen == PAIRED_TEXT:
+            pattern, line = found
+            if pattern is PAIRED:
                 return
-            if seen == FAILED_TEXT:
-                line = self._line_with(FAILED_TEXT)
+            if pattern is PAIR_FAILED:
                 raise ValueError(f"Could not pair {address}: {line}. Check the PIN and try again")
-            if seen == CONFIRM_PROMPT:
+            if pattern is CONFIRM_PROMPT:
                 session.write("no\n")
                 continue
-            kind = dict(PIN_PROMPTS)[seen]
             try:
-                pin = ask_pin(kind)
+                pin = ask_pin(kinds[pattern])
             except ValueError:
                 session.write(f"cancel-pairing {address}\n")
                 raise
@@ -470,7 +537,7 @@ class BluetoothControl:
                 f"Could not pair {address}: {failure}. Put the device in pairing mode and try"
                 f" again, or pair it once by hand: bluetoothctl pair {address}"
             )
-        failure = trust_failure(self._run(["trust", address], 10).stdout)
+        failure = trust_failure(self._run(["trust", address], 10).stdout, address)
         if failure is not None:
             raise ValueError(f"Paired {address} but could not trust it: {failure}")
 

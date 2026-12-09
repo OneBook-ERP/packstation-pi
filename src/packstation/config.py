@@ -68,8 +68,8 @@ class StationConfig:
         band = self.scale_stable_band_g
         if isinstance(band, bool) or not isinstance(band, int) or not low <= band <= high:
             raise ValueError(
-                f"scale_stable_band_g must be a whole number of grams from {low} to {high}"
-                f" (and below half the item tolerance to matter), got {band!r}"
+                f"scale_stable_band_g must be a whole number of grams from {low} to {high},"
+                f" got {band!r}"
             )
         if not 0 < self.scale_stale_after_s < HOLD_MS / 1000:
             raise ValueError(

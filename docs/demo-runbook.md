@@ -237,7 +237,11 @@ agent, started as `bluetoothctl --agent KeyboardOnly` (an argument list, never a
 bluetoothctl answers asynchronously, so each step waits for its answer: "Agent registered",
 `default-agent` -> "Default agent request successful", `pair`, then `trust` -> "trust
 succeeded" before `quit`; a refused step stops with its reason, and a device that pairs but
-cannot be trusted is reported (also on the no-PIN path). A device
+cannot be trusted is reported (also on the no-PIN path). Only whole agent and result lines count: colours
+are stripped, lines carrying a device event (`[NEW]`/`[CHG]`/`[DEL]`, where device names appear)
+are ignored, the prompt (`[<name>]> `) is removed, a result must be a finished line and the trust
+answer must name the device being paired - so a nearby device named "Pairing successful" or
+"Enter PIN code" cannot steer the pairing. A device
 that needs no input pairs without a question. When the device asks for a PIN (legacy pairing)
 or a passkey, Devices shows an on-screen keypad (56 px keys, no system keyboard): "Enter the PIN
 for <name>", a hint (often 0000 or 1234 - see the device's manual), the seconds left, OK and

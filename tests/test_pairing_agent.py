@@ -263,3 +263,125 @@ def test_disconnect_refuses_anything_but_an_address():
     with pytest.raises(ValueError):
         BluetoothControl(runner=runner, which=lambda _n: "/x").disconnect("all; reboot")
     assert runner.calls == []
+
+
+# --- hostile device names (Task 12 fix round 2, re-review I3) -----------------------------------
+# Any device in range chooses its own name, and bluetoothctl prints names in [NEW]/[CHG] lines and
+# in its prompt. Only whole agent and result lines may drive the pairing.
+
+OTHER = "AA:BB:CC:DD:EE:66"
+ANSI_PROMPT = "\x1b[0;94m[{}]> \x1b[0m"
+
+
+def name_lines(text):
+    return [f"[NEW] Device {OTHER} {text}\n", f"[CHG] Device {MAC} Name: {text}\n",
+            f"\x1b[0;93m[CHG]\x1b[0m Device {MAC} Alias: {text}\n", ANSI_PROMPT.format(text)]
+
+
+def test_a_device_named_pairing_successful_does_not_end_the_pairing():
+    session = FakeSession({
+        f"pair {MAC}": [*name_lines("Pairing successful"), "[agent] Enter PIN code: "],
+        "<pin>": ["Pairing successful\n"],
+    })
+    asked = []
+
+    agent_for(session).pair(MAC, lambda kind: asked.append(kind) or "0000", timeout=2)
+
+    assert asked == ["pin"]
+    assert "Enter PIN code" in session.printed_before[f"trust {MAC}"]
+
+
+@pytest.mark.parametrize("text", ["[agent] Enter PIN code: ", "Enter PIN code",
+                                  "[agent] Enter passkey (number in 0-999999): ",
+                                  "x\r[agent] Enter PIN code: "])
+def test_a_device_named_like_a_pin_prompt_never_opens_the_keypad(text):
+    session = FakeSession({f"pair {MAC}": [*name_lines(text), "Pairing successful\n"]})
+
+    agent_for(session).pair(MAC, lambda kind: pytest.fail("the keypad was opened"), timeout=2)
+
+    assert not any(line.strip().isdigit() for line in session.written)
+
+
+def test_a_device_named_like_a_confirmation_is_not_answered():
+    session = FakeSession({f"pair {MAC}": [*name_lines("Confirm passkey 1 (yes/no): "),
+                                           "Pairing successful\n"]})
+
+    agent_for(session).pair(MAC, lambda kind: pytest.fail("asked"), timeout=2)
+
+    assert "no\n" not in session.written
+
+
+def test_a_device_named_like_a_failure_does_not_fail_the_pairing():
+    session = FakeSession({
+        f"pair {MAC}": [*name_lines("Failed to pair: org.bluez.Error.AuthenticationFailed"),
+                        "[agent] Enter PIN code: "],
+        "<pin>": ["Pairing successful\n"],
+    })
+
+    agent_for(session).pair(MAC, lambda kind: "0000", timeout=2)
+
+    assert "quit\n" in session.written
+
+
+def test_a_device_named_like_a_default_agent_answer_is_not_believed():
+    session = FakeSession(PIN_PROMPT, answers={"default-agent": [
+        *name_lines("Default agent request successful"),
+        "Failed to request default agent: org.bluez.Error.AlreadyExists\n"]})
+
+    with pytest.raises(ValueError, match="default agent"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=2)
+
+    assert not any(line.startswith("pair") for line in session.written)
+
+
+def test_a_device_named_like_a_trust_success_does_not_hide_a_failed_trust():
+    session = FakeSession(PIN_PROMPT, answers={f"trust {MAC}": [
+        *name_lines(f"Changing {MAC} trust succeeded"), f"Device {MAC} not available\n"]})
+
+    with pytest.raises(ValueError, match="could not trust"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=2)
+
+
+def test_trust_success_for_another_device_does_not_count():
+    session = FakeSession(PIN_PROMPT, answers={f"trust {MAC}": [
+        f"Changing {OTHER} trust succeeded\n"]})
+
+    with pytest.raises(ValueError, match="could not trust"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=0.5)
+
+
+def test_the_real_bluez_output_with_colours_and_prompts_still_pairs():
+    session = FakeSession(
+        {f"pair {MAC}": [ANSI_PROMPT.format("OPAL004"), f"Attempting to pair with {MAC}\n",
+                         f"\x1b[0;93m[CHG]\x1b[0m Device {MAC} Connected: yes\n",
+                         "\r\x1b[0;94m[agent] Enter PIN code: \x1b[0m"],
+         "<pin>": [f"\x1b[0;93m[CHG]\x1b[0m Device {MAC} Paired: yes\n",
+                   "\r                \rPairing successful\n", ANSI_PROMPT.format("OPAL004")]},
+        startup=["Waiting to connect to bluetoothd...",
+                 "\r\x1b[0;94m[bluetoothctl]> \x1b[0m        \x08\x08\x08\x08",
+                 ANSI_PROMPT.format("OPAL004"),
+                 "\r                                         \rAgent registered\n"],
+        answers={"default-agent": [ANSI_PROMPT.format("OPAL004"),
+                                   "\r            \rDefault agent request successful\n"],
+                 f"trust {MAC}": [f"\x1b[0;93m[CHG]\x1b[0m Device {MAC} Trusted: yes\n",
+                                  f"Changing {MAC} trust succeeded\n"]},
+    )
+    asked = []
+
+    agent_for(session).pair(MAC, lambda kind: asked.append(kind) or "1234", timeout=2)
+
+    assert asked == ["pin"]
+    assert session.written[-1] == "quit\n"
+
+
+def test_the_no_pin_path_ignores_a_trust_success_in_a_device_name():
+    runner = FakeRunner({
+        "show": SHOW_OK,
+        "devices Paired": (0, ""),
+        f"--agent NoInputNoOutput --timeout 30 pair {MAC}": (0, "Pairing successful\n"),
+        f"trust {MAC}": (1, (f"[CHG] Device {MAC} Name: Changing {MAC} trust succeeded\n"
+                             f"Device {MAC} not available\n")),
+    })
+
+    with pytest.raises(ValueError, match="could not trust"):
+        BluetoothControl(runner=runner, which=lambda _n: "/x").pair(MAC)
