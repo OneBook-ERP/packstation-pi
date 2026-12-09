@@ -20,6 +20,7 @@ ACTIVE_ITEM = "active_item"
 ITEM_NOTICE = "item_notice"
 BADGE_HASHING = "badge_hashing"
 OPERATORS_PULLED_AT = "operators_pulled_at"
+BADGE_ATTEMPTS = "badge_attempts"
 OPERATOR_COLUMNS = (
     "operator_id", "full_name", "role", "pin_salt", "pin_iterations", "pin_hash", "badge_hash"
 )
@@ -526,6 +527,28 @@ class CartonStore:
             self._connection.execute(
                 "DELETE FROM operator_lockouts WHERE operator_id = ?", (operator_id,)
             )
+
+    def get_badge_attempts(self) -> tuple[int, datetime | None, datetime | None]:
+        """Unknown badges in the current window: (count, window start, cooldown end)."""
+        value = self.get_metadata(BADGE_ATTEMPTS)
+        if not value:
+            return 0, None, None
+        data = json.loads(value)
+        since, until = data.get("since"), data.get("until")
+        return (
+            int(data.get("failures", 0)),
+            datetime.fromisoformat(since) if since else None,
+            datetime.fromisoformat(until) if until else None,
+        )
+
+    def set_badge_attempts(
+        self, failures: int, since: datetime | None, until: datetime | None
+    ) -> None:
+        self.set_metadata(BADGE_ATTEMPTS, json.dumps({
+            "failures": failures,
+            "since": self._timestamp(since) if since else None,
+            "until": self._timestamp(until) if until else None,
+        }))
 
     def add_event(
         self,

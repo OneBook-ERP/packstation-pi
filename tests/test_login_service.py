@@ -70,7 +70,8 @@ def test_the_login_screen_gets_names_but_never_a_hash(rig):
 
 def test_a_fresh_station_says_to_connect_to_the_erp_once(tmp_path):
     rig = Rig(tmp_path, login=False, with_config=True)
-    rig.config = StationConfig("PS-1", "http://erp", "key", "secret", tmp_path / "station.db")
+    rig.config = StationConfig("PS-1", "http://erp", "key", "secret", tmp_path / "station.db",
+                               login_required=True)
     rig.service = rig.build_service()
     state = rig.service.tick()
     assert state.locked
@@ -336,6 +337,8 @@ def test_the_operator_list_is_pulled_with_the_config(tmp_path):
         worker = SyncWorker(store, StationConfig("S1", erp.url, "k", "s", tmp_path / "s.db"))
         assert worker.pull_config_now()
         assert store.get_operators() == TEAM
+        pulls = [request for request in erp.requests if request[0].endswith("get_station_operators")]
+        assert pulls and all(body == {} for _path, _auth, body in pulls)  # POST only: hashes inside
         erp.operators_status = 500
         assert worker.pull_config_now()  # the item config still counts as refreshed
         assert store.get_operators() == TEAM  # a failed operator pull keeps the cache
@@ -356,3 +359,39 @@ def test_journal_and_logs_never_hold_a_pin(rig, caplog):
     for secret in ("9999", ASHA_PIN, MEERA_BADGE):
         assert secret not in text
     assert ASHA.pin_hash not in text
+
+
+def test_the_same_operator_scanning_their_badge_again_mid_carton_changes_nothing(rig):
+    assert command(rig, "login_badge", code=ASHA_BADGE)["ok"]
+    rig.weigh_packs(2)
+    rig.scale.set_weight(1000)
+    rig.service.tick()  # a pack is going on the scale
+    assert command(rig, "login_badge", code=ASHA_BADGE) == {"ok": True, "cmd": "login_badge"}
+    rig.clock.advance(1.1)
+    assert rig.service.tick().pack_count == 3  # the pack still counts: no weight reset
+    assert [event[1] for event in rig.store.events()].count("login") == 1
+
+
+def test_a_station_error_while_locking_shows_the_login_screen(rig, monkeypatch):
+    log_in(rig)
+    rig.clock.advance(15 * 60)
+
+    def broken_read():
+        raise OSError("scale gone")
+
+    monkeypatch.setattr(rig.scale, "read", broken_read)
+    state = rig.service.tick()
+    assert state.message == "Station error: OSError"
+    assert state.locked
+    assert state.operator is None
+    assert [entry["id"] for entry in state.operators] == ["OP-ASHA", "OP-MEERA", "OP-RAVI"]
+
+
+def test_a_badge_flood_pauses_badges_with_a_clear_reply_and_pins_still_work(rig):
+    for index in range(10):
+        reply = command(rig, "login_badge", code=f"TEST-BADGE-UNKNOWN-{index}")
+    assert reply["ok"] is False
+    assert reply["badge_locked_s"] == 60
+    assert reply["error"] == "Too many unknown badges - badge login paused for 60 s, use your PIN"
+    assert command(rig, "login_badge", code=ASHA_BADGE)["badge_locked_s"] == 60
+    assert command(rig, "login", operator_id="OP-ASHA", pin=ASHA_PIN)["ok"]

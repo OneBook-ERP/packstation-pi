@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -67,9 +68,14 @@ class IpcServer:
         self._loop.call_soon_threadsafe(self._broadcast, line)
 
     async def _open(self) -> None:
-        self._socket_path.parent.mkdir(parents=True, exist_ok=True)
+        """The socket carries PINs and gates login: only the station user may connect."""
+        directory = self._socket_path.parent
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.stat().st_uid == os.getuid():
+            directory.chmod(0o700)
         self._socket_path.unlink(missing_ok=True)
         self._server = await asyncio.start_unix_server(self._serve_client, str(self._socket_path))
+        self._socket_path.chmod(0o600)
 
     async def _close(self) -> None:
         self._server.close()

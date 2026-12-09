@@ -315,11 +315,15 @@ class StationService:
         with contextlib.suppress(Exception):
             self._open = self._store.current_open_carton()
         base = self._last_state or StationState.blank()
+        login_fields = {}
+        with contextlib.suppress(Exception):
+            login_fields = self._login_fields()  # never keep a logged-out operator on screen
         return replace(
             base,
             verdict=str(State.SCALE_UNAVAILABLE),
             weight_g=None,
             message=f"Station error: {type(error).__name__}",
+            **login_fields,
         )
 
     def close_carton(self, partial: bool = False) -> CartonRecord:
@@ -559,15 +563,22 @@ class StationService:
 
     def _dispatch_login(self, name: str, request: dict) -> None:
         """Log in, out, or note a touch; a PIN is checked outside the service lock."""
+        before = self._login.current
         if name == "login":
-            self._after_login(self._login.login(request.get("operator_id"), request.get("pin")))
+            self._after_login(before, self._login.login(request.get("operator_id"), request.get("pin")))
         elif name == "login_badge":
-            self._after_login(self._login.login_badge(request.get("code")))
+            self._after_login(before, self._login.login_badge(request.get("code")))
         elif name == "logout":
             self._login.logout()
 
-    def _after_login(self, operator: CachedOperator) -> None:
-        """A pack already on the scale must be lifted first; taking over an open carton is journalled."""
+    def _after_login(self, before: CachedOperator | None, operator: CachedOperator) -> None:
+        """A pack already on the scale must be lifted first; taking over an open carton is journalled.
+
+        The operator already logged in scanning their badge (or typing their PIN) again changes
+        nothing: the pack going on the scale still counts.
+        """
+        if before is not None and before.operator_id == operator.operator_id:
+            return
         with self._lock:
             self._reset_weight = (self._last_weight,)
             self._counter_key = None
@@ -1014,14 +1025,20 @@ class StationService:
             devices=self._device_statuses(),
             label_job=self._label_job,
             reduce_motion=self._config.reduce_motion,
-            login_required=self._login.required,
-            operator=self._login.current.public() if self._login.current else None,
-            locked=self._login.is_locked,
-            operators=self._login.tiles() if self._login.required else [],
-            lockouts=self._login.lockouts() if self._login.required else {},
-            login_message=self._login_message(),
-            carton_operator=self._carton_operator(),
+            **self._login_fields(),
         )
+
+    def _login_fields(self) -> dict:
+        current = self._login.current
+        return {
+            "login_required": self._login.required,
+            "operator": current.public() if current else None,
+            "locked": self._login.is_locked,
+            "operators": self._login.tiles() if self._login.required else [],
+            "lockouts": self._login.lockouts() if self._login.required else {},
+            "login_message": self._login_message(),
+            "carton_operator": self._carton_operator(),
+        }
 
     def _shown_item_name(self, item_config: dict | None) -> str:
         """The open carton's own item name, otherwise the active item's."""

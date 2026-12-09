@@ -95,3 +95,46 @@ def test_the_units_are_installed_with_the_simulation_flags(home):
     operator_app = (home / ".config/systemd/user/packstation-ui.service").read_text()
     assert "Restart=always" in operator_app
     assert "WAYLAND_DISPLAY=wayland-0" in operator_app
+
+
+ROTATE_LINE = "wlr-randr --output DSI-1 --transform 180 &\n"
+
+
+def test_a_rotation_line_in_autostart_is_always_kept(home):
+    autostart_path(home).write_text(ROTATE_LINE + OTHER_LINES)
+
+    run_installer_function(home, "install_autostart")
+    run_installer_function(home, "install_autostart")
+
+    assert autostart_path(home).read_text() == ROTATE_LINE + OTHER_LINES + UI_LINE + "\n"
+
+
+def config_values(home):
+    import json
+
+    return json.loads((home / "packstation/config.json").read_text())
+
+
+def test_a_new_install_writes_login_required_true_explicitly(home):
+    (home / "packstation").mkdir()
+
+    run_installer_function(home, "install_config")
+
+    assert config_values(home)["login_required"] is True
+    assert (home / "packstation/config.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_an_upgrade_never_adds_login_required_to_an_existing_config(home):
+    import json
+
+    from packstation.config import StationConfig
+
+    (home / "packstation").mkdir()
+    existing = {"station_code": "S1", "erp_url": "http://erp", "api_key": "k", "api_secret": "s",
+                "db_path": str(home / "packstation/station.db")}
+    (home / "packstation/config.json").write_text(json.dumps(existing))
+
+    run_installer_function(home, "install_config")
+
+    assert config_values(home) == existing
+    assert StationConfig.from_file(home / "packstation/config.json").login_required is False

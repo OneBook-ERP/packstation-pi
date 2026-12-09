@@ -61,12 +61,12 @@ class StubErp:
                 pass
 
             def do_GET(self):
-                if self.path.endswith("get_station_operators") and erp.operators is not None:
-                    return self._reply({"message": erp.operators})
                 self._reply({"message": erp.config})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path.endswith("get_station_operators"):
+                    return self._reply({"message": erp.operators})  # None: no operators yet
                 carton = body["carton"]
                 code = carton["carton_code"]
                 erp.posts.append(code)

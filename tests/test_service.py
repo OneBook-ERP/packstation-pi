@@ -974,3 +974,25 @@ def test_the_default_label_is_100_by_75_mm(rig):
     rig.service.close_partial()
 
     assert "^PW800^LL600" in rig.printer.sent[0].decode("ascii")
+
+
+def test_the_socket_and_its_directory_are_private(rig, tmp_path):
+    import os
+    import stat
+
+    directory = Path(tempfile.mkdtemp(dir="/tmp", prefix="ps"))
+    socket_path = directory / "run" / "ui.sock"
+    old = os.umask(0o002)  # a lax umask must not leak into the socket's mode
+    try:
+        server = IpcServer(socket_path, rig.service.handle_command)
+        server.start()
+        try:
+            assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
+        finally:
+            server.stop()
+    finally:
+        os.umask(old)
+        import shutil
+
+        shutil.rmtree(directory)

@@ -193,7 +193,28 @@ def test_logging_in_hides_the_login_screen_and_shows_the_operator_chip(window, c
     assert window.operator_button.name_text == "Asha Kumar"
     assert window.operator_button.hint_text == "Log out"
     window.operator_button.click()
+    assert "logout" not in client.commands  # one stray tap never logs out
+    assert window.operator_button.hint_text == "Tap again to log out"
+    window.operator_button.click()
     assert client.commands[-1] == "logout"
+
+
+def test_a_second_tap_after_three_seconds_asks_again(window, client, clock):
+    show(client, LOGGED_IN)
+    window.operator_button.click()
+    clock.now += 3.5
+    window.operator_button.click()
+    assert "logout" not in client.commands
+    assert window.operator_button.hint_text == "Tap again to log out"
+    clock.now += 1
+    window.operator_button.click()
+    assert client.commands[-1] == "logout"
+
+
+def test_the_logout_question_goes_away_on_its_own(window, client, qtbot):
+    show(client, LOGGED_IN)
+    window.operator_button.click()
+    qtbot.waitUntil(lambda: window.operator_button.hint_text == "Log out", timeout=4000)
 
 
 def test_a_supervisor_chip_says_so(window, client):
@@ -289,6 +310,21 @@ def test_skip_label_asks_twice_then_for_a_supervisor(window, client):
     assert payload["reason"]
 
 
+def test_no_supervisor_at_this_station_says_whom_to_ask(window, client):
+    no_supervisor = [entry for entry in TILES if not entry["supervisor"]]
+    switch_item(window, client, replace(LOGGED_IN, operators=no_supervisor))
+    overlay = window.supervisor_overlay
+    assert overlay.isVisible()
+    assert overlay.panel.tiles.buttons == []
+    assert overlay.panel.status_text() == (
+        "No supervisor is available at this station - ask the line manager")
+
+
+def test_the_login_screen_still_asks_to_tap_a_name(window, client):
+    show(client)
+    assert window.login_overlay.panel.status_text() == "Tap your name, or scan your badge"
+
+
 def test_cancel_closes_the_supervisor_confirmation_without_a_command(window, client):
     switch_item(window, client)
     window.supervisor_overlay.cancel_button.click()
@@ -316,6 +352,19 @@ def test_a_badge_scan_logs_in(window, client, clock):
     show(client)
     scan(window, clock, TEST_BADGE)
     assert client.payloads[-1] == {"cmd": "login_badge", "code": TEST_BADGE}
+
+
+def test_a_refused_badge_says_why_on_the_login_screen(window, client, qtbot):
+    show(client)
+    panel = window.login_overlay.panel
+    paused = "Too many unknown badges - badge login paused for 60 s, use your PIN"
+    client.reply_received.emit({"ok": False, "cmd": "login_badge", "error": paused,
+                                "badge_locked_s": 60})
+    assert panel.status_text() == paused
+    show(client)  # the next state push keeps it
+    assert panel.status_text() == paused
+    panel.badge_notice_timer.timeout.emit()
+    assert panel.status_text() == "Tap your name, or scan your badge"
 
 
 def test_slow_typing_is_not_a_badge_and_enter_never_presses_a_button(window, client, clock):
@@ -453,3 +502,26 @@ def test_refreshing_from_the_login_screen_shows_progress_and_a_failure(window, c
     show(client, operators=[], login_message="No operators loaded - connect to ERP once")
     assert overlay.refresh_button.text() == "Refresh from ERP"
     assert "Could not reach the ERP" in overlay.info_text()
+
+
+@pytest.mark.parametrize("size", [(800, 480), (1024, 600)])
+def test_the_no_supervisor_and_badge_pause_texts_fit_with_wide_fonts(qtbot, client, clock,
+                                                                       wide_fonts, size):
+    window = make_window(qtbot, client, clock, size)
+    no_supervisor = [entry for entry in TILES if not entry["supervisor"]]
+    switch_item(window, client, replace(LOGGED_IN, operators=no_supervisor))
+    qtbot.wait(20)
+    assert window.supervisor_overlay.isVisible()
+    assert_status_fits(window.supervisor_overlay.panel)
+    show(client)
+    client.reply_received.emit({"ok": False, "cmd": "login_badge", "badge_locked_s": 60,
+                                "error": "Too many unknown badges - badge login paused for 60 s,"
+                                         " use your PIN"})
+    qtbot.wait(20)
+    assert_status_fits(window.login_overlay.panel)
+
+
+def assert_status_fits(panel):
+    label = panel.status_label
+    assert label.isVisible()
+    assert label.heightForWidth(label.width()) <= label.height(), label.text()

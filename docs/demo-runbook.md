@@ -12,14 +12,16 @@ The same two commands upgrade a running station. The installer:
 
 - creates `~/packstation/venv` and installs the package;
 - writes `~/packstation/config.json` only when it is missing (mode 600), with operator login on
-  (`login_required`, see "Operator login");
+  (`"login_required": true` written explicitly, see "Operator login"); an existing config is never
+  changed;
 - installs the user units `packstation.service` (the weighing service, enabled) and
   `packstation-ui.service` (the operator app, `Restart=always`, restarts within 2 s of a crash);
 - adds ONE line to `~/.config/labwc/autostart`, `systemctl --user start packstation-ui.service`
   followed by the marker comment `# managed by packstation install.sh`. Re-running replaces only
   that marked line (and the exact direct-launch line an older installer wrote); every other line
-  in the file is left alone. The app is started by systemd, not by labwc, so it can only run
-  inside the graphical session;
+  in the file is left alone, including a display rotation line (for example
+  `wlr-randr --output DSI-1 --transform 180`). The app is started by systemd, not by labwc, so it
+  can only run inside the graphical session;
 - reloads systemd and restarts both units, so an upgrade takes effect at once.
 
 Give the installer the same simulation flags every time, because it rewrites the unit file:
@@ -122,8 +124,10 @@ needs a service started with `--simulate-scale` (or `--simulate`) and a socket p
 
 ## Operator login
 
-Every new station requires a login (`"login_required": true`, the default and what the installer
-writes). Operators are Pack Operators in ERPNext (operator id, name, Operator or Supervisor, all
+Every new station requires a login: the installer writes `"login_required": true` into a new
+config. A config without the key (a station upgraded from before login) keeps working without a
+login, so an upgrade never stops the line; add `"login_required": true` once its operators are set
+up in ERPNext. Operators are Pack Operators in ERPNext (operator id, name, Operator or Supervisor, all
 stations or a list, enabled); set each PIN (4 to 6 digits) and, optionally, the ID badge with
 **Set PIN** / **Set Badge** on the operator form. ERPNext keeps only salted PBKDF2 hashes; the
 station pulls them with its item config (every 10 s and on Refresh) and checks logins offline, so
@@ -134,26 +138,35 @@ a station must have reached ERPNext once. A fresh station that never did shows "
   barcode scanner that types the code and Enter; nothing to configure). A badge scanned while
   someone else is logged in takes over the station.
 - Five wrong PINs in a row lock that operator for 60 s (shown as a countdown; survives a restart).
+- Ten unknown badges within a minute pause badge login at the station for 60 s ("Too many unknown
+  badges - badge login paused for 60 s, use your PIN"); PIN login keeps working, a recognised badge
+  resets the count, and the pause survives a restart. ERPNext refuses badge codes shorter than 8
+  characters.
+- The same operator scanning their badge again while logged in changes nothing (the pack on the
+  scale still counts).
 - While nobody is logged in the screen shows the weight, but no pack is counted and no carton opens.
   A pack already on the scale at login must be lifted first.
-- Log out with the name button on the top bar. The screen locks after `auto_lock_minutes` (default
+- Log out with the name button on the top bar: the first tap asks "Tap again to log out", a second
+  tap within 3 s logs out. The screen locks after `auto_lock_minutes` (default
   15, `0` = never) without a pack or a touch. A service restart also locks.
 - An open carton survives a logout or lock and stays the opener's; the next operator to log in
   continues it (journalled as a handover). Each carton records who opened it and who closed it, and
   ERPNext stores both (Packed By, Closed By). Reprints record who asked.
 - Switching items and "Label done by hand" need a Supervisor: a logged-in supervisor does it
   directly; otherwise a supervisor taps their name and types their PIN (or scans their badge) on the
-  confirmation. The supervisor is recorded. Devices and Refresh work for every logged-in operator
+  confirmation. The supervisor is recorded. With no supervisor set up for the station the
+  confirmation says "No supervisor is available at this station - ask the line manager": keep at
+  least one supervisor (with a badge) per shift, or a dead printer stops the line. Devices and Refresh work for every logged-in operator
   (Devices only shows on the login screen once someone is logged in; Refresh works there).
 - `"label_show_operator": true` prints "PACKED BY: <name>" on the label (default off).
 - The journal is the `operator_events` table in `station.db` (logins, logouts, idle locks, wrong
   PINs, lockouts, handovers, supervisor actions); PINs and badge codes are never stored or logged.
-  `station.db` is made readable by its owner only, because it holds the hashes.
+  `station.db` is made readable by its owner only, because it holds the hashes; the socket is
+  mode 600 in a mode 700 directory, because it carries PINs.
 
 Demo and simulator without operators: set `"login_required": false` in `~/packstation/config.json`
-and restart the service; the station then works exactly as before login existed (cartons carry no
-operator). The installer never changes an existing config, so an upgraded station without the key
-asks for a login; add the key to keep the old behaviour. Over the socket:
+(or leave the key out) and restart the service; the station then works exactly as before login
+existed (cartons carry no operator). Over the socket:
 `{"cmd": "login", "operator_id": "<id>", "pin": "<pin>"}`, `{"cmd": "login_badge", "code": "<code>"}`,
 `{"cmd": "logout"}`; while nobody is logged in every carton or device command is refused with
 "Log in first" (`sim_weight` still works).

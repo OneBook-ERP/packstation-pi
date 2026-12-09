@@ -62,10 +62,7 @@ class FakeErp:
             def do_GET(self):
                 erp.requests.append((self.path, self.headers.get("Authorization"), None))
                 if self.path.endswith("get_station_operators"):
-                    if erp.operators_message is None or erp.operators_status != 200:
-                        return self._reply(erp.operators_status if erp.operators_message else 404,
-                                           {"exc": "no"})
-                    return self._reply(200, {"message": erp.operators_message})
+                    return self._reply(405, {"exc": "POST only: the reply holds hashes"})
                 if erp.config_status != 200:
                     return self._reply(erp.config_status, {"exc": "boom"})
                 self._reply(200, {"message": erp.config_message})
@@ -73,6 +70,11 @@ class FakeErp:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 erp.requests.append((self.path, self.headers.get("Authorization"), body))
+                if self.path.endswith("get_station_operators"):
+                    if erp.operators_message is None or erp.operators_status != 200:
+                        return self._reply(erp.operators_status if erp.operators_message else 404,
+                                           {"exc": "no"})
+                    return self._reply(200, {"message": erp.operators_message})
                 if self.path.endswith("update_reprint"):
                     return self._reply(*erp.reprint_reply(body))
                 carton = body["carton"]
@@ -393,7 +395,9 @@ class CountingSession:
         self.post_times = []
         self.clock = None
 
-    def post(self, *args, **kwargs):
+    def post(self, url, *args, **kwargs):
+        if url.endswith("get_station_operators"):  # the operator pull, not a carton push
+            return type("Reply", (), {"status_code": 404, "text": "", "json": dict})()
         self.post_times.append(self.clock.now)
         return type("Reply", (), {"status_code": self.post_status, "text": "", "json": dict})()
 

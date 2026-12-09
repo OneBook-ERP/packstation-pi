@@ -21,9 +21,12 @@ from operator_fixtures import (
     seed_team,
 )
 
+from packstation import operators as operators_module
 from packstation.config import StationConfig
 from packstation.operators import (
+    BADGE_COOLDOWN_S,
     LOCKOUT_S,
+    MAX_UNKNOWN_BADGES,
     MAX_WRONG_PINS,
     BadgeCapture,
     LoginManager,
@@ -397,6 +400,139 @@ def test_nothing_secret_is_logged(store, clocks, caplog):
         assert secret not in text
 
 
+# --- badge cooldown (station-wide) ---------------------------------------------------------------
+
+
+def scan_unknown(login, count):
+    replies = []
+    for index in range(count):
+        with pytest.raises(LoginRefused) as refused:
+            login.login_badge(f"TEST-BADGE-UNKNOWN-{index}")
+        replies.append(refused.value)
+    return replies
+
+
+def test_ten_unknown_badges_in_a_minute_pause_badge_login_but_not_pins(store, clocks):
+    assert (MAX_UNKNOWN_BADGES, BADGE_COOLDOWN_S) == (10, 60)
+    login = manager(store, clocks)
+    replies = scan_unknown(login, MAX_UNKNOWN_BADGES)
+    assert [str(reply) for reply in replies[:-1]] == ["Badge not recognised"] * 9
+    assert "badge login paused for 60 s" in str(replies[-1])
+    assert replies[-1].details == {"badge_locked_s": 60}
+    with pytest.raises(LoginRefused, match="paused") as refused:
+        login.login_badge(ASHA_BADGE)  # even a valid badge waits
+    assert refused.value.details["badge_locked_s"] == 60
+    with pytest.raises(LoginRefused, match="paused"):
+        login.confirm_supervisor(badge=MEERA_BADGE)
+    assert login.badge_cooldown() == 60
+    assert login.login("OP-RAVI", RAVI_PIN) == RAVI  # PIN login is unaffected
+    clocks.advance(BADGE_COOLDOWN_S)
+    assert login.badge_cooldown() == 0
+    assert login.login_badge(ASHA_BADGE) == ASHA
+
+
+def test_unknown_badges_spread_over_more_than_a_minute_never_pause(store, clocks):
+    login = manager(store, clocks)
+    for _ in range(3):
+        scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
+        clocks.advance(61)
+    assert login.badge_cooldown() == 0
+    assert login.login_badge(ASHA_BADGE) == ASHA
+
+
+def test_a_valid_badge_resets_the_unknown_badge_count(store, clocks):
+    login = manager(store, clocks)
+    scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
+    login.login_badge(ASHA_BADGE)
+    scan_unknown(login, MAX_UNKNOWN_BADGES - 1)
+    assert login.badge_cooldown() == 0
+
+
+def test_the_badge_cooldown_survives_a_restart(store, clocks):
+    scan_unknown(manager(store, clocks), MAX_UNKNOWN_BADGES - 1)
+    restarted = manager(store, clocks)
+    scan_unknown(restarted, 1)
+    assert restarted.badge_cooldown() == 60
+    clocks.advance(30)
+    again = manager(store, clocks)
+    assert again.badge_cooldown() == 30
+    with pytest.raises(LoginRefused, match="paused"):
+        again.login_badge(ASHA_BADGE)
+
+
+def test_a_clock_jump_never_makes_the_badge_cooldown_longer(store, clocks):
+    login = manager(store, clocks)
+    scan_unknown(login, MAX_UNKNOWN_BADGES)
+    clocks.wall -= timedelta(hours=5)
+    assert login.badge_cooldown() == BADGE_COOLDOWN_S
+
+
+def test_a_badge_flood_is_journalled_once_per_cooldown_and_hashes_nothing_while_paused(
+    store, clocks, monkeypatch
+):
+    login = manager(store, clocks)
+    scan_unknown(login, 50)
+    kinds = [event[1] for event in store.events()]
+    assert kinds.count("badge_rejected") == MAX_UNKNOWN_BADGES
+    assert kinds.count("badge_cooldown") == 1
+    hashed = []
+    real = operators_module.hash_secret
+    monkeypatch.setattr(operators_module, "hash_secret", lambda *a: hashed.append(1) or real(*a))
+    scan_unknown(login, 5)
+    assert hashed == []
+
+
+# --- a pull during a PIN or badge check ---------------------------------------------------------
+
+
+def pull_during_hash(monkeypatch, store, login, operators):
+    """A config pull lands while the (slow) hash runs."""
+    real = operators_module.hash_secret
+
+    def slow_hash(*arguments):
+        seed_team(store, operators)
+        login.reload()
+        return real(*arguments)
+
+    monkeypatch.setattr(operators_module, "hash_secret", slow_hash)
+
+
+def test_an_operator_removed_during_the_pin_check_is_not_logged_in(store, clocks, monkeypatch):
+    login = manager(store, clocks)
+    pull_during_hash(monkeypatch, store, login, [RAVI, MEERA])
+    with pytest.raises(LoginRefused, match="no longer"):
+        login.login("OP-ASHA", ASHA_PIN)
+    assert login.current is None
+
+
+def test_an_operator_removed_during_the_badge_check_is_not_logged_in(store, clocks, monkeypatch):
+    login = manager(store, clocks)
+    pull_during_hash(monkeypatch, store, login, [RAVI, MEERA])
+    with pytest.raises(LoginRefused, match="no longer"):
+        login.login_badge(ASHA_BADGE)
+    assert login.current is None
+
+
+def test_a_supervisor_demoted_during_the_pin_check_cannot_confirm(store, clocks, monkeypatch):
+    login = manager(store, clocks)
+    login.login("OP-ASHA", ASHA_PIN)
+    demoted = MEERA.__class__(**{**vars(MEERA), "role": "Operator"})
+    pull_during_hash(monkeypatch, store, login, [ASHA, RAVI, demoted])
+    with pytest.raises(LoginRefused, match="not a supervisor"):
+        login.confirm_supervisor("OP-MEERA", MEERA_PIN)
+
+
+def test_a_pin_changed_during_the_check_is_not_accepted(store, clocks, monkeypatch):
+    from operator_fixtures import make_operator
+
+    login = manager(store, clocks)
+    changed = make_operator("OP-ASHA", "Asha Kumar", "8642", badge=ASHA_BADGE)
+    pull_during_hash(monkeypatch, store, login, [changed, RAVI, MEERA])
+    with pytest.raises(LoginRefused, match="changed"):
+        login.login("OP-ASHA", ASHA_PIN)
+    assert login.current is None
+
+
 # --- badge capture (keyboard wedge) -----------------------------------------------------------
 
 
@@ -441,9 +577,10 @@ def test_a_slow_enter_after_a_fast_burst_still_counts_within_the_gap():
 # --- config -------------------------------------------------------------------------------------
 
 
-def test_login_settings_default_to_required_with_a_fifteen_minute_lock(tmp_path):
+def test_login_settings_default_to_off_with_a_fifteen_minute_lock(tmp_path):
+    # A station upgraded with a config that never named login_required keeps packing unlocked.
     config = StationConfig("S", "http://erp", "k", "s", tmp_path / "db")
-    assert config.login_required is True
+    assert config.login_required is False
     assert config.auto_lock_minutes == 15
     assert config.label_show_operator is False
 
@@ -456,7 +593,7 @@ def test_login_settings_are_read_and_checked(tmp_path):
     config = StationConfig.from_file(path)
     assert (config.login_required, config.auto_lock_minutes, config.label_show_operator) == (False, 5, True)
     path.write_text(json.dumps(base))
-    assert StationConfig.from_file(path).login_required is True
+    assert StationConfig.from_file(path).login_required is False
     for bad in ({"login_required": "no"}, {"auto_lock_minutes": -1}, {"auto_lock_minutes": 1.5},
                 {"auto_lock_minutes": 10_000}, {"label_show_operator": 1}):
         path.write_text(json.dumps({**base, **bad}))

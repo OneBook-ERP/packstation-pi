@@ -6,7 +6,7 @@ service over its local socket; nothing here logs a PIN or a badge code.
 
 import math
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QGridLayout,
@@ -28,6 +28,8 @@ from packstation.ui.widgets import FitButton, Overlay, make_button
 PIN_MIN, PIN_MAX = 4, 6
 DELETE = "⌫"
 TAP_NAME = "Tap your name, or scan your badge"
+BADGE_NOTICE_MS = 6000
+NO_SUPERVISOR = "No supervisor is available at this station - ask the line manager"
 ENTER_PIN = "Enter your PIN"
 TILE_HEIGHT = 64
 ACTIVITY_INTERVAL_S = 20.0
@@ -281,6 +283,13 @@ class LoginPanel(QWidget):
         self._selected: str | None = None
         self._lockouts: dict = {}
         self._notice: str | None = None
+        # Shown in place of "Tap your name" when there is no name to tap.
+        self.empty_text: str | None = None
+        # Why a scanned badge was refused, shown for a few seconds while no name is chosen.
+        self._badge_notice: str | None = None
+        self.badge_notice_timer = QTimer(self)
+        self.badge_notice_timer.setSingleShot(True)
+        self.badge_notice_timer.timeout.connect(self._clear_badge_notice)
         self._update()
 
     def selected_name(self) -> str:
@@ -308,6 +317,15 @@ class LoginPanel(QWidget):
         self.pad.shake()
         self._update()
 
+    def show_badge_refusal(self, text: str) -> None:
+        self._badge_notice = text
+        self.badge_notice_timer.start(BADGE_NOTICE_MS)
+        self._update()
+
+    def _clear_badge_notice(self) -> None:
+        self._badge_notice = None
+        self._update()
+
     def reset(self) -> None:
         self._selected = None
         self._notice = None
@@ -330,7 +348,12 @@ class LoginPanel(QWidget):
         self.name_label.set_full_text(name)
         seconds = self._lockouts.get(self._selected) if self._selected else None
         if self._selected is None:
-            text = TAP_NAME
+            if self._badge_notice:
+                text = self._badge_notice
+            elif self.empty_text and not self.tiles.buttons:
+                text = self.empty_text
+            else:
+                text = TAP_NAME
         elif seconds:
             text = lockout_text(seconds)
         else:
@@ -431,8 +454,13 @@ class LoginOverlay(Overlay):
         self.message_label.setVisible(bool(message))
 
     def handle_reply(self, reply: dict) -> None:
-        if not reply.get("ok"):
-            self.panel.show_refusal(str(reply.get("error", "Login refused")))
+        if reply.get("ok"):
+            return
+        text = str(reply.get("error", "Login refused"))
+        if reply.get("cmd") == "login_badge":
+            self.panel.show_badge_refusal(text)
+        else:
+            self.panel.show_refusal(text)
 
     def reset(self) -> None:
         self.panel.reset()
@@ -460,6 +488,7 @@ class SupervisorOverlay(Overlay):
         header.addWidget(self.title_label, 1)
         header.addWidget(self.cancel_button)
         self.panel = LoginPanel()
+        self.panel.empty_text = NO_SUPERVISOR
         self.layout_.addLayout(header)
         self.layout_.addWidget(self.panel, 1)
         self.panel.pin_entered.connect(on_confirm)

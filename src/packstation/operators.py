@@ -5,8 +5,10 @@ station (get_station_operators), so a login works offline. Nothing here ever log
 PIN or a badge code, and hashes stay in the station database (mode 600).
 
 Every wrong PIN of an operator counts towards a lockout (MAX_WRONG_PINS in a row lock that
-operator for LOCKOUT_S), whether it was typed to log in or to confirm as a supervisor. The count
-and the lockout are kept in the store, so a restart does not reset them.
+operator for LOCKOUT_S), whether it was typed to log in or to confirm as a supervisor. Unknown
+badges count station-wide: MAX_UNKNOWN_BADGES within BADGE_WINDOW_S pause badge login (not PIN
+login) for BADGE_COOLDOWN_S, and a recognised badge resets the count. Counts and lockouts are kept
+in the store, so a restart does not reset them.
 """
 
 import hashlib
@@ -24,6 +26,9 @@ OPERATOR, SUPERVISOR = "Operator", "Supervisor"
 ROLES = (OPERATOR, SUPERVISOR)
 MAX_WRONG_PINS = 5
 LOCKOUT_S = 60
+MAX_UNKNOWN_BADGES = 10
+BADGE_WINDOW_S = 60
+BADGE_COOLDOWN_S = 60
 MIN_ITERATIONS, MAX_ITERATIONS = 1_000, 5_000_000
 PIN_PATTERN = re.compile(r"[0-9]{4,6}", re.ASCII)
 BADGE_PATTERN = re.compile(r"[\x21-\x7e]{4,64}", re.ASCII)
@@ -179,12 +184,15 @@ class LoginManager:
         self._monotonic = monotonic
         self._lock = threading.RLock()
         self._attempts = threading.Lock()
+        # Badges have their own lock, so a flood of scans never queues PIN logins behind it.
+        self._badge_attempts = threading.Lock()
         self._operators: dict[str, CachedOperator] = {}
         self._hashing: BadgeHashing | None = None
         self._version: object = None
         self._current: CachedOperator | None = None
         self._last_activity = monotonic()
         self._lockouts = store.get_lockouts()
+        self._badges = store.get_badge_attempts()
         self.reload()
 
     @property
@@ -234,6 +242,11 @@ class LoginManager:
                 if seconds:
                     result[operator_id] = seconds
             return result
+
+    def badge_cooldown(self) -> int:
+        """Seconds (rounded up) until badge login works again after a flood of unknown badges."""
+        with self._lock:
+            return self._badge_locked_for()
 
     def touch(self) -> None:
         """A touch or a pack: the idle lock starts counting again."""
@@ -291,6 +304,7 @@ class LoginManager:
 
     def _start(self, operator: CachedOperator) -> CachedOperator:
         with self._lock:
+            operator = self._still_allowed(operator)
             if self._current is not None and self._current.operator_id != operator.operator_id:
                 self.logout()
             if self._current is None:
@@ -315,7 +329,18 @@ class LoginManager:
                     raise LoginRefused(f"No PIN set for {operator.full_name} - scan your badge")
             is_right = pin_matches(operator, pin)
             with self._lock:
-                return self._record_attempt(operator, is_right)
+                checked = self._record_attempt(operator, is_right)
+                return self._still_allowed(checked)
+
+    def _still_allowed(self, operator: CachedOperator) -> CachedOperator:
+        """The operator as cached now: a pull during the (slow) hash may have removed them,
+        changed their role or replaced their PIN or badge. Call with _lock held."""
+        fresh = self._operators.get(operator.operator_id)
+        if fresh is None:
+            raise LoginRefused(f"{operator.full_name} is no longer allowed at this station")
+        if (fresh.pin_hash, fresh.badge_hash) != (operator.pin_hash, operator.badge_hash):
+            raise LoginRefused("The PIN or badge was just changed in ERP - try again")
+        return fresh
 
     def _record_attempt(self, operator: CachedOperator, is_right: bool) -> CachedOperator:
         operator_id = operator.operator_id
@@ -363,16 +388,68 @@ class LoginManager:
     def _check_badge(self, code: object) -> CachedOperator:
         if not isinstance(code, str) or not BADGE_PATTERN.fullmatch(code):
             raise LoginRefused("Badge not recognised")
-        with self._attempts:
+        with self._badge_attempts:
             with self._lock:
+                seconds = self._badge_locked_for()
+                if seconds:
+                    raise self._badge_paused(seconds)
                 hashing, operators = self._hashing, list(self._operators.values())
             if hashing is None:
                 raise LoginRefused("Badges are not set up here - log in with your PIN")
             operator = find_badge(operators, code, hashing)
-            if operator is None:
-                self._store.add_event("badge_rejected", None)
-                raise LoginRefused("Badge not recognised")
-            return operator
+            with self._lock:
+                if operator is None:
+                    self._record_unknown_badge()
+                if self._badges[0]:
+                    self._badges = (0, None, None)
+                    self._store.set_badge_attempts(0, None, None)
+                return self._still_allowed(operator)
+
+    def _record_unknown_badge(self) -> None:
+        """Count an unknown badge; the journal gets at most MAX_UNKNOWN_BADGES per window plus
+        one cooldown entry, so a flood cannot grow it without bound."""
+        now = self._wall_clock()
+        failures, since, _until = self._badges
+        if since is None or not timedelta(0) <= now - since < timedelta(seconds=BADGE_WINDOW_S):
+            failures, since = 0, now
+        failures += 1
+        self._store.add_event("badge_rejected", None)
+        if failures >= MAX_UNKNOWN_BADGES:
+            until = now + timedelta(seconds=BADGE_COOLDOWN_S)
+            self._badges = (0, None, until)
+            self._store.set_badge_attempts(0, None, until)
+            self._store.add_event("badge_cooldown", None, detail=f"{failures} unknown badges")
+            LOGGER.warning("Badge login paused for %d s after %d unknown badges",
+                           BADGE_COOLDOWN_S, failures)
+            raise self._badge_paused(BADGE_COOLDOWN_S)
+        self._badges = (failures, since, None)
+        self._store.set_badge_attempts(failures, since, None)
+        raise LoginRefused("Badge not recognised")
+
+    @staticmethod
+    def _badge_paused(seconds: int) -> LoginRefused:
+        return LoginRefused(
+            f"Too many unknown badges - badge login paused for {seconds} s, use your PIN",
+            badge_locked_s=seconds,
+        )
+
+    def _badge_locked_for(self) -> int:
+        """Seconds left of the badge cooldown; a clock set back never makes it longer."""
+        failures, since, until = self._badges
+        if until is None:
+            return 0
+        now = self._wall_clock()
+        left = (until - now).total_seconds()
+        if left <= 0:
+            self._badges = (0, None, None)
+            self._store.set_badge_attempts(0, None, None)
+            return 0
+        if left > BADGE_COOLDOWN_S:
+            until = now + timedelta(seconds=BADGE_COOLDOWN_S)
+            self._badges = (failures, since, until)
+            self._store.set_badge_attempts(failures, since, until)
+            left = BADGE_COOLDOWN_S
+        return int(-(-left // 1))
 
 
 class BadgeCapture:

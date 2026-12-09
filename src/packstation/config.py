@@ -30,8 +30,10 @@ class StationConfig:
     label_width_mm: int = DEFAULT_LABEL_WIDTH_MM
     label_height_mm: int = DEFAULT_LABEL_HEIGHT_MM
     reduce_motion: bool = False
-    # Operator login: on for every new station; false turns the whole login flow off (demo, sim).
-    login_required: bool = True
+    # Operator login. A config without the key keeps the earlier unlocked flow, so an upgraded
+    # station never stops the line; new installs get "login_required": true from
+    # deploy/config.example.json.
+    login_required: bool = False
     auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES
     label_show_operator: bool = False
 
@@ -78,7 +80,7 @@ class StationConfig:
             label_width_mm=values.get("label_width_mm", DEFAULT_LABEL_WIDTH_MM),
             label_height_mm=values.get("label_height_mm", DEFAULT_LABEL_HEIGHT_MM),
             reduce_motion=values.get("reduce_motion", False),
-            login_required=values.get("login_required", True),
+            login_required=values.get("login_required", False),
             auto_lock_minutes=values.get("auto_lock_minutes", DEFAULT_AUTO_LOCK_MINUTES),
             label_show_operator=values.get("label_show_operator", False),
         )

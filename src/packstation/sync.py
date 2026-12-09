@@ -160,7 +160,8 @@ class SyncWorker:
         worth more than a log line: logins then use the cache, or none is possible yet.
         """
         try:
-            reply = self._request("get", "get_station_operators", None)
+            # POST: the reply holds hashes, and a GET could be kept by a caching proxy.
+            reply = self._request("post", "get_station_operators", {})
             if reply.status_code != 200:
                 raise ValueError(f"status {reply.status_code}")
             operators, hashing = parse_operator_reply(reply.json()["message"])

@@ -148,6 +148,8 @@ NO_LONGER_AVAILABLE = "That action is no longer available"
 ITEM_BUTTON_WIDTH = {False: 210, True: 300}
 OPERATOR_BUTTON_WIDTH = {False: 150, True: 170}
 LOG_OUT_HINT = "Log out"
+CONFIRM_LOG_OUT_HINT = "Tap again to log out"
+LOG_OUT_CONFIRM_S = 3.0
 SUPERVISOR_LOG_OUT_HINT = "Supervisor - Log out"
 SUPERVISOR_COMMANDS = ("select_item", "skip_label")
 
@@ -186,6 +188,7 @@ class OperatorWindow(QWidget):
     notice_milliseconds = 4000
     stale_milliseconds = 3000
     refresh_milliseconds = 30000
+    logout_confirm_milliseconds = int(LOG_OUT_CONFIRM_S * 1000)
 
     def __init__(self, client, clock=time.monotonic):
         super().__init__()
@@ -203,6 +206,8 @@ class OperatorWindow(QWidget):
         self.notice_timer = self._single_shot_timer(lambda: self.notice_label.setText(""))
         self.stale_timer = self._single_shot_timer(self._on_state_overdue)
         self.refresh_timer = self._single_shot_timer(self._end_refresh)
+        self._logout_asked_at: float | None = None
+        self.logout_timer = self._single_shot_timer(self._cancel_log_out)
         self._state: StationState | None = None
         self._pending_command: str | None = None
         self._pending_item: str | None = None
@@ -558,9 +563,13 @@ class OperatorWindow(QWidget):
         self.config_label.setVisible(operator is None or bool(self.is_wide))
         if operator is not None:
             is_supervisor = operator.get("role") == "Supervisor"
-            self.operator_button.set_item(
-                operator.get("name", ""), SUPERVISOR_LOG_OUT_HINT if is_supervisor else LOG_OUT_HINT
-            )
+            if self._logout_asked_at is not None:
+                hint = CONFIRM_LOG_OUT_HINT
+            else:
+                hint = SUPERVISOR_LOG_OUT_HINT if is_supervisor else LOG_OUT_HINT
+            self.operator_button.set_item(operator.get("name", ""), hint)
+        else:
+            self._logout_asked_at = None
             self.operator_button.setEnabled(not self._is_stale)
         if self.supervisor_overlay.isVisible():
             if self._supervisor_action_allowed(state):
@@ -577,7 +586,24 @@ class OperatorWindow(QWidget):
         self._client.send_command("login", operator_id=operator_id, pin=pin)
 
     def _log_out(self) -> None:
-        self._client.send_command("logout")
+        """The first tap asks; a second tap within LOG_OUT_CONFIRM_S logs out."""
+        asked_at, now = self._logout_asked_at, self._clock()
+        if asked_at is not None and now - asked_at <= LOG_OUT_CONFIRM_S:
+            self._cancel_log_out()
+            self._client.send_command("logout")
+            return
+        self._logout_asked_at = now
+        self.logout_timer.start(self.logout_confirm_milliseconds)
+        self._refresh_operator_chip()
+
+    def _cancel_log_out(self) -> None:
+        self.logout_timer.stop()
+        self._logout_asked_at = None
+        self._refresh_operator_chip()
+
+    def _refresh_operator_chip(self) -> None:
+        if self._state is not None:
+            self._update_login(self._state)
 
     def _on_badge(self, code: str) -> None:
         """A scanned badge confirms a pending supervisor action, or logs its owner in."""
