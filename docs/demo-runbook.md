@@ -258,8 +258,12 @@ An unstable (settling) reading restarts the hold but is not a scale fault.
 - ERPNext learns each label outcome: the Carton's Label Status (Pending, Printed, Skipped), Label
   Printed At, Label Skipped By and Label Skip Reason. A label done before the carton syncs travels
   with it; otherwise the station sends it once afterwards (`update_label`, retried like a carton
-  while ERPNext is unreachable). An ERPNext app older than this keeps every label Pending; the
-  station logs that once and keeps the outcomes until the app is upgraded. The guest
+  while ERPNext is unreachable). **Upgrade the ERPNext app BEFORE the stations.** Known gap: a
+  station running this code against an older app gets Frappe's 417 "Failed to get method" for
+  `update_label` (not a 404), marks those outcomes `rejected 417` and does not resend them, so
+  they stay Pending in ERPNext. Recovery: after upgrading the app, run
+  `sqlite3 ~/packstation/station.db "UPDATE cartons SET label_synced = NULL WHERE label_synced LIKE 'rejected%'"`
+  and restart the service. (To be fixed: treat 417 like 404 and retry.) The guest
   `lookup_carton` does not show who skipped a label or why.
 - "Void carton" is journalled (`void` in `operator_events`: operator, carton code, pack count and
   reason); the voided carton is never synced.
