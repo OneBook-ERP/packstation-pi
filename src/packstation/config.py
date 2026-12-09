@@ -10,13 +10,16 @@ from packstation.printing.label import (
     LabelSize,
 )
 from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS
-from packstation.weighing import HOLD_MS
+from packstation.weighing import DEFAULT_STABLE_BAND_G, HOLD_MS
 
 DEFAULT_SCALE_STALE_AFTER_S = DEFAULT_STALE_AFTER_SECONDS
 LABEL_WIDTH_RANGE_MM = (50, 120)
 LABEL_HEIGHT_RANGE_MM = (30, 300)
 DEFAULT_AUTO_LOCK_MINUTES = 15
 AUTO_LOCK_RANGE_MINUTES = (0, 720)  # 0: never lock on idle
+# How far a reading of the 1 s hold may stray from the hold's mean. 5 g is one division of the
+# OPAL scale; the counter never uses more than half the item's tolerance.
+STABLE_BAND_RANGE_G = (1, 50)
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,7 @@ class StationConfig:
     login_required: bool = False
     auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES
     label_show_operator: bool = False
+    scale_stable_band_g: int = DEFAULT_STABLE_BAND_G
 
     @property
     def label_size(self) -> LabelSize:
@@ -60,6 +64,13 @@ class StationConfig:
             raise ValueError(
                 f"auto_lock_minutes must be a whole number from {low} (never) to {high}, got {minutes!r}"
             )
+        low, high = STABLE_BAND_RANGE_G
+        band = self.scale_stable_band_g
+        if isinstance(band, bool) or not isinstance(band, int) or not low <= band <= high:
+            raise ValueError(
+                f"scale_stable_band_g must be a whole number of grams from {low} to {high}"
+                f" (and below half the item tolerance to matter), got {band!r}"
+            )
         if not 0 < self.scale_stale_after_s < HOLD_MS / 1000:
             raise ValueError(
                 f"scale_stale_after_s must be above 0 and below the {HOLD_MS / 1000:g} s hold,"
@@ -83,4 +94,5 @@ class StationConfig:
             login_required=values.get("login_required", False),
             auto_lock_minutes=values.get("auto_lock_minutes", DEFAULT_AUTO_LOCK_MINUTES),
             label_show_operator=values.get("label_show_operator", False),
+            scale_stable_band_g=values.get("scale_stable_band_g", DEFAULT_STABLE_BAND_G),
         )

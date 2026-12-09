@@ -313,6 +313,18 @@ def test_pairing_runs_pair_and_trust_with_a_no_input_agent():
     assert ["bluetoothctl", "trust", MAC] in runner.calls
 
 
+def test_pairing_without_a_pin_reports_a_device_that_could_not_be_trusted():
+    runner = FakeRunner({
+        "show": SHOW_OK,
+        "devices Paired": (0, ""),
+        f"--agent NoInputNoOutput --timeout 30 pair {MAC}": (0, "Pairing successful\n"),
+        f"trust {MAC}": (1, f"Device {MAC} not available\n"),
+    })
+
+    with pytest.raises(ValueError, match="trust"):
+        BluetoothControl(runner=runner, which=lambda _n: "/x").pair(MAC)
+
+
 def test_an_already_paired_device_is_not_paired_again():
     runner = FakeRunner({"show": SHOW_OK, "devices Paired": (0, f"Device {MAC} Scale\n")})
 
@@ -406,7 +418,7 @@ def parse_line(line):
 
 
 def test_the_bluetooth_scale_reads_lines_split_across_packets():
-    sock = FakeSocket([b"12", b"50\r\n", b"13"])
+    sock = FakeSocket([b"9\r\n", b"12", b"50\r\n", b"13"])  # the first line is dropped
     scale = BluetoothScale(MAC, parse_line, socket_factory=lambda: sock)
     try:
         deadline = time.monotonic() + 2

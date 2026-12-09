@@ -48,3 +48,18 @@ def test_label_size_can_be_configured(tmp_path):
 def test_label_size_must_be_whole_mm_within_the_printer_range(tmp_path, extra):
     with pytest.raises(ValueError, match="label_"):
         StationConfig.from_file(write_config(tmp_path, **extra))
+
+
+def test_the_stability_band_defaults_to_ten_grams(tmp_path):
+    assert StationConfig.from_file(write_config(tmp_path)).scale_stable_band_g == 10
+
+
+def test_the_stability_band_can_be_set(tmp_path):
+    config = StationConfig.from_file(write_config(tmp_path, scale_stable_band_g=20))
+    assert config.scale_stable_band_g == 20
+
+
+@pytest.mark.parametrize("value", [0, -5, 2.5, True, "10", 51])
+def test_the_stability_band_must_be_whole_grams_from_one_to_fifty(tmp_path, value):
+    with pytest.raises(ValueError, match="scale_stable_band_g"):
+        StationConfig.from_file(write_config(tmp_path, scale_stable_band_g=value))

@@ -61,11 +61,12 @@ class FakeRfcomm:
 class FakeScaleServer:
     """Hands out sockets; connect failures can be queued; streams lines to the attached one."""
 
-    def __init__(self):
+    def __init__(self, lead_in=b"25\r\n"):
         self.failures: list[OSError] = []
         self.sockets: list[FakeRfcomm] = []
         self.current: FakeRfcomm | None = None
         self.attached = threading.Event()
+        self.lead_in = lead_in  # the scale streams on: a connection starts in mid-line
 
     def factory(self):
         failure = self.failures.pop(0) if self.failures else None
@@ -75,6 +76,8 @@ class FakeScaleServer:
 
     def attach(self, sock):
         self.current = sock
+        if self.lead_in:
+            sock.peer.sendall(self.lead_in)
         self.attached.set()
 
     def send(self, data: bytes):
@@ -292,3 +295,48 @@ def test_close_stops_reconnecting(server, make_scale):
     time.sleep(0.2)
 
     assert len(server.sockets) == count
+
+
+class Recording(OpalKgParser):
+    def __init__(self):
+        super().__init__()
+        self.grams = []
+
+    def __call__(self, line):
+        reading = super().__call__(line)
+        if reading is not None:
+            self.grams.append(reading.weight_g)
+        return reading
+
+
+def test_the_first_line_after_connecting_is_dropped_as_it_may_be_cut_short(server):
+    server.lead_in = b""
+    parser = Recording()
+    scale = BluetoothScale(MAC, parser, socket_factory=server.factory, release_link=FakeRelease(),
+                           retry_delays=(0.01,))
+    try:
+        assert server.attached.wait(2)
+        server.send(b"0.525\r\n4.500\r\n")  # '0.525' may be the tail of '10.525'
+
+        assert reading_of(scale, 4500)
+        assert 525 not in parser.grams
+    finally:
+        scale.close()
+
+
+def test_a_partial_lead_in_is_neither_read_nor_reported_as_garbage(server, make_scale, caplog):
+    scale = make_scale()
+    assert server.attached.wait(2)
+    server.send(b"0.125\r\n")
+
+    assert reading_of(scale, 125)
+    assert "not understood" not in caplog.text
+    assert scale.link_state == "connected"
+
+
+def test_cr_only_line_endings_are_read(server, make_scale):
+    scale = make_scale()
+    assert server.attached.wait(2)
+    server.send(b"0.125\r0.130\r4.500\r")
+
+    assert reading_of(scale, 4500)

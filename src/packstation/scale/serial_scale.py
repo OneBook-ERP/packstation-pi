@@ -1,5 +1,6 @@
 import errno
 import logging
+import re
 import socket
 import threading
 import time
@@ -15,6 +16,20 @@ Parser = Callable[[bytes], ScaleReading | None]
 RECONNECT_DELAY_SECONDS = 0.5
 PARSER_LOG_INTERVAL_SECONDS = 10
 LOGGED_LINE_LIMIT = 80
+LINE_END = re.compile(rb"\r\n|\r|\n")
+LINE_BUFFER_LIMIT = 4096
+
+
+class LineSplitter:
+    """Bytes in, whole lines out; a line may end with CRLF, LF or CR alone."""
+
+    def __init__(self) -> None:
+        self._buffer = b""
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        *lines, self._buffer = LINE_END.split(self._buffer + chunk)
+        self._buffer = self._buffer[-LINE_BUFFER_LIMIT:]
+        return [line + b"\n" for line in lines if line.strip()]
 
 
 class SerialScale:
@@ -71,9 +86,10 @@ class SerialScale:
 
     def _read_lines(self) -> None:
         with serial.Serial(self._port, self._baud, timeout=0.1) as device:
+            lines = LineSplitter()
             while not self._stopped.is_set():
-                line = device.readline()
-                if line:
+                chunk = device.read(max(1, device.in_waiting))
+                for line in lines.feed(chunk):
                     self._accept(line)
 
     def _accept(self, line: bytes) -> None:
@@ -110,7 +126,6 @@ class SerialScale:
         )
 
 
-LINE_BUFFER_LIMIT = 4096
 RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0, 4.0, 5.0)
 SILENCE_RECONNECT_SECONDS = 2.0
 CONNECT_TIMEOUT_SECONDS = 5.0
@@ -229,7 +244,8 @@ class BluetoothScale(SerialScale):
             if self.link_state != CONNECTED:
                 self._set_link(SEARCHING, "Connected - waiting for a weight")
             connection.settimeout(0.2)
-            buffer = b""
+            lines = LineSplitter()
+            is_first_line = True  # it may be cut short: the scale was streaming already
             heard_at = time.monotonic()
             while not self._stopped.is_set():
                 try:
@@ -243,10 +259,11 @@ class BluetoothScale(SerialScale):
                 if not chunk:
                     raise OSError("The Bluetooth scale closed the connection")
                 heard_at = time.monotonic()
-                *lines, buffer = (buffer + chunk).split(b"\n")
-                buffer = buffer[-LINE_BUFFER_LIMIT:]
-                for line in lines:
-                    self._accept(line + b"\n")
+                for line in lines.feed(chunk):
+                    if is_first_line:
+                        is_first_line = False
+                        continue
+                    self._accept(line)
 
 
 class UnconfiguredScale:

@@ -27,6 +27,7 @@ from packstation.devices import (
     SIMULATED,
     DeviceChoice,
     DeviceSetup,
+    PairingTimedOut,
     describe,
     list_ports,
     make_test_label,
@@ -866,7 +867,8 @@ class StationService:
     def _ask_pairing_pin(self, device: str, address: str, kind: str) -> str | None:
         """Show the PIN request and wait for the keypad (called by the pairing agent).
 
-        Returns the PIN, or None when the operator cancels or nobody answers in time. The PIN
+        Returns the PIN, None when the operator cancels, and raises PairingTimedOut when nobody
+        answers in time. The PIN
         passes straight to the agent; it is never logged, stored or shown in the state.
         """
         with self._lock:
@@ -884,6 +886,7 @@ class StationService:
             self._pairing_answer = None
         if not answered:
             LOGGER.info("No PIN entered for %s in %g s", address, self.pin_timeout_s)
+            raise PairingTimedOut(PAIRING_TIMED_OUT)
         return pin
 
     def answer_pairing(self, pin: object, cancel: bool = False) -> None:
@@ -980,6 +983,7 @@ class StationService:
         target_g, tolerance_g, packs_per_carton = values
         packs_done = len(self._open.packs) if self._open else 0
         counter = self._counter_factory(target_g, tolerance_g, packs_per_carton - packs_done)
+        counter.set_stable_band(self._config.scale_stable_band_g)
         self._require_empty_platform(counter)
         return counter
 

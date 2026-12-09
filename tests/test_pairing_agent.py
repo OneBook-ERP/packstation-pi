@@ -7,32 +7,57 @@ records every line written to it. The PIN only ever goes to the session's input.
 import errno
 import logging
 import subprocess
+from typing import ClassVar
 
 import pytest
 
-from packstation.devices import BluetoothControl, KeyboardAgent
+from packstation.devices import BluetoothControl, KeyboardAgent, PairingTimedOut
 
 MAC = "AA:BB:CC:DD:EE:01"
 SHOW_OK = (0, "Controller DC:A6:32:D5:FB:46 (public)\n\tPowered: yes\n")
 
 
 class FakeSession:
-    """Scripted bluetoothctl: replies to a written line with output chunks."""
+    """Scripted `bluetoothctl --agent KeyboardOnly` whose answers arrive late, as on BlueZ.
 
-    def __init__(self, script):
-        self.script = dict(script)
+    Each answer is delivered only after `delay` empty reads, like the asynchronous D-Bus replies
+    of the real tool. For every line written it records what had been printed by then, so a
+    test can check that a command waited for the one before it.
+    """
+
+    STARTUP: ClassVar[list[str]] = ["Waiting to connect to bluetoothd...", "\r[bluetoothctl]> ",
+               "\r        \rAgent registered\n"]
+    ANSWERS: ClassVar[dict[str, list[str]]] = {
+        "default-agent": ["\r        \rDefault agent request successful\n"],
+        f"trust {MAC}": [f"Changing {MAC} trust succeeded\n"],
+    }
+
+    def __init__(self, script, delay=2, startup=None, answers=None):
+        self.script = {**self.ANSWERS, **(answers or {}), **script}
+        self.delay = delay
         self.written: list[str] = []
-        self.pending: list[str] = ["Agent registered\n"]
+        self.printed_before: dict[str, str] = {}
+        self.printed = ""
+        self.queue: list[list] = [[delay, chunk] for chunk in
+                                  (self.STARTUP if startup is None else startup)]
         self.closed = False
 
     def write(self, line):
         self.written.append(line)
+        self.printed_before[line.strip()] = self.printed
         for key, chunks in self.script.items():
             if line.strip() == key or (key == "<pin>" and line.strip().isdigit()):
-                self.pending.extend(chunks)
+                self.queue.extend([self.delay, chunk] for chunk in chunks)
 
     def read(self, timeout):
-        return self.pending.pop(0) if self.pending else None
+        if not self.queue:
+            return None
+        if self.queue[0][0] > 0:
+            self.queue[0][0] -= 1
+            return None
+        chunk = self.queue.pop(0)[1]
+        self.printed += chunk
+        return chunk
 
     def close(self):
         self.closed = True
@@ -66,10 +91,64 @@ def test_a_pin_request_asks_once_and_sends_the_pin_to_the_agent_only(caplog):
     agent_for(session).pair(MAC, lambda kind: asked.append(kind) or "4826", timeout=2)
 
     assert asked == ["pin"]
-    assert session.written == ["agent KeyboardOnly\n", "default-agent\n", f"pair {MAC}\n",
-                               "4826\n", f"trust {MAC}\n", "quit\n"]
+    assert session.written == ["default-agent\n", f"pair {MAC}\n", "4826\n", f"trust {MAC}\n",
+                               "quit\n"]
     assert session.closed
     assert "4826" not in caplog.text
+
+
+def test_each_command_waits_for_the_answer_to_the_one_before():
+    session = FakeSession(PIN_PROMPT, delay=3)
+
+    agent_for(session).pair(MAC, lambda kind: "4826", timeout=2)
+
+    assert "Agent registered" in session.printed_before["default-agent"]
+    assert "Default agent request successful" in session.printed_before[f"pair {MAC}"]
+    assert "Enter PIN code" in session.printed_before["4826"]
+    assert "Pairing successful" in session.printed_before[f"trust {MAC}"]
+    assert "trust succeeded" in session.printed_before["quit"]
+
+
+def test_an_agent_that_never_registers_fails_before_pairing():
+    session = FakeSession(PIN_PROMPT, startup=["Waiting to connect to bluetoothd...",
+                                               "Failed to register agent object\n"])
+
+    with pytest.raises(ValueError, match="agent"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=0.3)
+
+    assert not any(line.startswith("pair") for line in session.written)
+    assert session.closed
+
+
+def test_a_refused_default_agent_request_fails_before_pairing():
+    session = FakeSession(PIN_PROMPT, answers={
+        "default-agent": ["Failed to request default agent: org.bluez.Error.AlreadyExists\n"]})
+
+    with pytest.raises(ValueError, match="default agent"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=2)
+
+    assert not any(line.startswith("pair") for line in session.written)
+
+
+def test_a_paired_device_that_cannot_be_trusted_is_reported():
+    session = FakeSession(PIN_PROMPT, answers={f"trust {MAC}": [f"Device {MAC} not available\n"]})
+
+    with pytest.raises(ValueError, match="trust"):
+        agent_for(session).pair(MAC, lambda kind: "0000", timeout=2)
+
+    assert "quit\n" in session.written
+
+
+def test_a_pin_timeout_cancels_the_pairing_and_keeps_the_timeout_reason():
+    session = FakeSession(PIN_PROMPT)
+
+    def timed_out(kind):
+        raise PairingTimedOut("No PIN entered in time - pairing cancelled")
+
+    with pytest.raises(PairingTimedOut, match="No PIN entered in time"):
+        agent_for(session).pair(MAC, timed_out, timeout=2)
+
+    assert f"cancel-pairing {MAC}\n" in session.written
 
 
 def test_a_passkey_request_is_asked_as_a_passkey():

@@ -165,3 +165,23 @@ def test_parser_failures_are_logged_once_per_ten_seconds_with_a_short_line(pty_p
         assert wait_for(lambda: len(warnings()) == 2)
     finally:
         scale.close()
+
+
+def test_serial_scale_reads_cr_only_lines(make_scale, pty_pair):
+    scale = make_scale()
+    reading = send_until_read(scale, pty_pair[0], b"W:1250:S\r")
+    assert reading.weight_g == 1250
+
+
+def test_serial_scale_reads_lines_split_across_reads(make_scale, pty_pair):
+    scale = make_scale()
+
+    def attempt():
+        os.write(pty_pair[0], b"W:7")
+        time.sleep(0.03)
+        os.write(pty_pair[0], b"50:S\r\n")
+        time.sleep(0.05)
+        reading = scale.read()
+        return reading if reading and reading.weight_g == 750 else None
+
+    assert wait_for(attempt)

@@ -176,8 +176,9 @@ def test_an_unanswered_pin_request_times_out(pin_rig):
     worker, replies = start_pairing(pin_rig)
     worker.join(3)
 
-    assert pin_rig.bluetooth.given == [None]
+    assert pin_rig.bluetooth.given == []
     assert replies[0]["ok"] is False
+    assert replies[0]["error"] == "No PIN entered in time - pairing cancelled"
     assert pin_rig.service.tick().pairing is None
 
 
@@ -222,3 +223,23 @@ def test_a_pin_answer_never_echoes_the_pin(pin_rig):
     worker.join(3)
 
     assert "97531" not in json.dumps(reply)
+
+
+# --- the configured stability band reaches the counter -----------------------------------------
+
+
+def test_the_configured_stability_band_reaches_the_counter(tmp_path):
+    rig = Rig(tmp_path, scale_stable_band_g=4)
+    rig.scale.set_weight(1000)
+    rig.service.tick()
+
+    assert rig.service._counter.stable_band_g == 4
+
+
+def test_a_pack_that_drifts_during_the_hold_is_not_counted(rig):
+    for grams in range(990, 1016, 2):  # 2 g per tick, 0.1 s apart: 20 g/s
+        rig.scale.set_weight(grams)
+        rig.clock.advance(0.1)
+        state = rig.service.tick()
+
+    assert state.pack_count == 0

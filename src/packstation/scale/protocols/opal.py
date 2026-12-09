@@ -2,14 +2,16 @@
 
 Measured on the customer's OPAL004: about ten lines a second, each like b'0.125\\r\\n' - the
 weight in kilograms with three decimals in 5 g steps, no header, no unit and no stability flag
-(an empty platform shows 0.000 with an occasional 0.005). A unit suffix (kg or g) and LF-only
-or CR-only endings are also accepted. Anything else is a parse failure (ValueError), which the
+(an empty platform shows 0.000 with an occasional 0.005). Without a unit exactly three decimals
+are required; with a unit suffix (kg or g) fewer or more are fine. CRLF, LF and CR endings are
+all split by the transports. Anything else is a parse failure (ValueError), which the
 transport logs at most once every 10 s and which never refreshes the reading, so a scale that
 only sends garbage goes stale and shows as a fault.
 
-The scale sends no stability flag, so steadiness is derived here: a reading is stable once the
-readings of the last half second span at least a quarter second and stay within 20 g. The pack
-hold (1 s in range) still has to pass on top of that.
+The scale sends no stability flag, so motion is judged here: a reading is stable once the
+readings of the last half second span at least a quarter second and stay within 20 g (two 5 g
+divisions either way). The pack hold then also requires every reading of the whole 1 s hold to
+stay within scale_stable_band_g of the hold's mean, with no drift (see weighing.PackCounter).
 """
 
 import re
@@ -20,7 +22,10 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from packstation.scale.base import ScaleReading
 
-LINE = re.compile(r"([+-]?\d{1,4}(?:\.\d{1,4})?)\s*(kg|g)?", re.IGNORECASE)
+# Without a unit the scale always sends kilograms with three decimals, so a line cut short at
+# the start of a connection ('25' from '4.525') is refused instead of read as 25 kg.
+BARE_LINE = re.compile(r"[+-]?\d{1,4}\.\d{3}")
+UNIT_LINE = re.compile(r"([+-]?\d{1,4}(?:\.\d{1,4})?)\s*(kg|g)", re.IGNORECASE)
 LIMIT_G = 1_000_000  # 1000 kg: beyond any bench scale, so such a line is noise
 STABLE_WINDOW_S = 0.5
 STABLE_SPAN_S = 0.25
@@ -48,10 +53,12 @@ class OpalKgParser:
             raise ValueError("not ASCII") from error
         if not text:
             return None
-        match = LINE.fullmatch(text)
-        if match is None:
-            raise ValueError("not a weight in kg")
-        number, unit = match.groups()
+        if BARE_LINE.fullmatch(text):
+            number, unit = text, None
+        elif match := UNIT_LINE.fullmatch(text):
+            number, unit = match.groups()
+        else:
+            raise ValueError("not a weight in kg with three decimals")
         scale = 1 if unit and unit.lower() == "g" else 1000
         grams = int((Decimal(number) * scale).quantize(Decimal(1), rounding=ROUND_HALF_UP))
         if abs(grams) >= LIMIT_G:

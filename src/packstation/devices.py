@@ -239,6 +239,25 @@ PIN_PROMPTS = (("Enter PIN code", "pin"), ("Enter passkey", "passkey"))
 CONFIRM_PROMPT = "(yes/no)"
 PAIRED_TEXT = "Pairing successful"
 FAILED_TEXT = "Failed to pair"
+AGENT_TEXT = "Agent registered"
+DEFAULT_AGENT_TEXT = "Default agent request successful"
+DEFAULT_AGENT_FAILED = "Failed to request default agent"
+TRUSTED_TEXT = "trust succeeded"
+TRUST_FAILED = ("Failed to set trust", "not available")
+STEP_SECONDS = 10
+
+
+class PairingTimedOut(ValueError):
+    """Nobody answered the PIN request in time (as opposed to a cancel)."""
+
+
+def trust_failure(output: str) -> str | None:
+    """Why `trust` failed, None when it succeeded."""
+    if TRUSTED_TEXT in output:
+        return None
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return next((line for line in lines if any(text in line for text in TRUST_FAILED)),
+                "no answer")
 
 
 class BluetoothctlSession:
@@ -247,7 +266,7 @@ class BluetoothctlSession:
 
     def __init__(self) -> None:
         self._process = subprocess.Popen(
-            ["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ["bluetoothctl", "--agent", "KeyboardOnly"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
         self._chunks: queue.Queue[bytes] = queue.Queue()
@@ -283,10 +302,17 @@ class BluetoothctlSession:
 class KeyboardAgent:
     """Pairs one device through bluetoothctl's own agent with keyboard input.
 
-    The agent is registered as KeyboardOnly, so a device that needs a PIN (legacy pairing) or
-    a passkey asks for one; a device without input pairs with no question. The PIN is written
-    only to bluetoothctl's input: it is never logged, kept or put in an error message. A
-    cancel or no answer within the timeout cancels the pairing at BlueZ.
+    bluetoothctl is started with `--agent KeyboardOnly` (registering the agent as it starts:
+    sending `agent KeyboardOnly` afterwards races the agent bluetoothctl registers by itself,
+    seen on the Pi as "Failed to register agent object"). bluetoothctl answers asynchronously,
+    so every step waits for its answer before the next is sent: "Agent registered", then
+    `default-agent` -> "Default agent request successful", then `pair` -> a PIN or passkey
+    request, success or failure, then `trust` -> "trust succeeded", then `quit`.
+
+    A device that needs a PIN (legacy pairing) or a passkey asks for one; a device without input
+    pairs with no question. The PIN is written only to bluetoothctl's input: it is never logged,
+    kept or put in an error message. A cancel, a PIN timeout or no answer cancels the pairing at
+    BlueZ.
     """
 
     def __init__(self, spawn: Callable[[], object] = BluetoothctlSession,
@@ -299,45 +325,73 @@ class KeyboardAgent:
             session = self._spawn()
         except OSError as error:
             raise ValueError(f"Bluetooth could not be used: {error}") from error
+        self._output = ""
         try:
-            for line in ("agent KeyboardOnly", "default-agent", f"pair {address}"):
-                session.write(f"{line}\n")
+            step = min(timeout, STEP_SECONDS)
+            if self._wait(session, (AGENT_TEXT,), (), step) is None:
+                raise ValueError("The Bluetooth agent could not be registered")
+            session.write("default-agent\n")
+            answer = self._wait(session, (DEFAULT_AGENT_TEXT,), (DEFAULT_AGENT_FAILED,), step)
+            if answer != DEFAULT_AGENT_TEXT:
+                raise ValueError("Bluetooth refused the default agent request"
+                                 f" ({self._line_with(DEFAULT_AGENT_FAILED) or 'no answer'})")
+            session.write(f"pair {address}\n")
             self._converse(session, address, ask_pin, timeout)
             session.write(f"trust {address}\n")
+            self._wait(session, (TRUSTED_TEXT,), TRUST_FAILED, step)
+            failure = trust_failure(self._output)
             session.write("quit\n")
+            if failure is not None:
+                raise ValueError(f"Paired {address} but could not trust it: {failure}")
         finally:
             session.close()
 
-    def _converse(self, session, address: str, ask_pin: AskPin, timeout: float) -> None:
-        output = ""
+    def _wait(self, session, done: tuple[str, ...], failed: tuple[str, ...],
+              timeout: float) -> str | None:
+        """Read until one of the texts appears (returned) or the time is up (None)."""
+        self._output = ""
         deadline = self._clock() + timeout
         while True:
+            for text in (*done, *failed):
+                if text in self._output:
+                    return text
             chunk = session.read(max(0.0, min(0.5, deadline - self._clock())))
             if chunk is None:
                 if self._clock() >= deadline:
-                    session.write(f"cancel-pairing {address}\n")
-                    raise ValueError(f"Could not pair {address}: no answer from the device")
+                    return None
                 continue
             if chunk == "":
-                raise ValueError(f"Could not pair {address}: bluetoothctl ended")
-            output += chunk
-            if PAIRED_TEXT in output:
+                raise ValueError("bluetoothctl ended unexpectedly")
+            self._output += chunk
+
+    def _line_with(self, text: str) -> str | None:
+        return next((line.strip() for line in self._output.splitlines() if text in line), None)
+
+    def _converse(self, session, address: str, ask_pin: AskPin, timeout: float) -> None:
+        prompts = (PAIRED_TEXT, FAILED_TEXT, CONFIRM_PROMPT, *(text for text, _k in PIN_PROMPTS))
+        while True:
+            seen = self._wait(session, (PAIRED_TEXT,), prompts[1:], timeout)
+            if seen is None:
+                session.write(f"cancel-pairing {address}\n")
+                raise ValueError(f"Could not pair {address}: no answer from the device")
+            if seen == PAIRED_TEXT:
                 return
-            if FAILED_TEXT in output:
-                line = output[output.index(FAILED_TEXT):].splitlines()[0].strip()
+            if seen == FAILED_TEXT:
+                line = self._line_with(FAILED_TEXT)
                 raise ValueError(f"Could not pair {address}: {line}. Check the PIN and try again")
-            kind = next((kind for prompt, kind in PIN_PROMPTS if prompt in output), None)
-            if kind is not None:
-                output = ""
-                pin = ask_pin(kind)
-                if pin is None:
-                    session.write(f"cancel-pairing {address}\n")
-                    raise ValueError("Pairing cancelled")
-                session.write(f"{pin}\n")
-                deadline = self._clock() + timeout
-            elif CONFIRM_PROMPT in output:
-                output = ""
+            if seen == CONFIRM_PROMPT:
                 session.write("no\n")
+                continue
+            kind = dict(PIN_PROMPTS)[seen]
+            try:
+                pin = ask_pin(kind)
+            except ValueError:
+                session.write(f"cancel-pairing {address}\n")
+                raise
+            if pin is None:
+                session.write(f"cancel-pairing {address}\n")
+                raise ValueError("Pairing cancelled")
+            session.write(f"{pin}\n")
 
 
 class BluetoothControl:
@@ -416,7 +470,9 @@ class BluetoothControl:
                 f"Could not pair {address}: {failure}. Put the device in pairing mode and try"
                 f" again, or pair it once by hand: bluetoothctl pair {address}"
             )
-        self._run(["trust", address], 10)
+        failure = trust_failure(self._run(["trust", address], 10).stdout)
+        if failure is not None:
+            raise ValueError(f"Paired {address} but could not trust it: {failure}")
 
     def disconnect(self, address: str) -> None:
         """Drop the link to one device (BlueZ can leave one up that makes RFCOMM busy).

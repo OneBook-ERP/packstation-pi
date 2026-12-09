@@ -61,8 +61,8 @@ def test_every_captured_opal004_line_reads_as_125_grams():
         (b"0.125 KG\r\n", 125),
         (b"125 g\r\n", 125),
         (b"124.6g\r\n", 125),
-        (b"0.0125\r\n", 13),
-        (b"12\r\n", 12000),
+        (b"0.0125 kg\r\n", 13),
+        (b"12 kg\r\n", 12000),
     ],
 )
 def test_opal_lines_are_kilograms_rounded_to_whole_grams(line, grams):
@@ -77,7 +77,9 @@ def test_an_empty_opal_line_is_skipped_quietly(line):
 @pytest.mark.parametrize(
     "line",
     [b"abc\r\n", b"0.12.5\r\n", b"\xff\xfe\r\n", b"0.125 lb\r\n", b"ST,GS,\r\n", b"--.---\r\n",
-     b"OL\r\n", b"1e3\r\n", b"nan\r\n", b"0,125\r\n", b"5000.000\r\n", b"0.1 25\r\n"],
+     b"OL\r\n", b"1e3\r\n", b"nan\r\n", b"0,125\r\n", b"5000.000\r\n", b"0.1 25\r\n",
+     # without a unit the scale always sends three decimals; a line cut short is refused
+     b"25\r\n", b"5\r\n", b"525\r\n", b".525\r\n", b"4.52\r\n", b"0.0125\r\n", b"12\r\n"],
 )
 def test_anything_else_is_a_parse_failure(line):
     with pytest.raises(ValueError):

@@ -233,7 +233,11 @@ example `sudo apt-get install -y bluez`, `sudo rfkill unblock bluetooth && sudo 
 ### Pairing PIN keypad
 
 "Use this" on a Bluetooth device that is not paired yet pairs it through `bluetoothctl`'s own
-agent registered as KeyboardOnly (started from an argument list, never a shell string). A device
+agent, started as `bluetoothctl --agent KeyboardOnly` (an argument list, never a shell string).
+bluetoothctl answers asynchronously, so each step waits for its answer: "Agent registered",
+`default-agent` -> "Default agent request successful", `pair`, then `trust` -> "trust
+succeeded" before `quit`; a refused step stops with its reason, and a device that pairs but
+cannot be trusted is reported (also on the no-PIN path). A device
 that needs no input pairs without a question. When the device asks for a PIN (legacy pairing)
 or a passkey, Devices shows an on-screen keypad (56 px keys, no system keyboard): "Enter the PIN
 for <name>", a hint (often 0000 or 1234 - see the device's manual), the seconds left, OK and
@@ -241,7 +245,8 @@ for <name>", a hint (often 0000 or 1234 - see the device's manual), the seconds 
 6 digits. The PIN goes only to the agent's input: it is not logged, not saved in `config.json`
 or the journal, and the station state carries only the request (`pairing`: device, address,
 kind, seconds_left). Cancel, closing the dialog, or no answer within 60 s cancels the pairing at
-BlueZ (`cancel-pairing <address>`) and nothing is changed. A wrong PIN fails with BlueZ's reason
+BlueZ (`cancel-pairing <address>`) and nothing is changed; a timeout is reported as "No PIN
+entered in time - pairing cancelled". A wrong PIN fails with BlueZ's reason
 (for example `AuthenticationFailed`); tap Use this again. A device that is already paired is never
 paired again. Over the socket: `{"cmd": "pairing_pin", "pin": "0000"}` and
 `{"cmd": "pairing_cancel"}` (only while a request is shown). The keypad is unit-tested with a fake
@@ -255,13 +260,25 @@ ASCII weight in kilograms with three decimals and CRLF, for example `0.125\r\n` 
 header, no unit, no stability flag; an empty platform shows `0.000` with an occasional `0.005`.
 The station reads it with `scale_protocol` `opal_kg` (the default for a Bluetooth scale; a wired
 scale keeps `weight_unit`, the labelled `ST,GS, 1.012 kg` line). `opal_kg` rounds kilograms to
-whole grams, accepts surrounding spaces, LF or CR endings, an optional `kg`/`g` suffix and a
-negative value (tare drift: anything under 50 g is an empty platform). Any other line is a parse
-failure: logged at most once every 10 s, it never refreshes the reading, so a scale sending only
-garbage goes stale and Devices shows Error "Scale data not understood". As the scale sends no
-stability flag, a reading counts as stable once the last half second of readings (at least a
-quarter second of them) stays within 20 g; the 1.0 s hold then applies as usual. Captured lines
-are in `tests/fixtures/opal004.txt`.
+whole grams, accepts surrounding spaces, an optional `kg`/`g` suffix and a negative value (tare
+drift: anything under 50 g is an empty platform). Without a unit it requires exactly three
+decimals, so a line cut short (`25` from `4.525`) is refused; the Bluetooth transport also drops
+the first line after every connect, because the scale was already streaming. Both transports
+split lines on CRLF, LF or CR. Any other line is a parse failure: logged at most once every
+10 s, it never refreshes the reading, so a scale sending only garbage goes stale and Devices
+shows Error "Scale data not understood". Captured lines are in `tests/fixtures/opal004.txt`.
+
+Steadiness (the scale sends no stability flag): a reading counts as stable once the last half
+second of readings (at least a quarter second of them) stays within 20 g. On top of that the
+1.0 s hold must itself be steady: every reading of the hold within ± `scale_stable_band_g` of
+the hold's centre (default 10 g, i.e. flicker of two 5 g divisions either way), and the mean of
+the first half of the hold within half the band of the second half's. A pack still being filled
+or creeping therefore does not count while it moves; it counts about a second after it settles,
+at the hold's mean weight. Flicker of ±5 g or ±10 g completes the hold in about 1.3 s; noise of
+±12.5 g does not (raise the band if a scale is that noisy). `scale_stable_band_g` in
+`config.json` is a whole number of grams from 1 to 50; the counter never uses more than half the
+item's tolerance (with tolerance 50 g up to 25 g; with tolerance 20 g at most 10 g). 5 g is the
+OPAL scale's division, the lowest useful value.
 
 Set up (the scale is already paired on the demo Pi; never `bluetoothctl remove` it):
 
@@ -296,7 +313,8 @@ The link is kept by the scale's reader thread; weighing and the interface never 
 ## Scale readings
 
 The service only accepts a pack while readings keep arriving and are marked stable for the whole
-1.0 s hold. `scale_stale_after_s` in `config.json` (default 0.5, must be above 0 and below the
+1.0 s hold, and the hold is steady (within ± `scale_stable_band_g`, default 10 g, of its centre,
+with no drift; see the OPAL section). `scale_stale_after_s` in `config.json` (default 0.5, must be above 0 and below the
 1.0 s hold; the service refuses to start otherwise) is how old a reading may be before the scale
 counts as not connected. Set it per scale model to a little over the scale's reporting interval.
 OPAL004 reports every 100 ms, so the default 0.5 s is right for it.
