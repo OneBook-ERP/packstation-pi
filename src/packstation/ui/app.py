@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from packstation.devices import DeviceChoice, describe
-from packstation.service import DEVICE_COMMANDS, StationState
+from packstation.service import DEVICE_COMMANDS, VOID_REASON, StationState
 from packstation.ui import theme
 from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
 from packstation.ui.icons import DeviceIcon
@@ -28,7 +28,7 @@ from packstation.ui.items import (
 from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
-from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
+from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
 
 LOGGER = logging.getLogger(__name__)
 BACKGROUNDS = {
@@ -153,6 +153,7 @@ CONFIRM_LOG_OUT_HINT = "Tap again to log out"
 LOG_OUT_CONFIRM_S = 3.0
 SUPERVISOR_LOG_OUT_HINT = "Supervisor - Log out"
 SUPERVISOR_COMMANDS = ("select_item", "skip_label")
+NOTICE_HINT = " - tap to hide"
 
 
 def switch_text(entry: dict) -> str:
@@ -261,7 +262,8 @@ class OperatorWindow(QWidget):
             overlay.setGeometry(self.rect())
 
     def _build_main(self) -> None:
-        self.notice_label = make_label(13)
+        self.notice_label = make_label(13, kind=TapLabel)
+        self.notice_label.tapped.connect(self._on_notice_tapped)
         self.status_label = make_label(20, bold=True)
         self.weight_label = make_label(60, bold=True)
         self.range_label = make_label(14)
@@ -709,7 +711,8 @@ class OperatorWindow(QWidget):
         self.sync_label.setVisible(bool(self.sync_label.text()))
         self.config_label.setText(config_age_text(state.config_age_s))
         if not self.notice_timer.isActive():
-            self.notice_label.setText(self._one_line(self.notice_label, state.item_notice or ""))
+            notice = f"{state.item_notice}{NOTICE_HINT}" if state.item_notice else ""
+            self.notice_label.setText(self._one_line(self.notice_label, notice))
         self.scale_icon.set_fault(state.verdict == "scale_unavailable")
         self.printer_icon.set_fault(bool(state.printer_error))
         for packets in (self.packet_table, self.packet_strip):
@@ -721,6 +724,13 @@ class OperatorWindow(QWidget):
         self.count_label.setText(pieces_text(shown_pack_count(state), state.qty))
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
         self.progress_bar.setValue(shown_count)
+
+    def _on_notice_tapped(self) -> None:
+        """Tapping the fallback notice hides it (it stays until then or the carton closes)."""
+        state = self._state
+        if state is None or not state.item_notice or self.notice_timer.isActive():
+            return
+        self._client.send_command("dismiss_notice")
 
     def _one_line(self, label: QLabel, text: str) -> str:
         """Text shortened to one line of the label, keeping its end ("... now packing X")."""
@@ -872,7 +882,7 @@ class OperatorWindow(QWidget):
         self.confirmation_overlay.hide()
 
 
-COMMAND_FIELDS = {"skip_label": {"reason": SKIP_REASON}}
+COMMAND_FIELDS = {"skip_label": {"reason": SKIP_REASON}, "void": {"reason": VOID_REASON}}
 
 
 def confirmation_text(command: str, state: StationState, step: int = 1) -> str:

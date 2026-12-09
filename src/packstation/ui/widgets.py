@@ -1,6 +1,6 @@
 """Touch widgets shared by the operator screen and its dialogs."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
@@ -14,9 +14,19 @@ from PySide6.QtWidgets import (
 from packstation.ui import theme
 
 
-def make_label(size: int, bold: bool = False) -> QLabel:
+class TapLabel(QLabel):
+    """A label that reports a tap (for text the operator can dismiss)."""
+
+    tapped = Signal()
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        self.tapped.emit()
+
+
+def make_label(size: int, bold: bool = False, kind: type[QLabel] = QLabel) -> QLabel:
     """Centred label with the station font."""
-    label = QLabel()
+    label = kind()
     label.setAlignment(Qt.AlignmentFlag.AlignCenter)
     label.setFont(theme.font(size, bold))
     label.setWordWrap(True)

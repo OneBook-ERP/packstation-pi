@@ -63,6 +63,7 @@ NO_OPERATORS_MESSAGE = "No operators loaded - connect to ERP once"
 NO_OPERATORS_HERE_MESSAGE = "No operators are set up for this station in ERPNext"
 SUPERVISOR_NEEDED = "A supervisor must confirm this"
 SIMULATION_ONLY = "Only on a station started in simulation mode"
+VOID_REASON = "Voided at the station"
 NO_SCALE_READING = "No reading from the scale"
 LABEL_PRINTING, LABEL_PRINTED, LABEL_FAILED, LABEL_SKIPPED = "printing", "printed", "failed", "skipped"
 LABEL_NOT_MADE = "The label could not be made"
@@ -365,6 +366,8 @@ class StationService:
             carton = self._require_open()
             is_partial = partial and len(carton.packs) < carton.packs_per_carton
             closed = self._store.close_carton(carton.id, is_partial, self._operator_id())
+            # The fallback notice stays through the first carton of the new item.
+            self._set_item_notice(None)
             self._finish_open_carton()
             self._last_closed = closed
             self._begin_closed_screen()
@@ -378,11 +381,20 @@ class StationService:
         """Explicitly close the carton early; the label shows the real pack count."""
         return self.close_carton(partial=True)
 
-    def void_carton(self) -> None:
-        """Cancel the open carton so it is never synced."""
+    def void_carton(self, reason: str | None = None) -> None:
+        """Cancel the open carton so it is never synced; journalled with who, how many packs
+        and why (packs weighed but discarded is what a dispute asks about)."""
+        reason = (reason.strip()[:SKIP_REASON_LIMIT] if isinstance(reason, str) else "") or VOID_REASON
         with self._lock:
             carton = self._require_open()
             self._store.void_carton(carton.id)
+            count = len(carton.packs)
+            self._store.add_event(
+                "void", self._operator_id(), carton.code,
+                f"{count} {'pack' if count == 1 else 'packs'}: {reason}",
+            )
+            LOGGER.warning("Carton %s voided (%s packs) by %s: %s", carton.code, count,
+                           self._operator_id() or "(login off)", reason)
             self._finish_open_carton()
 
     def reprint_last(self) -> None:
@@ -496,6 +508,11 @@ class StationService:
         self._make_active(default)
         return default
 
+    def dismiss_notice(self) -> None:
+        """The operator has read the fallback notice (tapped it)."""
+        with self._lock:
+            self._set_item_notice(None)
+
     def _set_item_notice(self, text: str | None) -> None:
         if text != self._item_notice:
             self._store.set_item_notice(text)
@@ -559,7 +576,7 @@ class StationService:
         commands = {
             "close_carton": self.close_carton,
             "close_partial": self.close_partial,
-            "void": self.void_carton,
+            "dismiss_notice": self.dismiss_notice,
             "reprint": self.reprint_last,
             "retry_failed": self.retry_failed,
             "refresh_config": self.refresh_config,
@@ -567,6 +584,9 @@ class StationService:
         if name in commands:
             result = commands[name]()
             return result if isinstance(result, dict) else None
+        if name == "void":
+            self.void_carton(request.get("reason"))
+            return None
         if name == "skip_label":
             self.skip_label(request.get("reason"), self._authorize_supervisor(request))
             return None
@@ -920,7 +940,6 @@ class StationService:
                 operator_id=current.operator_id if current else None,
                 operator_name=current.full_name if current else None,
             )
-            self._set_item_notice(None)
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
 

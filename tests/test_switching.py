@@ -204,7 +204,7 @@ def test_an_item_removed_while_a_label_is_pending_is_kept_until_it_prints(tmp_pa
     assert rig.service.tick().active_item == "ITEM-1"
 
 
-def test_the_fallback_notice_stays_until_the_next_carton_starts(rig):
+def test_the_fallback_notice_stays_through_the_first_carton_until_it_closes(rig):
     select(rig, "ITEM-2")
     rig.store.save_item_list([ITEM_CONFIG])
     rig.service.tick()
@@ -212,7 +212,23 @@ def test_the_fallback_notice_stays_until_the_next_carton_starts(rig):
     rig.service = rig.build_service()
     assert rig.service.tick().item_notice is not None
     rig.weigh_pack(1000)
+    assert rig.service.tick().item_notice is not None
+    rig.service = rig.build_service()
+    assert rig.service.tick().item_notice is not None  # kept across a restart
+    rig.service.close_partial()
     assert rig.service.tick().item_notice is None
+
+
+def test_the_fallback_notice_can_be_dismissed(rig):
+    select(rig, "ITEM-2")
+    rig.store.save_item_list([ITEM_CONFIG])
+    assert rig.service.tick().item_notice is not None
+    rig.weigh_pack(1000)
+
+    assert rig.service.handle_command({"cmd": "dismiss_notice"})["ok"] is True
+
+    assert rig.service.tick().item_notice is None
+    assert rig.store.get_item_notice() is None
 
 
 def test_selecting_an_item_clears_the_fallback_notice(rig):

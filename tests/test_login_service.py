@@ -395,3 +395,28 @@ def test_a_badge_flood_pauses_badges_with_a_clear_reply_and_pins_still_work(rig)
     assert reply["error"] == "Too many unknown badges - badge login paused for 60 s, use your PIN"
     assert command(rig, "login_badge", code=ASHA_BADGE)["badge_locked_s"] == 60
     assert command(rig, "login", operator_id="OP-ASHA", pin=ASHA_PIN)["ok"]
+
+
+def test_a_void_is_journalled_with_the_operator_the_carton_and_the_reason(tmp_path):
+    rig = Rig(tmp_path, login=True)
+    command(rig, "login", operator_id="OP-ASHA", pin=ASHA_PIN)
+    rig.weigh_packs(3)
+    code = rig.store.current_open_carton().code
+
+    assert command(rig, "void", reason="Wrong item packed")["ok"]
+
+    events = [event for event in rig.store.events() if event[1] == "void"]
+    assert [(event[2], event[3]) for event in events] == [("OP-ASHA", code)]
+    assert "3 packs" in events[0][4] and "Wrong item packed" in events[0][4]
+
+
+def test_a_void_without_login_or_reason_is_still_journalled(tmp_path):
+    rig = Rig(tmp_path)
+    rig.weigh_pack()
+    code = rig.store.current_open_carton().code
+
+    assert command(rig, "void")["ok"]
+
+    events = [event for event in rig.store.events() if event[1] == "void"]
+    assert [(event[2], event[3]) for event in events] == [(None, code)]
+    assert "1 pack" in events[0][4] and "Voided at the station" in events[0][4]

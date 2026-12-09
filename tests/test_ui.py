@@ -166,6 +166,7 @@ def test_void_requires_confirmation_and_shows_count(window, client):
     assert "4 packs" in window.confirmation_text.text()
     window.confirm_button.click()
     assert client.commands == ["void"]
+    assert client.payloads[-1]["reason"] == "Voided at the station"
 
 
 def test_close_early_and_void_disabled_for_empty_carton(window, client):

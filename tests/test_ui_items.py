@@ -177,7 +177,7 @@ def test_a_lost_connection_closes_the_list(window, client):
 def test_the_fallback_notice_is_shown(window, client):
     notice = "Kidney Beans 1 kg is no longer set up - now packing Basmati 4.5 kg"
     show(client, item_notice=notice, **TWO_ITEMS)
-    assert window.notice_label.text() == notice
+    assert window.notice_label.text() == f"{notice} - tap to hide"
     show(client, **TWO_ITEMS)
     assert window.notice_label.text() == ""
 
@@ -240,7 +240,7 @@ def test_long_item_names_fit_the_bar_list_and_confirmation_with_wide_fonts(
          **MANY_ITEMS)
     assert_fits(wide_window, qtbot)
     shown = wide_window.notice_label.text()
-    assert "…" in shown and shown.endswith(f"{LONG_NAME} 2"[-12:]), shown
+    assert "…" in shown and shown.endswith(f"{LONG_NAME} 2"[-6:] + " - tap to hide"), shown
 
     wide_window.item_button.click()
     assert_list_fits(wide_window, qtbot)
@@ -282,3 +282,22 @@ def test_an_empty_sync_summary_leaves_the_bar_to_the_config_age(window, client, 
     assert window.config_label.font().pointSizeF() == theme.font(12).pointSizeF()
     show(client, sync_pending=2, **TWO_ITEMS)
     assert window.sync_label.isVisible()
+
+
+def test_tapping_the_fallback_notice_dismisses_it(window, client, qtbot):
+    notice = "Kidney Beans 1 kg is no longer set up - now packing Basmati 4.5 kg"
+    show(client, item_notice=notice, **TWO_ITEMS)
+    assert "tap to hide" in window.notice_label.text()
+
+    qtbot.mouseClick(window.notice_label, Qt.MouseButton.LeftButton)
+
+    assert client.payloads[-1] == {"cmd": "dismiss_notice"}
+
+
+def test_tapping_an_empty_notice_line_sends_nothing(window, client, qtbot):
+    show(client, **TWO_ITEMS)
+    sent = len(client.payloads)
+
+    qtbot.mouseClick(window.notice_label, Qt.MouseButton.LeftButton)
+
+    assert len(client.payloads) == sent
