@@ -1318,6 +1318,7 @@ class StationService:
             "closed_at": _local_time(carton.closed_at),
             "reprint": carton.reprint_count + 1 if kind == "reprint" else 0,
             "is_partial": bool(carton.is_partial),
+            "box_weighed": carton.is_box_weighed,
             "deadline_s": self._print_deadline_s(),
         }
 

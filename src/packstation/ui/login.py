@@ -459,6 +459,8 @@ class LoginOverlay(Overlay):
     def _carton_line(state) -> str:
         if not (state.carton_operator and state.pack_count):
             return ""
+        if state.box is not None:
+            return f"Carton {state.carton_code} is waiting for its box weight"
         noun = "pack" if state.pack_count == 1 else "packs"
         return (
             f"Carton {state.carton_code} open: {state.pack_count} {noun} by"

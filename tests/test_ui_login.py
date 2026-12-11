@@ -185,6 +185,16 @@ def test_the_login_screen_names_the_open_carton_and_its_packer(window, client):
     assert "Asha Kumar" in window.login_overlay.info_text()
 
 
+def test_locked_screen_names_the_carton_waiting_for_its_box(window, client):
+    box = {"expected_g": 10350, "tolerance_g": 50, "net_g": 10000, "packing_g": 350,
+           "steady_g": None, "waiting_since": "10:15", "is_partial": False}
+    show(client, pack_count=10, carton_code="S01-ABC", box=box,
+         carton_operator={"id": "OP-ASHA", "name": "Asha Kumar"})
+    text = window.login_overlay.info_text()
+    assert text.startswith("Carton S01-ABC is waiting for its box weight")
+    assert " open:" not in text
+
+
 def test_logging_in_hides_the_login_screen_and_shows_the_operator_chip(window, client):
     show(client)
     show(client, LOGGED_IN)

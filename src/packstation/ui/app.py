@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 
 from PySide6.QtCore import Qt, QTimer
@@ -39,7 +40,16 @@ BACKGROUNDS = {
     "accepted": theme.GREEN,
     "carton_full": theme.BLUE,
     "scale_unavailable": theme.SCALE_FAULT,
+    "box_clear": theme.BLUE,
+    "box_empty": theme.GREY,
+    "box_too_light": theme.AMBER,
+    "box_too_heavy": theme.RED,
+    "box_in_range": theme.GREEN,
+    "box_accepted": theme.GREEN,
 }
+HOLD_VERDICTS = ("in_range", "box_in_range")
+SUPERVISOR_BOX_HINT = "Still wrong after checking? A supervisor can accept the box"
+BOX_REMOVED_TEXT = "Take the box off the scale, then start the next carton"
 
 
 def kilograms(grams: float | None) -> str:
@@ -86,6 +96,9 @@ def status_text(state: StationState) -> str:
     if state.message and state.verdict == "empty":
         return state.message
     text = VERDICT_TEXT.get(state.verdict, lambda _state: "")(state)
+    is_steady_wrong = state.box is not None and state.box.get("steady_g") is not None
+    if is_steady_wrong and state.verdict in ("box_too_light", "box_too_heavy"):
+        text += "\n" + SUPERVISOR_BOX_HINT
     if state.printer_error:
         text += "\n" + label_failure_text(state.printer_error)
     return text
@@ -104,20 +117,44 @@ def closed_text(state: StationState) -> str:
         return label_failure_text(state.printer_error)
     if state.message:
         return state.message
+    last_line = BOX_REMOVED_TEXT if is_box_weighed(state) else (
+        "Remove the last pack, then start the next carton"
+    )
     return (
         f"Carton closed: {pieces_text(shown_pack_count(state), state.qty)}"
-        f" - label printed: {unbroken(state.carton_code)}"
-        "\nRemove the last pack, then start the next carton"
+        f" - label printed: {unbroken(state.carton_code)}\n{last_line}"
     )
+
+
+def is_box_weighed(state: StationState) -> bool:
+    """The closed carton on screen had its box weighed (its label job says so)."""
+    return bool(state.label_job and state.label_job.get("box_weighed"))
+
+
+def hold_seconds(state: StationState) -> int:
+    """Whole seconds left of the hold, rounded up so it never shows 0 s while still holding."""
+    return math.ceil(state.hold_remaining_ms / 1000)
 
 
 VERDICT_TEXT = {
     "empty": lambda _state: "Place a pack on the scale",
     "too_light": lambda state: f"Too light - add about {abs(state.delta_g)} g",
     "too_heavy": lambda state: f"Too heavy - remove about {abs(state.delta_g)} g",
-    "in_range": lambda state: f"In range - hold steady {state.hold_remaining_ms / 1000:.1f}s",
+    "in_range": lambda state: f"In range - hold steady {hold_seconds(state)} s",
     "accepted": lambda state: f"Pack {state.pack_count} accepted - remove it",
     "carton_full": lambda _state: "Carton full - close it",
+    "box_clear": lambda _state: (
+        "Carton complete - clear the scale, close the box, then put the box on the scale"
+    ),
+    "box_empty": lambda _state: "Put the closed box on the scale",
+    "box_too_light": lambda state: (
+        f"Box too light by {abs(state.delta_g)} g - check the box and weigh again"
+    ),
+    "box_too_heavy": lambda state: (
+        f"Box too heavy by {abs(state.delta_g)} g - check the box and weigh again"
+    ),
+    "box_in_range": lambda state: f"Box OK - hold steady {hold_seconds(state)} s",
+    "box_accepted": lambda _state: "",
 }
 
 
@@ -125,11 +162,25 @@ def range_text(state: StationState) -> str:
     """Target and accept window line, or why the buttons are off during a scale fault."""
     if state.verdict == "scale_unavailable":
         return "Buttons are off until the scale is connected again"
+    if state.box is not None:
+        return box_range_text(state.box)
     if state.target_g is None or state.tolerance_g is None:
         return state.item_name
     low = kilograms(state.target_g - state.tolerance_g)
     high = kilograms(state.target_g + state.tolerance_g)
     return f"{state.item_name}   Target {kilograms(state.target_g)}   (accept {low} - {high})"
+
+
+def box_range_text(box: dict) -> str:
+    """Expected box weight with its parts and the accept window."""
+    expected = box["expected_g"]
+    low = f"{(expected - box['tolerance_g']) / 1000:.3f}"
+    high = kilograms(expected + box["tolerance_g"])
+    text = (
+        f"Box {kilograms(expected)} = packs {kilograms(box['net_g'])}"
+        f" + packing {kilograms(box['packing_g'])}   (accept {low} - {high})"
+    )
+    return text + "   PARTIAL" if box.get("is_partial") else text
 
 
 def sync_text(state: StationState) -> str:
@@ -265,6 +316,10 @@ class OperatorWindow(QWidget):
         self.notice_label = make_label(13, kind=TapLabel)
         self.notice_label.tapped.connect(self._on_notice_tapped)
         self.status_label = make_label(20, bold=True)
+        self.hold_bar = QProgressBar()
+        self.hold_bar.setTextVisible(False)
+        self.hold_bar.setFixedHeight(10)
+        self.hold_bar.hide()
         self.weight_label = make_label(60, bold=True)
         self.range_label = make_label(14)
         self.packet_table = PacketTable()
@@ -272,6 +327,7 @@ class OperatorWindow(QWidget):
         reading = QVBoxLayout()
         reading.setSpacing(3)
         reading.addWidget(self.status_label)
+        reading.addWidget(self.hold_bar)
         reading.addWidget(self.weight_label, 1)
         reading.addWidget(self.range_label)
         reading.addWidget(self.notice_label)
@@ -378,7 +434,16 @@ class OperatorWindow(QWidget):
         self.operator_button.setFixedWidth(OPERATOR_BUTTON_WIDTH[is_wide])
         self.devices_overlay.set_wide(is_wide)
         self._apply_weight_font()
-        self.status_label.setFont(theme.font(20 if is_wide else 18, bold=True))
+        self._apply_status_font()
+
+    def _apply_status_font(self) -> None:
+        """Two long lines (the wrong-box hint) get a smaller font so they still fit."""
+        size = 20 if self.is_wide else 18
+        if SUPERVISOR_BOX_HINT in self.status_label.text():
+            size -= 5
+        wanted = theme.font(size, bold=True)
+        if self.status_label.font().pointSizeF() != wanted.pointSizeF():
+            self.status_label.setFont(wanted)
 
     def _apply_weight_font(self) -> None:
         """A second row of chips (more than ten packs) on the small display takes weight height."""
@@ -705,8 +770,10 @@ class OperatorWindow(QWidget):
 
     def _fill_labels(self, state: StationState) -> None:
         self.status_label.setText(status_text(state))
+        self._apply_status_font()
         self.weight_label.setText(kilograms(state.weight_g))
         self.range_label.setText(range_text(state))
+        self._fill_hold_bar(state)
         self.sync_label.setText(sync_text(state))
         self.sync_label.setVisible(bool(self.sync_label.text()))
         self.config_label.setText(config_age_text(state.config_age_s))
@@ -725,6 +792,15 @@ class OperatorWindow(QWidget):
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
         self.progress_bar.setValue(shown_count)
 
+    def _fill_hold_bar(self, state: StationState) -> None:
+        """The hold bar fills while a reading holds inside the window."""
+        total = state.hold_total_ms
+        is_holding = state.verdict in HOLD_VERDICTS and total > 0
+        self.hold_bar.setVisible(is_holding)
+        if is_holding:
+            self.hold_bar.setRange(0, total)
+            self.hold_bar.setValue(max(0, min(total - state.hold_remaining_ms, total)))
+
     def _on_notice_tapped(self) -> None:
         """Tapping the fallback notice hides it (it stays until then or the carton closes)."""
         state = self._state
@@ -741,11 +817,14 @@ class OperatorWindow(QWidget):
         has_scale = state.verdict != "scale_unavailable"
         is_open = state.pack_count > 0 and not state.is_carton_closed and has_scale
         is_full = state.verdict == "carton_full" and not state.is_carton_closed and has_scale
+        in_box_step = state.box is not None
         return {
-            "close_carton": is_full,
-            "close_partial": is_open and not is_full,
+            "close_carton": is_full and not in_box_step,
+            "close_partial": is_open and not is_full and not in_box_step,
             "void": is_open,
-            "reprint": state.is_carton_closed or state.can_reprint or bool(state.printer_error),
+            "reprint": (
+                state.is_carton_closed or state.can_reprint or bool(state.printer_error)
+            ) and not in_box_step,
             "skip_label": state.is_label_unprinted,
             "select_item": len(state.items) > 1 and state.item_switch_blocked is None,
         }
@@ -756,6 +835,9 @@ class OperatorWindow(QWidget):
         self.operator_button.setEnabled(not self._is_stale)
         for button in (self.close_button, self.close_early_button, self.void_button):
             button.setVisible(not allowed["skip_label"])
+        if state.box is not None:
+            self.close_button.hide()
+            self.close_early_button.hide()
         self.skip_label_button.setVisible(allowed["skip_label"])
         self.skip_label_button.setEnabled(allowed["skip_label"] and is_idle)
         self.close_button.setEnabled(allowed["close_carton"] and is_idle)

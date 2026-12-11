@@ -75,7 +75,7 @@ def test_in_range_state_is_green_with_hold_countdown(window, client):
     show(client, verdict="in_range", weight_g=4520, hold_remaining_ms=700, delta_g=-20)
 
     assert window.background == theme.GREEN
-    assert window.status_label.text() == "In range - hold steady 0.7s"
+    assert window.status_label.text() == "In range - hold steady 1 s"
     assert window.weight_label.text() == "4.520 kg"
 
 
@@ -1021,3 +1021,134 @@ def test_more_than_ten_packs_wrap_to_a_second_chip_row_that_fits(wide_window, cl
     assert len(rows) == 2
     assert_text_fits(wide_window, qtbot, strip)
     assert "200000 pieces" in strip.count_footer.text()
+
+
+BOX = {"expected_g": 10350, "tolerance_g": 50, "net_g": 10000, "packing_g": 350,
+       "steady_g": None, "waiting_since": "10:15", "is_partial": False}
+STILL_WRONG = "Still wrong after checking? A supervisor can accept the box"
+
+
+def show_box(client, **changes):
+    box = {**BOX, **changes.pop("box", {})}
+    show(client, pack_count=10, pack_weights_g=[1000] * 10, total_weight_g=10000, box=box,
+         **changes)
+
+
+def test_hold_countdown_shows_whole_seconds_and_a_filling_bar(window, client):
+    show(client, verdict="in_range", weight_g=1000, pack_count=3, hold_remaining_ms=6200,
+         hold_total_ms=10000)
+
+    assert window.status_label.text() == "In range - hold steady 7 s"
+    assert window.hold_bar.isVisible()
+    assert window.hold_bar.height() == 10
+    assert (window.hold_bar.minimum(), window.hold_bar.maximum()) == (0, 10000)
+    assert window.hold_bar.value() == 3800
+
+
+def test_hold_bar_hides_when_the_reading_leaves_the_window(window, client):
+    show(client, verdict="in_range", weight_g=1000, hold_remaining_ms=6200, hold_total_ms=10000)
+    assert window.hold_bar.isVisible()
+
+    show(client, verdict="too_light", weight_g=900, delta_g=100)
+
+    assert not window.hold_bar.isVisible()
+
+
+def test_hold_bar_needs_a_hold_length(window, client):
+    show(client, verdict="in_range", weight_g=1000, hold_remaining_ms=500, hold_total_ms=0)
+
+    assert not window.hold_bar.isVisible()
+
+
+@pytest.mark.parametrize(
+    ("verdict", "changes", "text", "colour"),
+    [
+        ("box_clear", {},
+         "Carton complete - clear the scale, close the box, then put the box on the scale",
+         theme.BLUE),
+        ("box_empty", {"weight_g": 0}, "Put the closed box on the scale", theme.GREY),
+        ("box_too_light", {"delta_g": 120, "weight_g": 10230},
+         "Box too light by 120 g - check the box and weigh again", theme.AMBER),
+        ("box_too_heavy", {"delta_g": -130, "weight_g": 10480},
+         "Box too heavy by 130 g - check the box and weigh again", theme.RED),
+        ("box_in_range", {"weight_g": 10350, "hold_remaining_ms": 1200, "hold_total_ms": 3000},
+         "Box OK - hold steady 2 s", theme.GREEN),
+        ("box_accepted", {"weight_g": 10350}, "", theme.GREEN),
+    ],
+)
+def test_box_step_texts(window, client, verdict, changes, text, colour):
+    show_box(client, verdict=verdict, **changes)
+
+    assert window.status_label.text() == text
+    assert window.background == colour
+
+
+def test_a_steady_wrong_box_points_to_the_supervisor(window, client):
+    show_box(client, verdict="box_too_light", delta_g=120, weight_g=10230,
+             box={"steady_g": 10230})
+
+    assert window.status_label.text() == (
+        f"Box too light by 120 g - check the box and weigh again\n{STILL_WRONG}"
+    )
+    show_box(client, verdict="box_too_light", delta_g=120, weight_g=10230)
+    assert STILL_WRONG not in window.status_label.text()
+
+
+def test_box_range_line_shows_expected_net_and_packing(window, client):
+    show_box(client, verdict="box_empty", weight_g=0)
+
+    assert window.range_label.text() == (
+        "Box 10.350 kg = packs 10.000 kg + packing 0.350 kg   (accept 10.300 - 10.400 kg)"
+    )
+    show_box(client, verdict="box_empty", weight_g=0, box={"is_partial": True})
+    assert window.range_label.text().endswith("   PARTIAL")
+
+
+@pytest.mark.parametrize("verdict", ["box_clear", "box_empty", "box_too_light", "box_in_range"])
+def test_no_close_or_print_button_during_the_box_step(window, client, verdict):
+    show_box(client, verdict=verdict, weight_g=10300, delta_g=50, hold_total_ms=3000)
+
+    for button in (window.close_button, window.close_early_button, window.reprint_button):
+        assert not button.isVisible(), button.text()
+
+
+def test_close_button_stays_for_an_item_without_box_weigh(window, client):
+    show(client, verdict="carton_full", pack_count=10)
+
+    assert window.close_button.isVisible()
+    assert window.close_button.isEnabled()
+    assert window.close_early_button.isVisible()
+
+
+def test_closed_text_after_a_box_weigh(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1", pack_count=0,
+         pack_weights_g=[1000] * 10, label_job={"id": "a-1", "kind": "close", "phase": "printed",
+                                                "code": "CTN-1", "box_weighed": True})
+
+    text = window.status_label.text()
+    assert text.endswith("Take the box off the scale, then start the next carton")
+    assert "Remove the last pack" not in text
+
+
+def test_closed_text_without_a_box_weigh_is_unchanged(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1",
+         label_job={"id": "a-1", "kind": "close", "phase": "printed", "code": "CTN-1",
+                    "box_weighed": False})
+
+    assert "Remove the last pack, then start the next carton" in window.status_label.text()
+
+
+BOX_FIT_STATES = {
+    "box_clear": {"verdict": "box_clear", "weight_g": 10350},
+    "box_steady_wrong": {"verdict": "box_too_heavy", "delta_g": -1130, "weight_g": 11480,
+                         "box": {"steady_g": 11480, "is_partial": True}},
+    "box_in_range": {"verdict": "box_in_range", "weight_g": 10350, "hold_remaining_ms": 2100,
+                     "hold_total_ms": 3000},
+}
+
+
+@pytest.mark.parametrize("name", BOX_FIT_STATES)
+def test_box_step_fits_the_display_with_wide_fonts(wide_window, client, qtbot, name):
+    show_box(client, item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack",
+             **BOX_FIT_STATES[name])
+    assert_fits(wide_window, qtbot)
