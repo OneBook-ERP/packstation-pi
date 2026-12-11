@@ -537,3 +537,17 @@ def assert_status_fits(panel):
     label = panel.status_label
     assert label.isVisible()
     assert label.heightForWidth(label.width()) <= label.height(), label.text()
+
+
+def test_login_overlay_shows_the_onebook_logo_and_survives_a_missing_file(window, client, qtbot, monkeypatch):
+    from packstation.ui import login
+
+    show(client)
+    assert window.login_overlay.isVisible()
+    logo = window.login_overlay.logo_label
+    assert logo.isVisible()
+    assert not logo.pixmap().isNull()
+    assert logo.accessibleName() == "Onebook"
+    assert_fits(window, qtbot)
+    monkeypatch.setattr(login, "LOGO_PATH", login.LOGO_PATH.with_name("missing.png"))
+    assert login.make_logo_label().isHidden()

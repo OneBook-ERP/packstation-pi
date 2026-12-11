@@ -5,9 +5,10 @@ service over its local socket; nothing here logs a PIN or a badge code.
 """
 
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
@@ -36,6 +37,25 @@ ACTIVITY_INTERVAL_S = 20.0
 SHAKE_MS = 420
 REFRESH_TEXT = "Refresh from ERP"
 REFRESH_FAILED_TEXT = "Could not reach the ERP - check the network and try again"
+LOGO_PATH = Path(__file__).with_name("assets") / "onebook-logo.png"
+LOGO_HEIGHT = 30
+
+
+def make_logo_label() -> QLabel:
+    """The Onebook logo on a white plate (the mark is blue, the login screen is dark).
+
+    A missing or unreadable logo file hides the label: branding must never stop a login."""
+    label = QLabel()
+    label.setObjectName("brandLogo")
+    pixmap = QPixmap(str(LOGO_PATH))
+    if pixmap.isNull():
+        label.hide()
+        return label
+    label.setPixmap(pixmap.scaledToHeight(LOGO_HEIGHT, Qt.TransformationMode.SmoothTransformation))
+    label.setStyleSheet("QLabel#brandLogo{background:#ffffff;border-radius:6px;padding:3px 8px;}")
+    label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    label.setAccessibleName("Onebook")
+    return label
 
 
 def lockout_text(seconds: int) -> str:
@@ -390,6 +410,8 @@ class LoginOverlay(Overlay):
             info.addWidget(label)
         header = QHBoxLayout()
         header.setSpacing(12)
+        self.logo_label = make_logo_label()
+        header.addWidget(self.logo_label)
         header.addWidget(self.title_label)
         header.addLayout(info, 1)
         self.panel = LoginPanel()
