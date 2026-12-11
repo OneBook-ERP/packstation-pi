@@ -1,6 +1,6 @@
 # Open points: weigh-and-pack station + ERPNext (ob_packstation)
 
-Last updated 2026-12-11. Repos: station `OneBook-ERP/packstation-pi` (local `station/`), ERPNext app `OneBook-ERP/ob-packstation` (local `/Users/harris/pilot/benches/ssie/apps/ob_packstation`). Dev site `waorder.localhost`, served at `http://<mac>:8102`. Ledgers with every ruling: the app's `.superpowers/sdd/<plan>/progress.md` (git-ignored) and `station/.superpowers/sdd/2026-12-08-weigh-and-pack-station/progress.md`.
+Last updated 2026-12-11 (end of day). Repos: station `OneBook-ERP/packstation-pi` (local `station/`), ERPNext app `OneBook-ERP/ob-packstation` (local `/Users/harris/pilot/benches/ssie/apps/ob_packstation`). Dev site `waorder.localhost`, served at `http://<mac>:8102`. Ledgers with every ruling: the app's `.superpowers/sdd/<plan>/progress.md` (git-ignored) and `station/.superpowers/sdd/2026-12-08-weigh-and-pack-station/progress.md`.
 
 ## A. Decisions only the user can make
 
@@ -46,11 +46,11 @@ Shift Run SR-2026-00001 (posted), demo cartons `S01-DEMO-*`, Work Orders MFG-WO-
 
 ## F. Login flow on the station (testing now)
 
-Built and unit-tested, never run on the real Pi until now. Needs PINs on the Pack Operators (Set PIN on the operator form; 4 to 6 digits), `"login_required": true` in the Pi's `config.json`, a service restart. Check: PIN login, wrong-PIN lockout (5 wrong = 60 s), logout (tap name, tap again within 3 s), auto-lock (15 min idle), badge scan with a USB scanner, handover of an open carton, supervisor actions (switch item, label done by hand), what happens when the network is down. Test operator PINs are recorded in `docs/dev-test-operators.md` (local, not committed).
+Built and unit-tested, never run on the real Pi until now. Needs PINs on the Pack Operators (Set PIN on the operator form; 4 to 6 digits), `"login_required": true` in the Pi's `config.json`, a service restart. Check: PIN login, wrong-PIN lockout (5 wrong = 60 s), logout (tap name, tap again within 3 s), auto-lock (15 min idle), badge scan with a USB scanner, handover of an open carton, supervisor actions (switch item, label done by hand), what happens when the network is down. Test operators and PINs exist on the dev site (kept in a local file outside both repos). Status 2026-12-11: PINs set, `login_required` is on for the Pi, login screen shows on the Pi with the Onebook logo; the walk-through of PIN login, lockout, logout, auto-lock and supervisor prompts is still to be reported by the user.
 
 ## G. Phase 3 (management views): built, to verify and review
 
-Built and unit-tested: station fields (floor position, target pieces per hour), Station Status Log + scheduler, Productivity by Station/Operator, Day-End Stock, Station Downtime, Floor Plan page. Commits d48bdfd, bc16df8, 6bcfccf, 70032e1, 8bb735e (+ docs c88992e): not pushed. Still to do: browser click-through of every new report and the floor plan; whole-phase review and fix wave; set positions and targets on stations for a demo; README "Management views" section; push.
+Built and unit-tested: station fields (floor position, target pieces per hour), Station Status Log + scheduler, Productivity by Station/Operator, Day-End Stock, Station Downtime, Floor Plan page. All of Phase 3 is browser click-tested, reviewed and fixed, and pushed (app repo up to 64fd726). Still to do: README is done; set real floor positions and targets for each station.
 Known caveat found 2026-12-11: a Bluetooth-address printer reports 'searching' (Not tested yet) after every station service restart until the first successful print or Test; the floor plan and Station Downtime treated that as a Printer fault. Fix planned in the app (treat printer 'searching' as untested, not a fault); the station itself is unchanged.
 Known caveats: empty scale/printer state counts as healthy on the floor plan; Downtime Total rows may double count overlapping kinds; Day-End Stock carton counts are as of now; Productivity ignores single-carton days for rates.
 
@@ -60,3 +60,10 @@ Known caveats: empty scale/printer state counts as healthy on the floor plan; Do
 - Shift Run: late cartons attach to the line's open run; operator hours derived; a Job Card's time logs for a single carton are 1 minute long; Material Balance reads the standard ratio at report time (changing it later re-flags old runs); ratio chart is an unweighted average per shift name.
 - Station: residual Bluetooth-name newline spoof risk; Pi cooling; `login_required` off on the Pi until PINs exist.
 - Code hygiene: three unused-variable warnings in tests (`test_shift_desk.py:418`, `test_shift_run.py:344,506`); a few older Minor review items (M-2, M-6, M-8 of the final Shift Run review: see the review file).
+
+## I. Added 2026-12-11
+
+- Branding: Onebook logo is on the station login screen. Still planned: Pi top bar and splash, carton label, ERPNext Website Settings / Navbar Settings / Letter Head (see each repo's docs/branding.md).
+- Screen sharing: wayvnc runs on station-01 (TigerVNC to `station-01.local:5900`); it listens on all addresses of the Pi. Lock to one address if the Pi is ever on a shared network.
+- Pi updates are still a manual file copy into the venv (no build tools there). Proper remote update and rollback is Phase 4.
+- The Pi's Bluetooth printer shows 'searching, not tested yet' after each station restart until the first print or Test; the app now treats this as untested, not a fault.
