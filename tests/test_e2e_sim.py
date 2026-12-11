@@ -2,6 +2,7 @@ import json
 import socket
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from packstation.scale.simulated import SimulatedScale
 from packstation.service import RuntimeOptions, StationService, StationState
 from packstation.store import CartonStore
 from packstation.sync import SyncWorker
-from packstation.weighing import PackCounter
+from packstation.weighing import BoxWeigher, PackCounter
 
 CONFIG_REPLY = {
     "station_code": "S01",
@@ -107,19 +108,21 @@ class SwitchablePrinter(SimulatedPrinter):
 class Station:
     """The real service, store, sync worker and socket server wired to a stub ERP."""
 
-    def __init__(self, directory: Path, erp: StubErp, login: bool = False):
+    def __init__(self, directory: Path, erp: StubErp, login: bool = False,
+                 station_code: str = "S01"):
+        self.station_code = station_code
         self.clock = FakeClock()
         self.scale = SimulatedScale()
         self.printer = SwitchablePrinter()
         self.directory = directory
-        self.config = StationConfig("S01", erp.url, "demo", "demo", directory / "station.db",
+        self.config = StationConfig(station_code, erp.url, "demo", "demo", directory / "station.db",
                                     login_required=login)
         self.socket_path = directory / "ui.sock"
         self.start_service()
 
     def start_service(self) -> None:
         """Reopen the database file and build a fresh service, as after a process restart."""
-        self.store = CartonStore(self.config.db_path, station_code="S01")
+        self.store = CartonStore(self.config.db_path, station_code=self.station_code)
         self.worker = SyncWorker(self.store, self.config)
         self.service = StationService(
             self.config,
@@ -128,6 +131,9 @@ class Station:
             self.store,
             counter_factory=lambda target, tolerance, packs, hold_ms: PackCounter(
                 round(target), round(tolerance), packs, hold_ms=hold_ms, clock=self.clock
+            ),
+            box_factory=lambda expected, tolerance, hold_ms: BoxWeigher(
+                expected, tolerance, hold_ms, clock=self.clock
             ),
             options=RuntimeOptions(allow_simulation=True),
             online_probe=lambda: self.worker.last_attempt_succeeded is not False,
@@ -329,5 +335,76 @@ def test_operators_cached_online_log_in_offline_and_the_erp_learns_who_packed(er
             assert station.worker.push_pending() == 1
             [carton] = erp.cartons.values()
             assert (carton["operator_id"], carton["closed_by_id"]) == ("OP-ASHA", "OP-RAVI")
+        finally:
+            station.stop_service()
+
+
+BOX_CONTRACT = Path(__file__).parent / "fixtures" / "box_contract"
+
+
+def wait_for(condition, seconds: float = 2.0) -> None:
+    """Wait for something a background thread does (the label print beside the polling loop)."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_box_weighed_carton_end_to_end_against_a_fake_erp(erp):
+    from operator_fixtures import erp_reply, make_operator
+
+    expected = json.loads((BOX_CONTRACT / "carton_box_weighed.json").read_text())["carton"]
+    erp.config = json.loads((BOX_CONTRACT / "station_config.json").read_text())["message"]
+    erp.operators = erp_reply([make_operator("OP1", "Test Operator", "4321")])
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="e2e") as directory:
+        station = Station(Path(directory), erp, login=True, station_code="STN1")
+        try:
+            assert station.worker.pull_config() is not None
+            first = station.service.tick()
+            assert (first.active_item, first.target_g) == ("ITEM-001", 1000)
+            assert station.command(cmd="login", operator_id="OP1", pin="4321")["ok"]
+
+            for _ in range(10):  # each pack held past the item's ten second hold
+                station.command(cmd="sim_weight", grams=1000)
+                station.service.tick()
+                station.clock.now += 10.1
+                assert station.service.tick().verdict == "accepted"
+                station.command(cmd="sim_weight", grams=0)
+                waiting = station.service.tick()
+            assert waiting.box["expected_g"] == 10350
+            assert station.printer.sent == []
+
+            def weigh_box(grams: int) -> StationState:
+                station.command(cmd="sim_weight", grams=0)
+                station.service.tick()
+                station.command(cmd="sim_weight", grams=grams)
+                station.service.tick()
+                station.clock.now += 3.1  # past the box hold
+                return station.service.tick()
+
+            light = weigh_box(10230)
+            assert (light.verdict, light.delta_g) == ("box_too_light", 120)
+            assert station.printer.sent == []
+            assert station.worker.push_pending() == 0  # still open: nothing to send
+
+            weigh_box(10362)
+            wait_for(lambda: station.printer.sent)
+            assert "WEIGHT: 10.362 kg" in station.printer.sent[0].decode("ascii")
+            wait_for(lambda: station.store.last_closed_carton().printed_at is not None)
+
+            assert station.worker.push_pending() == 1
+            [carton] = erp.cartons.values()
+            assert carton["carton_code"].startswith("STN1-")
+            assert carton.pop("label_status") == "Printed"
+            for key in ("label_printed_at", "label_skipped_by", "label_skip_reason"):
+                carton.pop(key)
+            times_and_code = ("carton_code", "closed_at")
+            for payload in (carton, expected):
+                for key in times_and_code:
+                    payload.pop(key)
+                for pack in payload["packs"]:
+                    pack.pop("weighed_at")
+            assert carton == expected
+            assert station.worker.push_pending() == 0
         finally:
             station.stop_service()
