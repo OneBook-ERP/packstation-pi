@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from packstation.store import BoxOverride, CartonStore
+from packstation.store import BoxOverride, CartonStore, JournalEvent
 
 NOON = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
 
@@ -207,6 +207,66 @@ def test_an_override_stores_reason_and_supervisor(store):
     assert closed.box_override is True
     assert closed.override_reason == "Heavier carton stock"
     assert closed.override_supervisor == "SUP1"
+
+
+def test_the_override_journal_line_is_written_with_the_close(store):
+    carton = weighing_carton(store)
+    store.close_weighed_carton(
+        carton.id, 2500, "SUP1", override=BoxOverride("Heavier carton stock", "SUP1"),
+        event=JournalEvent("box_override", "SUP1", "reading 2500 g"),
+    )
+    assert store.events() == [
+        (NOON.isoformat(), "box_override", "SUP1", carton.code, "reading 2500 g")
+    ]
+
+
+def drop_the_journal(store):
+    """A journal write that fails, as a power cut between two writes would lose it."""
+    store._connection.execute("DROP TABLE operator_events")
+    store._connection.commit()
+
+
+def test_a_close_whose_journal_line_cannot_be_written_is_not_closed(store):
+    carton = weighing_carton(store)
+    drop_the_journal(store)
+    with pytest.raises(sqlite3.OperationalError):
+        store.close_weighed_carton(
+            carton.id, 2500, "SUP1", override=BoxOverride("Heavier carton stock", "SUP1"),
+            event=JournalEvent("box_override", "SUP1", "reading 2500 g"),
+        )
+    current = store.current_open_carton()
+    assert (current.status, current.gross_weight_g, current.box_override) == (
+        "weighing", None, False
+    )
+
+
+def test_an_early_close_into_the_box_step_is_journalled_in_the_same_write(store):
+    carton = open_box_carton(store, packs_per_carton=10)
+    add_packs(store, carton, 3)
+    store.start_box_weigh(carton.id, True, event=JournalEvent("close_partial", "SUP1", "3 packs"))
+    assert store.events() == [(NOON.isoformat(), "close_partial", "SUP1", carton.code, "3 packs")]
+
+
+def test_an_early_close_whose_journal_line_cannot_be_written_stays_open(store):
+    carton = open_box_carton(store, packs_per_carton=10)
+    add_packs(store, carton, 3)
+    drop_the_journal(store)
+    with pytest.raises(sqlite3.OperationalError):
+        store.start_box_weigh(
+            carton.id, True, event=JournalEvent("close_partial", "SUP1", "3 packs")
+        )
+    assert store.current_open_carton().status == "open"
+
+
+def test_an_early_close_without_box_weigh_is_journalled_in_the_same_write(store):
+    plain = store.open_carton("RICE", 1000.0, 20.0, 10)
+    store.add_pack(plain.id, 1000.0)
+    drop_the_journal(store)
+    with pytest.raises(sqlite3.OperationalError):
+        store.close_carton(
+            plain.id, is_partial=True, event=JournalEvent("close_partial", None, "1 pack")
+        )
+    assert store.current_open_carton().status == "open"
 
 
 def test_an_override_needs_a_reason(store):

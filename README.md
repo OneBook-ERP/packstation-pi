@@ -70,7 +70,7 @@ ruff check src deploy tests
 
 ## Status
 
-As of 2026-12-11. Tests: 1417 pass (`pytest`). They use simulated devices and an offscreen screen,
+As of 2026-12-11. Tests: 1432 pass (`pytest`). They use simulated devices and an offscreen screen,
 so they prove the logic, not the hardware.
 
 | Area | State |

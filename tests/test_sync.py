@@ -1183,6 +1183,18 @@ def test_non_whole_box_settings_are_refused(erp, store, tmp_path, change):
     assert store.get_item_config() == GOOD_CONFIG
 
 
+@pytest.mark.parametrize("key", ["pack_hold_seconds", "box_hold_seconds"])
+def test_a_null_hold_refuses_the_pull(erp, store, tmp_path, key):
+    """Documented behaviour: a hold the ERP sends as null is not replaced by the default, the
+    pull is refused and the cached config stays (only a missing key means the default)."""
+    store.save_item_config(GOOD_CONFIG)
+    erp.config_message = {**CONFIG_REPLY, key: None}
+
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is None
+
+    assert store.get_item_config() == GOOD_CONFIG
+
+
 BOX_FIXTURES = Path(__file__).parent / "fixtures" / "box_contract"
 FIXTURE_CLOSED_AT = "2026-12-12T10:00:00+00:00"
 

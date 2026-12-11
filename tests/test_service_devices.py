@@ -328,6 +328,25 @@ def test_a_scale_kind_change_waits_for_the_open_carton(rig):
     assert "scale_kind" not in rig.saved()
 
 
+def test_a_scale_kind_change_is_allowed_while_the_box_waits(tmp_path):
+    """A scale that dies in the box step must be replaceable: the box weigh restarts from empty."""
+    rig = DeviceRig(tmp_path, options=SIMULATE_BOTH, box=True)
+    rig.weigh_packs(10)
+    carton = rig.store.current_open_carton()
+    assert carton.status == "weighing"
+
+    reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyUSB0")
+
+    assert reply["ok"] is True, reply
+    assert rig.saved()["scale_kind"] == "serial"
+    rig.built_scales[-1].reading = ScaleReading(10350, True, 0.0)
+    state = rig.service.tick()
+    assert state.verdict == "box_clear"
+    assert state.box is not None
+    assert rig.store.current_open_carton().code == carton.code
+    assert len(rig.store.current_open_carton().packs) == 10
+
+
 def test_a_scale_port_change_is_allowed_during_a_carton_and_needs_an_empty_platform(tmp_path):
     rig = DeviceRig(tmp_path, scale_choice=DeviceChoice("serial", "/dev/ttyUSB0"))
     real = rig.built_scales[0]

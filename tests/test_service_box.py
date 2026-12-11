@@ -159,6 +159,15 @@ def test_void_while_awaiting_the_box_discards_the_carton(rig):
     assert [(event[3], event[4]) for event in voids] == [(code, "10 packs: Box torn")]
 
 
+def test_void_while_awaiting_the_box_needs_no_scale(rig):
+    finish_packs(rig)
+    rig.scale.disconnect()
+    assert rig.service.tick().verdict == "scale_unavailable"
+    reply = rig.service.handle_command({"cmd": "void", "reason": "Scale broken"})
+    assert reply["ok"], reply
+    assert rig.store.current_open_carton() is None
+
+
 def test_an_item_without_box_weigh_keeps_the_close_button_flow(tmp_path):
     rig = Rig(tmp_path, box=False)
     rig.weigh_packs(10)

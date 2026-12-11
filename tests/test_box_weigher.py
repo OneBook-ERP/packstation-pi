@@ -95,12 +95,15 @@ def test_the_box_hold_restarts_when_the_reading_leaves_the_window():
 
 def test_flicker_across_the_window_edge_never_accepts():
     bench = placed_after_empty()
-    bench.stream([10398, 10402] * 15)  # 3 s
-    heavy = bench.stream([10398, 10402])
+    bench.stream([10398, 10402] * 16)  # past the 3 s hold
+    in_window = bench.feed(10398)
+    heavy = bench.feed(10402)
 
+    assert in_window.state == State.BOX_IN_RANGE
+    assert in_window.steady_g == 10400
     assert heavy.state == State.BOX_TOO_HEAVY
     assert heavy.steady_g == 10400
-    bench.stream([10398, 10402] * 35)  # 10 s in all
+    bench.stream([10398, 10402] * 34)  # 10 s in all
     assert bench.accepted() == []
 
 

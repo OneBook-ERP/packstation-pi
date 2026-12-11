@@ -189,6 +189,8 @@ VERDICT_TEXT = {
 
 def range_text(state: StationState) -> str:
     """Target and accept window line, or why the buttons are off during a scale fault."""
+    if state.verdict == "scale_unavailable" and state.box is not None:
+        return f"{box_waiting_text(state.box)} - {BOX_SCALE_FAULT_TEXT}"
     if state.verdict == "scale_unavailable":
         return "Buttons are off until the scale is connected again"
     if state.box is not None:
@@ -200,8 +202,12 @@ def range_text(state: StationState) -> str:
     return f"{state.item_name}   Target {kilograms(state.target_g)}   (accept {low} - {high})"
 
 
+BOX_SCALE_FAULT_TEXT = "only Void carton works until the scale is connected again"
+
+
 def box_range_text(box: dict) -> str:
-    """Expected box weight with its parts and the accept window."""
+    """Expected box weight with its parts and the accept window, and since when the box waits
+    (spec 4.2: a carton stuck in the box step shows `waiting since HH:MM`)."""
     expected = box["expected_g"]
     low = f"{(expected - box['tolerance_g']) / 1000:.3f}"
     high = kilograms(expected + box["tolerance_g"])
@@ -209,7 +215,17 @@ def box_range_text(box: dict) -> str:
         f"Box {kilograms(expected)} = packs {kilograms(box['net_g'])}"
         f" + packing {kilograms(box['packing_g'])}   (accept {low} - {high})"
     )
-    return text + "   PARTIAL" if box.get("is_partial") else text
+    if box.get("is_partial"):
+        text += "   PARTIAL"
+    if box.get("waiting_since"):
+        text += f"   waiting since {box['waiting_since']}"
+    return text
+
+
+def box_waiting_text(box: dict) -> str:
+    """The box step during a scale fault: the carton waits, only a void can end it."""
+    since = box.get("waiting_since")
+    return f"Box waiting since {since}" if since else "Box waiting"
 
 
 def sync_text(state: StationState) -> str:
@@ -902,7 +918,8 @@ class OperatorWindow(QWidget):
         return {
             "close_carton": is_full and not in_box_step,
             "close_partial": is_open and not is_full and not in_box_step,
-            "void": is_open,
+            # A void needs no reading: a box step whose scale died can still be ended.
+            "void": is_open or in_box_step,
             "reprint": (
                 state.is_carton_closed or state.can_reprint or bool(state.printer_error)
             ) and not in_box_step,
@@ -1089,14 +1106,20 @@ def confirmation_text(command: str, state: StationState, step: int = 1) -> str:
 
 def override_confirmation_text(state: StationState, weight_g: int | None = None) -> str:
     """Question before a supervisor accepts a box outside its window, with the reading that
-    goes on the label (the steady reading on screen unless weight_g is given)."""
+    goes on the label (the steady reading on screen unless weight_g is given).
+
+    A steady reading that keeps crossing the window edge is offered inside the window too;
+    then the box is at the edge, not some grams light or heavy."""
     expected = state.box["expected_g"]
     weight = state.box.get("steady_g") if weight_g is None else weight_g
     difference = round(weight - expected)
-    side = "heavy" if difference > 0 else "light"
+    if difference == 0 or abs(difference) <= state.box.get("tolerance_g", 0):
+        verdict = "at the edge of the accepted range"
+    else:
+        verdict = f"{abs(difference)} g {'heavy' if difference > 0 else 'light'}"
     return (
         f"Accept this box at {kilograms(weight)}?"
-        f"\nExpected {kilograms(expected)} - the box is {abs(difference)} g {side}."
+        f"\nExpected {kilograms(expected)} - the box is {verdict}."
         f"\nThe label will print {kilograms(weight)}."
     )
 

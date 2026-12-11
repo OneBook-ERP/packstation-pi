@@ -163,7 +163,8 @@ Real packing weights, the heaviest box and the scale's capacity are not measured
 | `Box OK - hold steady 3 s` | The box is in range. Keep it still until the count ends; the label prints by itself. |
 | `Box too light by N g - check the box and weigh again` / `too heavy` | Check the box (a missing or extra pack, wrong carton or cover) and lift it off and put it on again as often as needed. |
 | second line `Still wrong after checking? A supervisor can accept the box`, button **Accept box (supervisor)** | The wrong reading is steady. Only a supervisor can accept it. |
-| `Scale not connected - box weigh waits for the scale - carton kept with N packs` | Nothing is accepted without a reading. |
+| `Scale not connected - box weigh waits for the scale - carton kept with N packs` | Nothing is accepted without a reading. The line below says `Box waiting since HH:MM - only Void carton works until the scale is connected again`. |
+| range line ending `waiting since HH:MM` | When the carton entered the box step. |
 
 A supervisor override: tap **Accept box (supervisor)**, pick one of four reasons (`Different carton
 or cover used`, `Box damaged or wet`, `Packs re-checked by hand`, `Other - supervisor will
@@ -171,10 +172,17 @@ explain`), confirm `Accept this box at N kg?`, then the supervisor's PIN or badg
 supervisor is logged in). The label prints the box reading. The carton in ERPNext shows Box
 Override, the reason and the supervisor; the journal (`operator_events`) has a `box_override` line
 with the reading, expected weight, tolerance and reason. A power cut during the box step keeps the
-carton and its packs; after the restart the box is lifted and put on again.
+carton and its packs; after the restart the box is lifted and put on again. A passing station
+error during the box step (the status line shows `Station error: ...` for a moment) does the same:
+the box weigh starts again from `Carton complete - clear the scale ...`, so the operator lifts the
+box off and puts it back on. Nothing is lost.
 
 A carton stuck in `weighing` (the box is gone, the scale cannot be fixed) is voided by a
-supervisor with **Void carton (supervisor)**; it was never sent to the ERP.
+supervisor with **Void carton (supervisor)**; it was never sent to the ERP. The void button stays
+on while the scale is not connected. A supervisor may also change the scale (another kind or port)
+in the Devices screen while the box waits; the carton keeps its packs and the box is weighed again
+from an empty platform on the new scale. While packs are still going in, only the port may change,
+not the kind of scale.
 
 ## Label sizes
 
@@ -216,6 +224,9 @@ the on-screen keypad if asked), then Test. The choice is saved to `config.json`.
 - Scale: OPAL004 over Bluetooth, reads kilograms.
 - "searching - Not tested yet" on a printer after a restart is expected until the first print or
   Test.
+- Entering a pairing PIN is a supervisor action and is refused while the screen is locked. The
+  station waits 60 s for the PIN; if the supervisor's login locks itself in that time (auto lock),
+  the PIN is refused and the pairing times out. Log in again and pair again.
 
 From a terminal: `bluetoothctl devices`, `bluetoothctl info <address>`.
 

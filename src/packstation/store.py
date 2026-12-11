@@ -166,6 +166,15 @@ class BoxOverride:
 
 
 @dataclass(frozen=True)
+class JournalEvent:
+    """A journal line written in the same transaction as the carton change it records."""
+
+    kind: str
+    operator_id: str | None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
 class CartonRecord:
     id: int
     code: str
@@ -321,14 +330,18 @@ class CartonStore:
             if carton.weighs_box and len(carton.packs) + 1 == carton.packs_per_carton:
                 self._begin_weighing(self._load(carton_id), is_partial=False, at=at)
 
-    def start_box_weigh(self, carton_id: int, is_partial: bool) -> CartonRecord:
-        """Close an open carton early (or a full one) into the box weigh step."""
+    def start_box_weigh(
+        self, carton_id: int, is_partial: bool, event: JournalEvent | None = None
+    ) -> CartonRecord:
+        """Close an open carton early (or a full one) into the box weigh step; the event is
+        journalled in the same transaction."""
         with self._lock, self._connection:
             carton = self._load(carton_id)
             self._check_can_close(carton, is_partial)
             if not carton.weighs_box:
                 raise ValueError("Carton does not weigh its box")
             self._begin_weighing(carton, is_partial)
+            self._journal(event, carton.code)
             return self._load(carton_id)
 
     def close_weighed_carton(
@@ -337,12 +350,15 @@ class CartonStore:
         gross_weight_g: float,
         closed_by_id: str | None,
         override: BoxOverride | None = None,
+        event: JournalEvent | None = None,
     ) -> CartonRecord:
-        """Accept the box: status, gross, acceptance time, closer and any override in one write."""
+        """Accept the box: status, gross, acceptance time, closer, any override and the event
+        journalling it in one write."""
         if override is not None and not override.reason.strip():
             raise ValueError("A box override needs a reason")
         with self._lock, self._connection:
-            if self._load(carton_id).status != "weighing":
+            carton = self._load(carton_id)
+            if carton.status != "weighing":
                 raise ValueError("Carton is not weighing")
             now = self._timestamp()
             self._connection.execute(
@@ -353,6 +369,7 @@ class CartonStore:
                  override.reason.strip() if override else None,
                  override.supervisor_id if override else None, carton_id),
             )
+            self._journal(event, carton.code)
             return self._load(carton_id)
 
     def current_open_carton(self) -> CartonRecord | None:
@@ -381,10 +398,15 @@ class CartonStore:
             return self._load(row["id"]) if row else None
 
     def close_carton(
-        self, carton_id: int, is_partial: bool, closed_by_id: str | None = None
+        self,
+        carton_id: int,
+        is_partial: bool,
+        closed_by_id: str | None = None,
+        event: JournalEvent | None = None,
     ) -> CartonRecord:
         """Close a carton; fewer packs than planned requires is_partial. A carton that weighs
-        its box closes only through start_box_weigh and close_weighed_carton."""
+        its box closes only through start_box_weigh and close_weighed_carton. The event is
+        journalled in the same transaction."""
         with self._lock, self._connection:
             carton = self._load(carton_id)
             self._check_can_close(carton, is_partial)
@@ -395,6 +417,7 @@ class CartonStore:
                 " closed_by_id = ? WHERE id = ?",
                 (int(is_partial), self._timestamp(), closed_by_id, carton_id),
             )
+            self._journal(event, carton.code)
             return self._load(carton_id)
 
     def void_carton(self, carton_id: int) -> None:
@@ -694,11 +717,21 @@ class CartonStore:
     ) -> None:
         """Journal of logins, logouts, locks, handovers and supervisor actions (never a PIN)."""
         with self._lock, self._connection:
-            self._connection.execute(
-                "INSERT INTO operator_events (at, kind, operator_id, carton_code, detail)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (self._timestamp(), kind, operator_id, carton_code, detail),
-            )
+            self._insert_event(kind, operator_id, carton_code, detail)
+
+    def _journal(self, event: JournalEvent | None, carton_code: str) -> None:
+        """Journal a carton change inside the caller's transaction."""
+        if event is not None:
+            self._insert_event(event.kind, event.operator_id, carton_code, event.detail)
+
+    def _insert_event(
+        self, kind: str, operator_id: str | None, carton_code: str | None, detail: str | None
+    ) -> None:
+        self._connection.execute(
+            "INSERT INTO operator_events (at, kind, operator_id, carton_code, detail)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (self._timestamp(), kind, operator_id, carton_code, detail),
+        )
 
     def events(self) -> list[tuple]:
         """The journal as (at, kind, operator_id, carton_code, detail), oldest first."""

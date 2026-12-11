@@ -1099,9 +1099,10 @@ def test_box_range_line_shows_expected_net_and_packing(window, client):
 
     assert window.range_label.text() == (
         "Box 10.350 kg = packs 10.000 kg + packing 0.350 kg   (accept 10.300 - 10.400 kg)"
+        "   waiting since 10:15"
     )
     show_box(client, verdict="box_empty", weight_g=0, box={"is_partial": True})
-    assert window.range_label.text().endswith("   PARTIAL")
+    assert window.range_label.text().endswith("   PARTIAL   waiting since 10:15")
 
 
 @pytest.mark.parametrize("verdict", ["box_clear", "box_empty", "box_too_light", "box_in_range"])
@@ -1110,6 +1111,34 @@ def test_no_close_or_print_button_during_the_box_step(window, client, verdict):
 
     for button in (window.close_button, window.close_early_button, window.reprint_button):
         assert not button.isVisible(), button.text()
+
+
+def test_void_stays_on_in_the_box_step_while_the_scale_is_unavailable(window, client):
+    show_box(client, verdict="scale_unavailable", weight_g=None,
+             message="box weigh waits for the scale - carton kept with 10 packs")
+
+    assert window.void_button.isVisible()
+    assert window.void_button.isEnabled()
+    assert not window.accept_box_button.isVisible()
+    assert window.range_label.text() == (
+        "Box waiting since 10:15 - only Void carton works until the scale is connected again"
+    )
+    window.void_button.click()
+    assert window.confirmation_overlay.isVisible()
+
+
+def test_void_stays_off_during_a_scale_fault_while_packing(window, client):
+    show(client, verdict="scale_unavailable", weight_g=None, pack_count=3)
+
+    assert not window.void_button.isEnabled()
+
+
+def test_the_box_step_shows_since_when_the_box_waits(window, client):
+    show_box(client, verdict="box_empty", weight_g=0)
+
+    assert window.range_label.text().endswith("   waiting since 10:15")
+    show_box(client, verdict="box_empty", weight_g=0, box={"waiting_since": None})
+    assert "waiting since" not in window.range_label.text()
 
 
 def test_close_button_stays_for_an_item_without_box_weigh(window, client):
@@ -1144,6 +1173,8 @@ BOX_FIT_STATES = {
                          "box": {"steady_g": 11480, "is_partial": True}},
     "box_in_range": {"verdict": "box_in_range", "weight_g": 10350, "hold_remaining_ms": 2100,
                      "hold_total_ms": 3000},
+    "box_scale_unavailable": {"verdict": "scale_unavailable", "weight_g": None,
+                              "message": "box weigh waits for the scale - carton kept with 10 packs"},
 }
 
 
@@ -1241,6 +1272,22 @@ def test_a_light_box_override_says_light(window, client):
     assert window.confirmation_text.text() == (
         "Accept this box at 10.230 kg?\nExpected 10.350 kg - the box is 120 g light."
         "\nThe label will print 10.230 kg.")
+
+
+@pytest.mark.parametrize("steady_g", [10400, 10350], ids=["window_edge", "no_difference"])
+def test_an_override_of_a_box_inside_its_window_says_it_is_at_the_edge(window, client, steady_g):
+    """A steady reading that keeps crossing the window edge offers the override in the window."""
+    show_box(client, verdict="box_in_range", weight_g=steady_g, hold_remaining_ms=900,
+             hold_total_ms=3000, box={"steady_g": steady_g})
+    assert window.accept_box_button.isVisible()
+    window.accept_box_button.click()
+    window.reason_buttons[2].click()
+
+    weight = f"{steady_g / 1000:.3f} kg"
+    assert window.confirmation_text.text() == (
+        f"Accept this box at {weight}?\nExpected 10.350 kg"
+        " - the box is at the edge of the accepted range."
+        f"\nThe label will print {weight}.")
 
 
 def test_cancel_on_the_reasons_sends_nothing(window, client):

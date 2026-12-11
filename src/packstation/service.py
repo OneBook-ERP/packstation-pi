@@ -49,6 +49,7 @@ from packstation.store import (
     BoxOverride,
     CartonRecord,
     CartonStore,
+    JournalEvent,
     complete_item_config,
     config_value,
 )
@@ -461,13 +462,14 @@ class StationService:
                 raise ValueError(BOX_CHANGED)
             carton = self._open
             self._login.touch()
-            closed = self._store.close_weighed_carton(
-                carton.id, steady_g, self._operator_id(), BoxOverride(reason, supervisor_id)
-            )
-            self._store.add_event(
-                "box_override", supervisor_id, carton.code,
+            event = JournalEvent(
+                "box_override", supervisor_id,
                 f"reading {steady_g} g, expected {round(carton.expected_gross_g)} g"
                 f" (+-{round(carton.box_tolerance_g)} g): {reason}",
+            )
+            closed = self._store.close_weighed_carton(
+                carton.id, steady_g, self._operator_id(), BoxOverride(reason, supervisor_id),
+                event=event,
             )
             LOGGER.warning("Box of %s accepted at %s g by supervisor %s: %s", carton.code,
                            steady_g, supervisor_id or "(login off)", reason)
@@ -557,7 +559,9 @@ class StationService:
             **login_fields,
         )
 
-    def close_carton(self, partial: bool = False) -> CartonRecord:
+    def close_carton(
+        self, partial: bool = False, event: JournalEvent | None = None
+    ) -> CartonRecord:
         """Close the open carton and print its label.
 
         A carton whose item weighs its box is not closed here: it moves to the box weigh step
@@ -565,7 +569,7 @@ class StationService:
         A PrinterError never reopens or loses the carton: it is reported through
         printer_error (the command still replies ok) and the label can be reprinted. The
         carton counts as unprinted from the moment it closes, so no pack is accepted
-        while the printer works.
+        while the printer works. The event is journalled in the same write as the close.
         """
         with self._lock:
             carton = self._require_open()
@@ -573,9 +577,11 @@ class StationService:
                 raise ValueError(BOX_WAITING_MESSAGE)
             is_partial = partial and len(carton.packs) < carton.packs_per_carton
             if carton.weighs_box:
-                self._open = self._store.start_box_weigh(carton.id, is_partial)
+                self._open = self._store.start_box_weigh(carton.id, is_partial, event)
                 return self._open
-            closed = self._store.close_carton(carton.id, is_partial, self._operator_id())
+            closed = self._store.close_carton(
+                carton.id, is_partial, self._operator_id(), event
+            )
             self._after_close(closed)
             data = self._begin_print(closed, "close")
         self._complete_print(closed, data)
@@ -589,9 +595,10 @@ class StationService:
         with self._lock:
             carton = self._require_open()
             detail = self._for_operator(_packs(len(carton.packs)), supervisor_id)
-        closed = self.close_carton(partial=True)
-        self._store.add_event("close_partial", supervisor_id, carton.code, detail)
-        return closed
+        # Outside the lock: close_carton prints without holding it.
+        return self.close_carton(
+            partial=True, event=JournalEvent("close_partial", supervisor_id, detail)
+        )
 
     def _for_operator(self, detail: str, supervisor_id: str | None) -> str:
         """Name the operator a supervisor acted for, when that is someone else."""
@@ -1154,7 +1161,10 @@ class StationService:
 
     def _check_device_change(self, device: str, choice: DeviceChoice) -> None:
         if device == SCALE:
-            if choice.kind != self._devices.scale.kind and self._open is not None:
+            # A weighing carton keeps its packs; its box weigh restarts from empty on the new
+            # scale, so a scale that died in the box step can be replaced.
+            is_packing = self._open is not None and not self._is_weighing()
+            if choice.kind != self._devices.scale.kind and is_packing:
                 raise ValueError(SWITCH_REFUSED_MESSAGE)
             return
         if self._is_printing:

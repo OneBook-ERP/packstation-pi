@@ -5,8 +5,13 @@ import sys
 from pathlib import Path
 
 from packstation.config import StationConfig
-from packstation.store import CartonStore
-from packstation.weighing import box_settings_problem, settings_problem
+from packstation.store import ITEM_CONFIG_DEFAULTS, CartonStore
+from packstation.weighing import (
+    DEFAULT_BOX_HOLD_S,
+    DEFAULT_PACK_HOLD_S,
+    box_settings_problem,
+    settings_problem,
+)
 
 
 def seed_item_config(config: StationConfig, item_config: dict, add: bool = False) -> None:
@@ -19,8 +24,8 @@ def seed_item_config(config: StationConfig, item_config: dict, add: bool = False
         raise ValueError(problem)
     problem = box_settings_problem(
         item_config["target_g"], item_config["tolerance_g"],
-        item_config.get("packing_weight_g", 0), item_config.get("box_tolerance_g", 0),
-        item_config.get("pack_hold_s", 10), item_config.get("box_hold_s", 3),
+        *(item_config.get(name, ITEM_CONFIG_DEFAULTS[name])
+          for name in ("packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s")),
     )
     if problem:
         raise ValueError(problem)
@@ -64,8 +69,10 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--box-tolerance", type=int, default=0, help="grams either way for the closed box; 0 = off"
     )
-    parser.add_argument("--pack-hold", type=int, default=10, help="seconds a pack must hold")
-    parser.add_argument("--box-hold", type=int, default=3, help="seconds the box must hold")
+    parser.add_argument("--pack-hold", type=int, default=DEFAULT_PACK_HOLD_S,
+                        help="seconds a pack must hold")
+    parser.add_argument("--box-hold", type=int, default=DEFAULT_BOX_HOLD_S,
+                        help="seconds the box must hold")
     return parser.parse_args(arguments)
 
 

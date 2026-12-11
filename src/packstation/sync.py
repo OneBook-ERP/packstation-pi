@@ -12,7 +12,12 @@ import requests
 from packstation.config import StationConfig
 from packstation.operators import parse_operator_reply
 from packstation.store import CartonRecord, CartonStore
-from packstation.weighing import box_settings_problem, settings_problem
+from packstation.weighing import (
+    DEFAULT_BOX_HOLD_S,
+    DEFAULT_PACK_HOLD_S,
+    box_settings_problem,
+    settings_problem,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -47,8 +52,8 @@ class ItemConfig:
     items_per_pack: int = 1
     packing_weight_g: int = 0
     box_tolerance_g: int = 0
-    pack_hold_s: int = 10
-    box_hold_s: int = 3
+    pack_hold_s: int = DEFAULT_PACK_HOLD_S
+    box_hold_s: int = DEFAULT_BOX_HOLD_S
 
 
 class SyncWorker:
@@ -400,8 +405,8 @@ def read_item_config(message: dict) -> ItemConfig:
         items_per_pack=message.get("items_per_pack", 1),
         packing_weight_g=message.get("packing_weight_grams", 0),
         box_tolerance_g=message.get("box_tolerance_grams", 0),
-        pack_hold_s=message.get("pack_hold_seconds", 10),
-        box_hold_s=message.get("box_hold_seconds", 3),
+        pack_hold_s=message.get("pack_hold_seconds", DEFAULT_PACK_HOLD_S),
+        box_hold_s=message.get("box_hold_seconds", DEFAULT_BOX_HOLD_S),
     )
 
 
