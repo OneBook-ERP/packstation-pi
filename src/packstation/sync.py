@@ -76,6 +76,7 @@ class SyncWorker:
         self.last_attempt_succeeded: bool | None = None
         self._label_taken: str | None = None
         self._label_endpoint_missing = False
+        self._box_warned = False
         self._telemetry = telemetry
 
     def push_pending(self) -> int:
@@ -295,6 +296,7 @@ class SyncWorker:
                 # The ERP took the label with the carton only when its reply says so.
                 if sent is not None and message.get("label_status") == sent:
                     self._label_taken = sent
+                self._warn_if_box_not_stored(body["carton"], message)
                 self.retry_delay_s = 0
                 self.last_attempt_succeeded = True
                 return SYNCED
@@ -302,6 +304,12 @@ class SyncWorker:
             LOGGER.warning("Carton %s not sent: %s", carton.code, self._describe(error))
             return self._back_off()
         return self._handle_rejection(carton, status, getattr(reply, "text", ""))
+
+    def _warn_if_box_not_stored(self, sent: dict, message: dict) -> None:
+        if not sent.get("box_weighed") or "box_weighed" in message or self._box_warned:
+            return
+        self._box_warned = True
+        LOGGER.warning("The ERP did not store the box weight (older ob_packstation app)")
 
     def _handle_rejection(self, carton: CartonRecord, status: int, text: str) -> str:
         excerpt = text[:EXCERPT_LIMIT]
@@ -471,6 +479,24 @@ def label_fields(carton: CartonRecord) -> dict:
     }
 
 
+def box_fields(carton: CartonRecord) -> dict:
+    """The box weigh result of a carton; a carton that did not weigh its box says so."""
+    return {
+        "box_weighed": carton.is_box_weighed,
+        "packing_weight_grams": round(carton.packing_weight_g),
+        "box_tolerance_grams": round(carton.box_tolerance_g),
+        "expected_gross_grams": _rounded(carton.expected_gross_g),
+        "gross_weight_grams": _rounded(carton.gross_weight_g),
+        "box_override": carton.box_override,
+        "override_reason": carton.override_reason,
+        "override_supervisor": carton.override_supervisor,
+    }
+
+
+def _rounded(grams: float | None) -> int | None:
+    return None if grams is None else round(grams)
+
+
 def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
     """Build the receive_carton payload for a closed carton (with its label once done)."""
     weights = [round(pack.weight_g) for pack in carton.packs]
@@ -492,6 +518,7 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "reprint_count": carton.reprint_count,
         "operator_id": carton.operator_id,
         "closed_by_id": carton.closed_by_id,
+        **box_fields(carton),
         "packs": [
             {"sequence": number, "weight_grams": weight, "weighed_at": pack.weighed_at}
             for number, (pack, weight) in enumerate(zip(carton.packs, weights), start=1)

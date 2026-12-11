@@ -36,6 +36,7 @@ class FakeErp:
         self.reprint_counts = {}
         self.operators_status = 200
         self.operators_message = None  # None: an ERP app without get_station_operators (404)
+        self.no_box_reply = False  # True: a reply without box_weighed (older app)
         self.old_app = False  # True: an ERP app without update_label (404) or label_status
         self.label_status = 200
         self.labels = {}
@@ -109,6 +110,8 @@ class FakeErp:
                     self.connection.close()
                     return
                 message = {"carton_code": carton["carton_code"], "created": created}
+                if not erp.no_box_reply and not erp.old_app:
+                    message["box_weighed"] = carton.get("box_weighed", False)
                 if not erp.old_app:
                     message["label_status"] = (
                         carton.get("label_status") or "Pending" if created else "Pending"
@@ -439,7 +442,7 @@ def test_failing_push_is_retried_on_the_backoff_schedule(store, tmp_path, status
     clock = FakeClock(holder, deadline_s=320)
     session = CountingSession(status)
     session.clock = clock
-    worker = SyncWorker(store, make_config(tmp_path, "http://erp"), session=session,
+    worker = SyncWorker(store, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"), session=session,
                         clock=clock, sleep=clock.sleep)
     holder.append(worker)
 
@@ -459,7 +462,7 @@ def test_persistent_unexpected_error_does_not_spin(tmp_path):
 
     holder = []
     clock = FakeClock(holder, deadline_s=100)
-    worker = SyncWorker(ExplodingStore(), make_config(tmp_path, "http://erp"),
+    worker = SyncWorker(ExplodingStore(), StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"),
                         session=CountingSession(200), clock=clock, sleep=clock.sleep)
     holder.append(worker)
 
@@ -579,7 +582,7 @@ def test_network_errors_are_logged_with_their_message_but_without_credentials(
         "(Connection refused) Authorization: token key:secret"
     )
     worker = SyncWorker(
-        store, make_config(tmp_path, "http://erp"), session=BrokenSession(error)
+        store, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"), session=BrokenSession(error)
     )
 
     assert worker.pull_config() is None
@@ -639,7 +642,7 @@ class SlowConfigSession:
 
 def test_an_operator_refresh_never_overlaps_the_background_pull(store, tmp_path):
     session = SlowConfigSession()
-    worker = SyncWorker(store, make_config(tmp_path, "http://erp"), session=session)
+    worker = SyncWorker(store, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"), session=session)
     threads = [threading.Thread(target=worker.pull_config_now) for _ in range(3)]
     threads.append(threading.Thread(target=worker.pull_config))
     for thread in threads:
@@ -759,7 +762,7 @@ def test_payload_carries_items_per_pack_and_quantity(store, tmp_path):
         store.add_pack(carton.id, 1000.0)
     closed = store.close_carton(carton.id, is_partial=True)
 
-    payload = carton_payload(closed, make_config(tmp_path, "http://erp"))
+    payload = carton_payload(closed, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"))
 
     assert (payload["pack_count"], payload["items_per_pack"], payload["qty"]) == (3, 100, 300)
 
@@ -847,7 +850,7 @@ def test_payload_carries_the_cartons_own_settings_snapshot(store, tmp_path):
     store.add_pack(carton.id, 1001.0)
     closed = store.close_carton(carton.id, is_partial=True)
 
-    payload = carton_payload(closed, make_config(tmp_path, "http://erp"))
+    payload = carton_payload(closed, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"))
 
     assert {key: payload[key] for key in (
         "item", "item_name", "target_weight_grams", "tolerance_grams", "packs_per_carton",
@@ -1178,3 +1181,85 @@ def test_non_whole_box_settings_are_refused(erp, store, tmp_path, change):
     assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is None
 
     assert store.get_item_config() == GOOD_CONFIG
+
+
+BOX_FIXTURES = Path(__file__).parent / "fixtures" / "box_contract"
+FIXTURE_CLOSED_AT = "2026-12-12T10:00:00+00:00"
+
+
+def carton_from_fixture(name):
+    from packstation.store import CartonRecord, PackRecord
+
+    row = json.loads((BOX_FIXTURES / name).read_text())["carton"]
+    gross = row["gross_weight_grams"]
+    return row, CartonRecord(
+        id=1, code=row["carton_code"], item=row["item"], target_g=row["target_weight_grams"],
+        tolerance_g=row["tolerance_grams"], packs_per_carton=row["packs_per_carton"],
+        status="closed", is_partial=row["is_partial"], closed_at=row["closed_at"],
+        reprint_count=row["reprint_count"],
+        packs=[PackRecord(pack["weight_grams"], pack["weighed_at"]) for pack in row["packs"]],
+        item_name=row["item_name"], items_per_pack=row["items_per_pack"],
+        operator_id=row["operator_id"], closed_by_id=row["closed_by_id"],
+        packing_weight_g=row["packing_weight_grams"], box_tolerance_g=row["box_tolerance_grams"],
+        expected_gross_g=row["expected_gross_grams"], gross_weight_g=gross,
+        box_override=row["box_override"], override_reason=row["override_reason"],
+        override_supervisor=row["override_supervisor"],
+    )
+
+
+def test_payload_of_a_box_weighed_carton_matches_the_contract(tmp_path):
+    from packstation.sync import carton_payload
+
+    row, carton = carton_from_fixture("carton_box_weighed.json")
+    payload = carton_payload(carton, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"))
+    assert payload["gross_weight_grams"] == 10362 and payload["box_weighed"] is True
+    assert payload == row
+
+
+def test_payload_of_an_override_matches_the_contract(tmp_path):
+    from packstation.sync import carton_payload
+
+    row, carton = carton_from_fixture("carton_box_override.json")
+    payload = carton_payload(carton, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"))
+    assert payload["box_override"] is True and payload["override_supervisor"] == "SUP1"
+    assert payload == row
+
+
+def test_payload_of_a_carton_without_box_weigh_matches_the_contract(tmp_path):
+    from packstation.sync import carton_payload
+
+    row, carton = carton_from_fixture("carton_not_box_weighed.json")
+    payload = carton_payload(carton, StationConfig("STN1", "http://erp", "key", "secret", tmp_path / "station.db"))
+    assert payload["box_weighed"] is False and payload["gross_weight_grams"] is None
+    assert payload == row
+
+
+def test_payload_of_a_legacy_carton_says_not_box_weighed(erp, store, tmp_path):
+    from packstation.sync import carton_payload
+
+    payload = carton_payload(close_carton(store), make_config(tmp_path, erp.url))
+    assert payload["box_weighed"] is False
+    assert payload["packing_weight_grams"] == 0 and payload["box_tolerance_grams"] == 0
+    assert payload["expected_gross_grams"] is None and payload["gross_weight_grams"] is None
+    assert payload["box_override"] is False
+    assert payload["override_reason"] is None and payload["override_supervisor"] is None
+
+
+def test_an_older_erp_reply_without_box_weighed_is_logged_once_and_the_carton_is_synced(
+    erp, store, tmp_path, caplog
+):
+    erp.no_box_reply = True
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    for _ in range(2):
+        carton = store.open_carton(
+            "RICE-1KG", 1000.0, 5.0, 1,
+            packing_weight_g=350, box_tolerance_g=50, pack_hold_s=10, box_hold_s=3,
+        )
+        store.add_pack(carton.id, 1000)
+        store.close_weighed_carton(carton.id, 1352, "OP1")
+    with caplog.at_level("WARNING"):
+        assert worker.push_pending() == 2
+    assert store.unsynced_cartons() == []
+    assert all(row["box_weighed"] is True for row in erp.saved.values())
+    warning = "The ERP did not store the box weight (older ob_packstation app)"
+    assert caplog.text.count(warning) == 1
