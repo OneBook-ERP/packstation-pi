@@ -1,0 +1,80 @@
+{
+  "carton": {
+    "carton_code": "STN1-ABCDEFGH23",
+    "station_code": "STN1",
+    "item": "ITEM-001",
+    "item_name": "Test Widget",
+    "pack_count": 10,
+    "packs_per_carton": 10,
+    "items_per_pack": 100,
+    "qty": 1000,
+    "total_weight_grams": 10000,
+    "target_weight_grams": 1000,
+    "tolerance_grams": 20,
+    "is_partial": false,
+    "closed_at": "2026-12-12T10:00:00+00:00",
+    "reprint_count": 0,
+    "operator_id": "OP1",
+    "closed_by_id": "OP1",
+    "packs": [
+      {
+        "sequence": 1,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:01:00+00:00"
+      },
+      {
+        "sequence": 2,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:02:00+00:00"
+      },
+      {
+        "sequence": 3,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:03:00+00:00"
+      },
+      {
+        "sequence": 4,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:04:00+00:00"
+      },
+      {
+        "sequence": 5,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:05:00+00:00"
+      },
+      {
+        "sequence": 6,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:06:00+00:00"
+      },
+      {
+        "sequence": 7,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:07:00+00:00"
+      },
+      {
+        "sequence": 8,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:08:00+00:00"
+      },
+      {
+        "sequence": 9,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:09:00+00:00"
+      },
+      {
+        "sequence": 10,
+        "weight_grams": 1000,
+        "weighed_at": "2026-12-12T09:10:00+00:00"
+      }
+    ],
+    "box_weighed": true,
+    "packing_weight_grams": 350,
+    "box_tolerance_grams": 50,
+    "expected_gross_grams": 10350,
+    "gross_weight_grams": 10362,
+    "box_override": false,
+    "override_reason": null,
+    "override_supervisor": null
+  }
+}

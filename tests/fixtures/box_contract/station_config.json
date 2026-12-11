@@ -1,0 +1,42 @@
+{
+  "message": {
+    "station_code": "STN1",
+    "item": "ITEM-001",
+    "item_name": "Test Widget",
+    "target_weight_grams": 1000,
+    "tolerance_grams": 20,
+    "packs_per_carton": 10,
+    "items_per_pack": 100,
+    "packing_weight_grams": 350,
+    "box_tolerance_grams": 50,
+    "pack_hold_seconds": 10,
+    "box_hold_seconds": 3,
+    "default_item": "ITEM-001",
+    "items": [
+      {
+        "item": "ITEM-001",
+        "item_name": "Test Widget",
+        "target_weight_grams": 1000,
+        "tolerance_grams": 20,
+        "packs_per_carton": 10,
+        "items_per_pack": 100,
+        "packing_weight_grams": 350,
+        "box_tolerance_grams": 50,
+        "pack_hold_seconds": 10,
+        "box_hold_seconds": 3
+      },
+      {
+        "item": "ITEM-NOBOX",
+        "item_name": "No Box Widget",
+        "target_weight_grams": 1000,
+        "tolerance_grams": 20,
+        "packs_per_carton": 10,
+        "items_per_pack": 100,
+        "packing_weight_grams": 0,
+        "box_tolerance_grams": 0,
+        "pack_hold_seconds": 10,
+        "box_hold_seconds": 3
+      }
+    ]
+  }
+}
