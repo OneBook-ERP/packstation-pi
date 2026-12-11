@@ -14,7 +14,7 @@ from packstation.printing.label import (
     LabelSize,
 )
 from packstation.scale.base import DEFAULT_STALE_AFTER_SECONDS
-from packstation.weighing import DEFAULT_STABLE_BAND_G, HOLD_MS
+from packstation.weighing import DEFAULT_STABLE_BAND_G, MIN_HOLD_S
 
 DEFAULT_SCALE_STALE_AFTER_S = DEFAULT_STALE_AFTER_SECONDS
 # One label (one column of the roll). Below 50 x 30 mm the compact layout is used.
@@ -152,9 +152,9 @@ class StationConfig:
                 f"scale_stable_band_g must be a whole number of grams from {low} to {high},"
                 f" got {band!r}"
             )
-        if not 0 < self.scale_stale_after_s < HOLD_MS / 1000:
+        if not 0 < self.scale_stale_after_s < MIN_HOLD_S:
             raise ValueError(
-                f"scale_stale_after_s must be above 0 and below the {HOLD_MS / 1000:g} s hold,"
+                f"scale_stale_after_s must be above 0 and below the {MIN_HOLD_S} s shortest hold,"
                 f" got {self.scale_stale_after_s}"
             )
 

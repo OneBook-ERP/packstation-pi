@@ -151,7 +151,7 @@ def test_item_config_round_trip(store):
         "items_per_pack": 100,
     }
     store.save_item_config(config)
-    assert store.get_item_config() == config
+    assert store.get_item_config() == {**config, **BOX_DEFAULTS}
     store.save_item_config({**config, "target_g": 510.0})
     assert store.get_item_config()["target_g"] == 510.0
 
@@ -391,10 +391,11 @@ def test_every_payload_carries_items_per_pack_and_qty(store, tmp_path):
     assert isinstance(payload["items_per_pack"], int) and isinstance(payload["qty"], int)
 
 
+BOX_DEFAULTS = {"packing_weight_g": 0, "box_tolerance_g": 0, "pack_hold_s": 10, "box_hold_s": 3}
 RICE = {"item": "RICE", "item_name": "Rice", "target_g": 4500.0, "tolerance_g": 100.0,
-        "packs_per_carton": 10, "items_per_pack": 1}
+        "packs_per_carton": 10, "items_per_pack": 1, **BOX_DEFAULTS}
 BEANS = {"item": "BEANS", "item_name": "Beans", "target_g": 1000.0, "tolerance_g": 20.0,
-         "packs_per_carton": 6, "items_per_pack": 24}
+         "packs_per_carton": 6, "items_per_pack": 24, **BOX_DEFAULTS}
 
 
 def test_item_list_is_empty_before_the_first_pull(store):
@@ -492,3 +493,16 @@ def test_marking_synced_with_the_label_sent_settles_the_label(tmp_path):
     store.mark_synced(carton.code, 0, label_synced="Printed")
 
     assert store.labels_to_sync() == []
+
+
+def test_an_item_cache_written_before_the_upgrade_reads_with_the_defaults(store):
+    old = {"item": "I", "item_name": "N", "target_g": 1000.0, "tolerance_g": 20.0,
+           "packs_per_carton": 2, "items_per_pack": 5}
+    store._connection.executemany(
+        "INSERT INTO item_config (key, value) VALUES (?, ?)",
+        [(name, json.dumps(value)) for name, value in old.items()],
+    )
+    store.set_metadata("item_list", json.dumps([old]))
+
+    assert store.get_item_config() == {**old, **BOX_DEFAULTS}
+    assert store.get_item_list() == [{**old, **BOX_DEFAULTS}]

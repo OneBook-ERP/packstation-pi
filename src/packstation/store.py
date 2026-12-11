@@ -25,10 +25,17 @@ OPERATOR_COLUMNS = (
     "operator_id", "full_name", "role", "pin_salt", "pin_iterations", "pin_hash", "badge_hash"
 )
 ITEM_CONFIG_FIELDS = (
-    "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack"
+    "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack",
+    "packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s",
 )
 # Values for fields an older cache or an older ERPNext app does not have.
-ITEM_CONFIG_DEFAULTS = {"items_per_pack": 1}
+ITEM_CONFIG_DEFAULTS = {
+    "items_per_pack": 1,
+    "packing_weight_g": 0,
+    "box_tolerance_g": 0,
+    "pack_hold_s": 10,
+    "box_hold_s": 3,
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cartons (

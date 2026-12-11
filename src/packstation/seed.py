@@ -6,7 +6,7 @@ from pathlib import Path
 
 from packstation.config import StationConfig
 from packstation.store import CartonStore
-from packstation.weighing import settings_problem
+from packstation.weighing import box_settings_problem, settings_problem
 
 
 def seed_item_config(config: StationConfig, item_config: dict, add: bool = False) -> None:
@@ -15,6 +15,13 @@ def seed_item_config(config: StationConfig, item_config: dict, add: bool = False
     The default is listed first; other listed items are kept. Mirrors what a pull from the ERP caches.
     """
     problem = settings_problem(item_config["target_g"], item_config["tolerance_g"])
+    if problem:
+        raise ValueError(problem)
+    problem = box_settings_problem(
+        item_config["target_g"], item_config["tolerance_g"],
+        item_config.get("packing_weight_g", 0), item_config.get("box_tolerance_g", 0),
+        item_config.get("pack_hold_s", 10), item_config.get("box_hold_s", 3),
+    )
     if problem:
         raise ValueError(problem)
     store = CartonStore(config.db_path, station_code=config.station_code)
@@ -51,6 +58,14 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--items-per-pack", type=positive_int, default=1, help="pieces in one pack (default 1)"
     )
+    parser.add_argument(
+        "--packing-weight", type=int, default=0, help="packing material per carton in grams"
+    )
+    parser.add_argument(
+        "--box-tolerance", type=int, default=0, help="grams either way for the closed box; 0 = off"
+    )
+    parser.add_argument("--pack-hold", type=int, default=10, help="seconds a pack must hold")
+    parser.add_argument("--box-hold", type=int, default=3, help="seconds the box must hold")
     return parser.parse_args(arguments)
 
 
@@ -63,6 +78,10 @@ def main(arguments: list[str] | None = None) -> None:
         "tolerance_g": args.tolerance,
         "packs_per_carton": args.packs,
         "items_per_pack": args.items_per_pack,
+        "packing_weight_g": args.packing_weight,
+        "box_tolerance_g": args.box_tolerance,
+        "pack_hold_s": args.pack_hold,
+        "box_hold_s": args.box_hold,
     }
     try:
         seed_item_config(StationConfig.from_file(args.config), item_config, add=args.add)

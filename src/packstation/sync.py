@@ -12,7 +12,7 @@ import requests
 from packstation.config import StationConfig
 from packstation.operators import parse_operator_reply
 from packstation.store import CartonRecord, CartonStore
-from packstation.weighing import settings_problem
+from packstation.weighing import box_settings_problem, settings_problem
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +45,10 @@ class ItemConfig:
     tolerance_g: float
     packs_per_carton: int
     items_per_pack: int = 1
+    packing_weight_g: int = 0
+    box_tolerance_g: int = 0
+    pack_hold_s: int = 10
+    box_hold_s: int = 3
 
 
 class SyncWorker:
@@ -386,6 +390,10 @@ def read_item_config(message: dict) -> ItemConfig:
         tolerance_g=message["tolerance_grams"],
         packs_per_carton=message["packs_per_carton"],
         items_per_pack=message.get("items_per_pack", 1),
+        packing_weight_g=message.get("packing_weight_grams", 0),
+        box_tolerance_g=message.get("box_tolerance_grams", 0),
+        pack_hold_s=message.get("pack_hold_seconds", 10),
+        box_hold_s=message.get("box_hold_seconds", 3),
     )
 
 
@@ -415,6 +423,13 @@ def require_valid_master_data(item_config: ItemConfig) -> None:
         problems.append(
             f"items_per_pack {item_config.items_per_pack!r} must be a whole number above 0"
         )
+    if not problems:
+        box_problem = box_settings_problem(
+            item_config.target_g, item_config.tolerance_g, item_config.packing_weight_g,
+            item_config.box_tolerance_g, item_config.pack_hold_s, item_config.box_hold_s,
+        )
+        if box_problem:
+            problems.append(box_problem)
     if problems:
         raise InvalidMasterData("invalid master data: " + "; ".join(problems))
 

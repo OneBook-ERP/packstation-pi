@@ -72,3 +72,9 @@ def test_the_stability_band_error_says_what_is_allowed(tmp_path):
     assert str(raised.value) == (
         "scale_stable_band_g must be a whole number of grams from 1 to 50, got 0"
     )
+
+
+def test_stale_after_must_stay_below_the_shortest_hold(tmp_path):
+    assert StationConfig.from_file(write_config(tmp_path, scale_stale_after_s=0.9))
+    with pytest.raises(ValueError, match="below the 1 s shortest hold"):
+        StationConfig.from_file(write_config(tmp_path, scale_stale_after_s=1.0))

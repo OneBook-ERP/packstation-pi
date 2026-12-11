@@ -23,6 +23,7 @@ def test_seed_writes_the_cached_item_config(tmp_path, capsys):
     assert stored == {
         "item": "RO-500", "item_name": "Round 500ML T/T", "target_g": 500.0,
         "tolerance_g": 10.0, "packs_per_carton": 24, "items_per_pack": 1,
+        "packing_weight_g": 0, "box_tolerance_g": 0, "pack_hold_s": 10, "box_hold_s": 3,
     }
     assert "Seeded Round 500ML T/T (RO-500)" in capsys.readouterr().out
 
@@ -92,3 +93,18 @@ def test_seed_refuses_a_tolerance_not_above_zero_and_below_the_target(tmp_path, 
 
     assert "tolerance" in capsys.readouterr().err
     assert CartonStore(tmp_path / "station.db").get_item_config() is None
+
+
+def test_seed_accepts_box_settings(tmp_path, capsys):
+    base = ["--code", "RO-500", "--item", "Round", "--target", "500", "--tolerance", "10",
+            "--packs", "10"]
+    seed(tmp_path, *base, "--packing-weight", "350", "--box-tolerance", "50", "--pack-hold", "5",
+         "--box-hold", "2")
+
+    stored = CartonStore(tmp_path / "station.db").get_item_config()
+    assert (stored["packing_weight_g"], stored["box_tolerance_g"]) == (350, 50)
+    assert (stored["pack_hold_s"], stored["box_hold_s"]) == (5, 2)
+
+    with pytest.raises(SystemExit):
+        seed(tmp_path, *base, "--box-tolerance", "5")
+    assert "box_tolerance_g" in capsys.readouterr().err

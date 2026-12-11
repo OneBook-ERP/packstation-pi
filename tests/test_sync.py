@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import requests
@@ -10,6 +11,7 @@ from packstation.config import StationConfig
 from packstation.store import CartonStore
 from packstation.sync import SyncWorker
 
+NO_BOX_SETTINGS = {"packing_weight_g": 0, "box_tolerance_g": 0, "pack_hold_s": 10, "box_hold_s": 3}
 CONFIG_REPLY = {
     "station_code": "S1",
     "item": "RICE-1KG",
@@ -257,6 +259,7 @@ def test_pull_config_caches_to_store(erp, store, tmp_path):
         "tolerance_g": 5.0,
         "packs_per_carton": 2,
         "items_per_pack": 1,
+        **NO_BOX_SETTINGS,
     }
     assert erp.requests[0][:2] == (
         "/api/method/ob_packstation.api.get_station_config",
@@ -510,7 +513,7 @@ def test_payload_carries_the_item_name_snapshot(erp, store, tmp_path):
 
 GOOD_CONFIG = {
     "item": "RICE-1KG", "item_name": "Rice 1kg", "target_g": 1000.0, "tolerance_g": 5.0,
-    "packs_per_carton": 2, "items_per_pack": 1,
+    "packs_per_carton": 2, "items_per_pack": 1, **NO_BOX_SETTINGS,
 }
 
 
@@ -770,9 +773,9 @@ BEANS_REPLY = {
     "items_per_pack": 24,
 }
 RICE_CACHED = {"item": "RICE-1KG", "item_name": "Rice 1kg", "target_g": 1000.0, "tolerance_g": 5.0,
-               "packs_per_carton": 2, "items_per_pack": 1}
+               "packs_per_carton": 2, "items_per_pack": 1, **NO_BOX_SETTINGS}
 BEANS_CACHED = {"item": "BEANS-1KG", "item_name": "Beans 1kg", "target_g": 1000, "tolerance_g": 20,
-                "packs_per_carton": 6, "items_per_pack": 24}
+                "packs_per_carton": 6, "items_per_pack": 24, **NO_BOX_SETTINGS}
 
 
 def listing(*rows):
@@ -1109,3 +1112,69 @@ def test_a_negative_or_fractional_backlog_is_not_sent(erp, store, tmp_path):
         )
         worker.pull_config()
         assert config_queries(erp) == [{}], count
+
+
+BOX_FIXTURE = Path(__file__).parent / "fixtures" / "box_contract" / "station_config.json"
+
+
+def test_box_settings_from_the_erp_are_cached_per_item(erp, store, tmp_path):
+    erp.config_message = json.loads(BOX_FIXTURE.read_text())["message"]
+
+    default = SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert (default.packing_weight_g, default.box_tolerance_g) == (350, 50)
+    assert (default.pack_hold_s, default.box_hold_s) == (10, 3)
+    box_keys = ("packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s")
+    assert [(entry["item"], *(entry[key] for key in box_keys))
+            for entry in store.get_item_list()] == [
+        ("ITEM-001", 350, 50, 10, 3), ("ITEM-NOBOX", 0, 0, 10, 3)]
+
+
+def test_an_older_erp_without_box_keys_gives_box_weigh_off_and_default_holds(erp, store, tmp_path):
+    default = SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert (default.packing_weight_g, default.box_tolerance_g) == (0, 0)
+    assert (default.pack_hold_s, default.box_hold_s) == (10, 3)
+    assert store.get_item_config() == RICE_CACHED
+
+
+def test_a_default_item_with_a_hold_out_of_range_refuses_the_pull(erp, store, tmp_path, caplog):
+    store.save_item_config(GOOD_CONFIG)
+    erp.config_message = {**CONFIG_REPLY, "pack_hold_seconds": 61}
+
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is None
+
+    assert store.get_item_config() == GOOD_CONFIG
+    assert "pack_hold_s" in caplog.text
+
+
+def test_an_extra_item_with_a_box_tolerance_not_below_the_lightest_pack_is_left_out(
+    erp, store, tmp_path, caplog
+):
+    bad = {**BEANS_REPLY, "box_tolerance_grams": 980}
+    erp.config_message = listing(bad)
+
+    default = SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert default.item == "RICE-1KG"
+    assert [entry["item"] for entry in store.get_item_list()] == ["RICE-1KG"]
+    assert "BEANS-1KG" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pack_hold_seconds": 2.5},
+        {"pack_hold_seconds": True},
+        {"box_hold_seconds": 2.5},
+        {"packing_weight_grams": "350"},
+        {"box_tolerance_grams": 50.5},
+    ],
+)
+def test_non_whole_box_settings_are_refused(erp, store, tmp_path, change):
+    store.save_item_config(GOOD_CONFIG)
+    erp.config_message = {**CONFIG_REPLY, **change}
+
+    assert SyncWorker(store, make_config(tmp_path, erp.url)).pull_config() is None
+
+    assert store.get_item_config() == GOOD_CONFIG
