@@ -67,3 +67,13 @@ Known caveats: empty scale/printer state counts as healthy on the floor plan; Do
 - Screen sharing: wayvnc runs on station-01 (TigerVNC to `station-01.local:5900`); it listens on all addresses of the Pi. Lock to one address if the Pi is ever on a shared network.
 - Pi updates are still a manual file copy into the venv (no build tools there). Proper remote update and rollback is Phase 4.
 - The Pi's Bluetooth printer shows 'searching, not tested yet' after each station restart until the first print or Test; the app now treats this as untested, not a fault.
+
+## J. Master box weigh (built 2026-12-12, not yet tried on hardware)
+
+- Hardware test on station-01 is still to do: the 13-step script is in `docs/superpowers/plans/2026-12-12-master-box-weigh.md` (Task 15, step 3) in the frappe-box repo. Back up `~/packstation/station.db` first and upgrade the ERPNext app before the station.
+- Real packing weight (empty carton plus cover) per item is not measured yet; the dev site uses 350 g for `Round 500ML T/T`. Box tolerance is 0 (off) for every other item until a manager sets it.
+- Scale capacity and what the OPAL004 sends near or above its limit are unknown; the box step must never accept an overload (hardware test step 12).
+- Dev site has four test cartons (S01-JJAH7Q9CJA, S01-88PS2N6SV6, S01-SABYF4R7ER, S01-8N9H5WYRES) in open Shift Run SR-2026-00003; no role can delete a Carton, so they count when that run closes.
+- A supervisor-recorded override was not exercised on the dev site (login was off); cover it in hardware test step 7.
+- `pairing_pin` needs a supervisor and is refused while the station is locked: pairing times out if the supervisor auto-locks during the 60 s wait.
+- Minor items parked in the review ledger: `close_weighed_carton` does not guard gross <= 0 (callers always pass a real reading), a markup-only override reason is stored as "(no text)".
