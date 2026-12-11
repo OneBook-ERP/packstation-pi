@@ -6,7 +6,9 @@ import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QLabel, QScrollArea, QWidget
-from test_ui import BASE_STATE, FakeClient, assert_fits, assert_text_fits
+from rig import FakeClock
+from test_label_sequence import job
+from test_ui import BASE_STATE, OPERATOR, SUPERVISOR, FakeClient, assert_fits, assert_text_fits
 
 from packstation.ui import theme
 from packstation.ui.app import OperatorWindow
@@ -118,6 +120,77 @@ def test_the_status_icons_open_the_dialog(window, client, qtbot, icon):
     qtbot.mouseClick(getattr(window, icon), Qt.MouseButton.LeftButton)
 
     assert window.devices_overlay.isVisible()
+
+
+# --- only a supervisor (or a station without login) reaches the devices (Task 13) ---------------
+
+
+def show_failed_label(window, client, **login):
+    """A carton label that failed, shown until the label overlay reaches its failed stage."""
+    clock = FakeClock()
+    window.label_overlay.sequence.clock = clock
+    show(client, **login)
+    failed = job("failed", error="Out of paper")
+    for _ in range(3):
+        show(client, label_job=failed, is_carton_closed=True, carton_code=failed["code"],
+             is_label_unprinted=True, printer_error="Out of paper", **login)
+        clock.advance(5)
+        window.label_overlay.advance()
+    assert window.label_overlay.retry_button.isVisible()
+
+
+def test_operators_see_no_device_or_printer_setup_entry_points(window, client, qtbot):
+    show(client, devices=SCALE_MISSING, verdict="scale_unavailable", weight_g=None, **OPERATOR)
+    assert not window.devices_overlay.isVisible(), "no automatic opening for an operator"
+    assert not window.connect_button.isVisible()
+    assert window.status_label.text() == "Scale not connected - call a supervisor"
+    assert window.scale_icon.isVisible() and window.scale_icon.is_fault
+
+    for icon in (window.scale_icon, window.printer_icon):
+        qtbot.mouseClick(icon, Qt.MouseButton.LeftButton)
+    assert not window.devices_overlay.isVisible()
+    assert "devices" not in client.commands
+
+    show(client, devices=PRINTER_ERROR, **OPERATOR)
+    assert not window.connect_button.isVisible()
+    show_failed_label(window, client, devices=PRINTER_ERROR, **OPERATOR)
+    assert not window.label_overlay.devices_button.isVisible()
+    assert window.printer_icon.is_fault
+
+
+@pytest.mark.parametrize("login", [SUPERVISOR, {}], ids=["supervisor", "login_off"])
+def test_a_logged_in_supervisor_sees_them(window, client, qtbot, login):
+    show(client, devices=SCALE_MISSING, verdict="scale_unavailable", weight_g=None, **login)
+    assert window.devices_overlay.isVisible(), "opened once at start"
+    window.devices_overlay.close_button.click()
+    assert window.connect_button.isVisible()
+    assert window.status_label.text() == "Scale not connected"
+
+    qtbot.mouseClick(window.printer_icon, Qt.MouseButton.LeftButton)
+    assert window.devices_overlay.isVisible()
+    window.devices_overlay.close_button.click()
+    show_failed_label(window, client, devices=PRINTER_ERROR, **login)
+    assert window.label_overlay.devices_button.isVisible()
+
+
+def test_login_off_shows_them(window, client, qtbot):
+    show(client, devices=PRINTER_ERROR)
+    assert window.connect_button.isVisible()
+    window.connect_button.click()
+    assert window.devices_overlay.isVisible()
+    window.devices_overlay.close_button.click()
+    qtbot.mouseClick(window.scale_icon, Qt.MouseButton.LeftButton)
+    assert window.devices_overlay.isVisible()
+
+
+def test_the_dialog_closes_when_the_supervisor_leaves(window, client):
+    show(client, devices=SIMULATED, **SUPERVISOR)
+    window.scale_icon.clicked.emit()
+    assert window.devices_overlay.isVisible()
+
+    show(client, devices=SIMULATED, **OPERATOR)
+
+    assert not window.devices_overlay.isVisible()
 
 
 def test_a_lost_connection_closes_the_dialog(window, client):
@@ -553,8 +626,10 @@ SUPERVISOR_TILES = [
 
 
 def test_a_device_change_refused_for_want_of_a_supervisor_asks_for_one(window, client):
+    # Only a supervisor opens the dialog; a refusal (the service saw no supervisor, e.g. the
+    # login just timed out there) still asks for one.
     dialog = open_dialog(window, client, login_required=True, operators=SUPERVISOR_TILES,
-                         operator={"id": "OP-ASHA", "name": "Asha Kumar", "role": "Operator"})
+                         operator={"id": "OP-MEERA", "name": "Meera Iyer", "role": "Supervisor"})
     dialog.rows["scale"].change_button.click()
     dialog.setup.choices[1].click()
     dialog.setup.apply_button.click()
@@ -579,7 +654,7 @@ def test_a_device_change_refused_for_want_of_a_supervisor_asks_for_one(window, c
 
 def test_the_device_supervisor_prompt_stays_while_the_dialog_is_open(window, client):
     state = {"login_required": True, "operators": SUPERVISOR_TILES,
-             "operator": {"id": "OP-ASHA", "name": "Asha Kumar", "role": "Operator"}}
+             "operator": {"id": "OP-MEERA", "name": "Meera Iyer", "role": "Supervisor"}}
     dialog = open_dialog(window, client, **state)
     dialog.rows["scale"].reconnect_button.click()
     reply(client, ok=False, cmd="set_device", device="scale",

@@ -473,7 +473,8 @@ class LabelOverlay(Overlay):
 
     It shows only what the state says; packing rules stay with the service. Tap to close is
     possible on the printed stage (and on a failed reprint); a failed carton label offers
-    Retry, the supervisor skip and the printer setup instead.
+    Retry, the supervisor skip and the printer setup instead (the setup only for a supervisor,
+    or with login off: operators never reach the devices).
     """
 
     def __init__(self, parent: QWidget, retry, skip, devices):
@@ -509,6 +510,7 @@ class LabelOverlay(Overlay):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.advance)
         self._can_retry = self._can_skip = True
+        self._can_setup = True
         self._shown: tuple | None = None
         self._is_fallback = False
 
@@ -553,6 +555,10 @@ class LabelOverlay(Overlay):
         self.retry_button.setEnabled(can_retry)
         self.skip_button.setEnabled(can_skip)
 
+    def set_setup_allowed(self, allowed: bool) -> None:
+        """Printer setup is offered to a supervisor (or with login off) only."""
+        self._can_setup = allowed
+
     def reset(self) -> None:
         """Connection lost: hide; the next state resumes the sequence where the station is."""
         self.sequence.reset()
@@ -584,7 +590,7 @@ class LabelOverlay(Overlay):
             self._timer.start(max(1, round(wait * 1000) + 1))
         stalled = self.sequence.is_stalled
         shown = (stage, job.get("id"), job.get("phase"), job.get("error"),
-                 self.sequence.is_blocking, stalled)
+                 self.sequence.is_blocking, stalled, self._can_setup)
         if shown == self._shown:
             return  # a state arrives ten times a second; only a change touches the widgets
         self._shown = shown
@@ -601,7 +607,7 @@ class LabelOverlay(Overlay):
         self.retry_button.setVisible(is_failed)
         # Skip is the supervisor flow; it is enabled by the same rules as on the main screen.
         self.skip_button.setVisible(is_failed and is_carton_label and (blocking or stalled))
-        self.devices_button.setVisible(is_failed)
+        self.devices_button.setVisible(is_failed and self._can_setup)
         self.done_button.setVisible(is_failed and not blocking)
         self.canvas.show_stage(stage, job)
         self.show()

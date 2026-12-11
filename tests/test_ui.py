@@ -7,10 +7,10 @@ import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtNetwork import QLocalServer
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QLabel, QPushButton, QWidget
 
 from packstation.ipc import IpcServer
-from packstation.service import StationState
+from packstation.service import BOX_CHANGED, OVERRIDE_REASONS, VOID_REASON, StationState
 from packstation.ui import theme
 from packstation.ui.app import SKIP_REASON, OperatorWindow
 from packstation.ui.client import StationClient
@@ -703,10 +703,10 @@ def test_a_label_failure_is_worded_once(window, client):
     show(client, **UNPRINTED)
     text = window.status_label.text()
     assert text.count("Label not printed") == 1
-    assert text == "Label not printed for CTN-1 - tap Reprint"
+    assert text == "Label not printed for CTN-1 - tap Print label"
     show(client, is_carton_closed=True, carton_code="CTN-1", printer_error="Out of paper")
 
-    assert window.status_label.text() == "Label not printed (Out of paper) - tap Reprint"
+    assert window.status_label.text() == "Label not printed (Out of paper) - tap Reprint label"
 
 
 def test_a_label_in_progress_is_not_reported_as_printed(window, client):
@@ -1152,3 +1152,268 @@ def test_box_step_fits_the_display_with_wide_fonts(wide_window, client, qtbot, n
     show_box(client, item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg Family Pack",
              **BOX_FIT_STATES[name])
     assert_fits(wide_window, qtbot)
+
+
+# --- supervisor-only actions and the box override (Task 13) ------------------------------------
+
+TILES = [{"id": "OP-ASHA", "name": "Asha Kumar", "supervisor": False},
+         {"id": "OP-MEERA", "name": "Meera Iyer", "supervisor": True}]
+ASHA = {"id": "OP-ASHA", "name": "Asha Kumar", "role": "Operator"}
+MEERA = {"id": "OP-MEERA", "name": "Meera Iyer", "role": "Supervisor"}
+OPERATOR = {"login_required": True, "operators": TILES, "operator": ASHA}
+SUPERVISOR = {**OPERATOR, "operator": MEERA}
+OVERRIDE_TEXT = ("Accept this box at 10.480 kg?\nExpected 10.350 kg - the box is 130 g heavy."
+                 "\nThe label will print 10.480 kg.")
+
+
+def confirm_as_meera(window):
+    overlay = window.supervisor_overlay
+    next(b for b in overlay.panel.tiles.buttons if b.operator_id == "OP-MEERA").click()
+    for digit in "975310":
+        overlay.panel.pad.digit_buttons[int(digit)].click()
+    overlay.panel.pad.ok_button.click()
+
+
+def show_heavy_box(client, **changes):
+    show_box(client, verdict="box_too_heavy", delta_g=-130, weight_g=10480,
+             box={"steady_g": 10480}, **changes)
+
+
+def test_accept_box_appears_only_for_a_steady_out_of_range_box(window, client):
+    show_box(client, verdict="box_too_heavy", delta_g=-130, weight_g=10480)
+    assert not window.accept_box_button.isVisible()
+
+    show_heavy_box(client)
+    assert window.accept_box_button.isVisible()
+    assert window.accept_box_button.isEnabled()
+    assert window.accept_box_button.text() == "Accept box (supervisor)"
+
+    show_box(client, verdict="box_in_range", weight_g=10350, hold_remaining_ms=900,
+             hold_total_ms=3000)
+    assert not window.accept_box_button.isVisible()
+    show(client, verdict="too_heavy", delta_g=-30, weight_g=4630, pack_count=3)
+    assert not window.accept_box_button.isVisible()
+
+
+def test_override_asks_reason_then_supervisor_then_sends_the_reading(window, client):
+    show_heavy_box(client, **OPERATOR)
+    window.accept_box_button.click()
+
+    assert window.reason_overlay.isVisible()
+    assert [button.text() for button in window.reason_buttons] == list(OVERRIDE_REASONS)
+    window.reason_buttons[2].click()
+    assert not window.reason_overlay.isVisible()
+    assert window.confirmation_overlay.isVisible()
+    assert window.confirmation_text.text() == OVERRIDE_TEXT
+    window.confirm_button.click()
+
+    assert window.supervisor_overlay.isVisible()
+    assert "accept_box" not in client.commands
+    confirm_as_meera(window)
+    assert client.payloads[-1] == {"cmd": "accept_box", "reason": "Packs re-checked by hand",
+                                   "weight_g": 10480, "supervisor_id": "OP-MEERA",
+                                   "supervisor_pin": "975310"}
+    assert not window.supervisor_overlay.isVisible()
+
+    client.command_failed.emit(BOX_CHANGED)
+    show_heavy_box(client, **OPERATOR)
+    assert window.notice_label.text() == BOX_CHANGED
+
+
+@pytest.mark.parametrize("login", [SUPERVISOR, {}], ids=["supervisor", "login_off"])
+def test_a_logged_in_supervisor_overrides_without_a_pin(window, client, login):
+    show_heavy_box(client, **login)
+    window.accept_box_button.click()
+    window.reason_buttons[0].click()
+    window.confirm_button.click()
+
+    assert not window.supervisor_overlay.isVisible()
+    assert client.payloads == [{"cmd": "accept_box", "reason": OVERRIDE_REASONS[0],
+                                "weight_g": 10480}]
+
+
+def test_a_light_box_override_says_light(window, client):
+    show_box(client, verdict="box_too_light", delta_g=120, weight_g=10230,
+             box={"steady_g": 10230})
+    window.accept_box_button.click()
+    window.reason_buttons[1].click()
+
+    assert window.confirmation_text.text() == (
+        "Accept this box at 10.230 kg?\nExpected 10.350 kg - the box is 120 g light."
+        "\nThe label will print 10.230 kg.")
+
+
+def test_cancel_on_the_reasons_sends_nothing(window, client):
+    show_heavy_box(client)
+    window.accept_box_button.click()
+    window.reason_cancel_button.click()
+
+    assert not window.reason_overlay.isVisible()
+    assert not window.confirmation_overlay.isVisible()
+    assert client.commands == []
+
+
+def test_the_override_closes_when_the_box_step_ends(window, client):
+    show_heavy_box(client)
+    window.accept_box_button.click()
+    show(client, is_carton_closed=True, carton_code="CTN-1")
+
+    assert not window.reason_overlay.isVisible()
+    assert "no longer available" in window.notice_label.text()
+
+
+def test_the_override_confirmation_keeps_the_last_steady_reading(window, client):
+    show_heavy_box(client)
+    window.accept_box_button.click()
+    window.reason_buttons[0].click()
+    show_box(client, verdict="box_too_heavy", delta_g=-140, weight_g=10490)
+    assert window.confirmation_text.text() == OVERRIDE_TEXT
+    window.confirm_button.click()
+
+    assert client.payloads[-1]["weight_g"] == 10480
+
+
+@pytest.mark.parametrize(
+    ("button", "payload"),
+    [("close_early_button", {"cmd": "close_partial"}),
+     ("void_button", {"cmd": "void", "reason": VOID_REASON})],
+)
+def test_close_early_and_void_ask_a_supervisor(window, client, button, payload):
+    show(client, pack_count=4, **OPERATOR)
+    assert window.close_early_button.text() == "Close early (supervisor)"
+    assert window.void_button.text() == "Void carton (supervisor)"
+    getattr(window, button).click()
+    window.confirm_button.click()
+
+    assert window.supervisor_overlay.isVisible()
+    assert payload["cmd"] not in client.commands
+    confirm_as_meera(window)
+    assert client.payloads[-1] == {**payload, "supervisor_id": "OP-MEERA",
+                                   "supervisor_pin": "975310"}
+
+
+def test_a_logged_in_supervisor_closes_early_without_a_pin(window, client):
+    show(client, pack_count=4, **SUPERVISOR)
+    window.close_early_button.click()
+    window.confirm_button.click()
+
+    assert not window.supervisor_overlay.isVisible()
+    assert client.payloads == [{"cmd": "close_partial"}]
+
+
+def test_reprint_of_a_printed_label_asks_a_supervisor_but_print_label_does_not(
+    window, client, qtbot
+):
+    window.busy_milliseconds = 20
+    show(client, **UNPRINTED, **OPERATOR)
+    assert window.reprint_button.text() == "Print label"
+    window.reprint_button.click()
+    assert client.payloads == [{"cmd": "reprint"}]
+    assert not window.supervisor_overlay.isVisible()
+
+    show(client, is_carton_closed=True, carton_code="CTN-1", can_reprint=True, **OPERATOR)
+    qtbot.waitUntil(window.reprint_button.isEnabled, timeout=2000)
+    assert window.reprint_button.text() == "Reprint label (supervisor)"
+    window.reprint_button.click()
+    assert window.supervisor_overlay.isVisible()
+    assert client.commands == ["reprint"]
+    confirm_as_meera(window)
+    assert client.payloads[-1] == {"cmd": "reprint", "supervisor_id": "OP-MEERA",
+                                   "supervisor_pin": "975310"}
+
+
+def test_a_label_still_printing_is_not_a_reprint(window, client):
+    show(client, is_carton_closed=True, carton_code="CTN-1", **OPERATOR,
+         label_job={"id": "a-1", "kind": "close", "phase": "printing", "code": "CTN-1"})
+
+    assert window.reprint_button.text() == "Print label"
+
+
+def test_operator_fault_lines_say_call_a_supervisor(window, client):
+    show(client, verdict="scale_unavailable", weight_g=None, **OPERATOR)
+    assert window.status_label.text() == "Scale not connected - call a supervisor"
+    show(client, verdict="scale_unavailable", weight_g=None, message="Serial port lost",
+         **OPERATOR)
+    assert window.status_label.text() == "Scale not connected - Serial port lost - call a supervisor"
+    show(client, **UNPRINTED, **OPERATOR)
+    assert window.status_label.text() == (
+        "Label not printed for CTN-1 - tap Print label or call a supervisor")
+    show(client, is_carton_closed=True, carton_code="CTN-1", printer_error="Out of paper",
+         **OPERATOR)
+    assert window.status_label.text() == "Label not printed (Out of paper) - call a supervisor"
+
+
+def test_the_override_dialogs_fit_with_wide_fonts(wide_window, client, qtbot):
+    show_box(client, verdict="box_too_heavy", delta_g=-1130, weight_g=11480,
+             box={"steady_g": 11480}, **OPERATOR)
+    wide_window.accept_box_button.click()
+    assert_fits(wide_window, qtbot)
+    assert_text_fits(wide_window, qtbot, wide_window.reason_overlay)
+    for button in wide_window.reason_buttons + [wide_window.reason_cancel_button]:
+        assert button.height() >= theme.TOUCH_HEIGHT
+    wide_window.reason_buttons[3].click()
+    assert_fits(wide_window, qtbot)
+    wide_window.confirm_button.click()
+    assert wide_window.supervisor_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+def test_supervisor_buttons_fit_with_wide_fonts(wide_window, client, qtbot):
+    show(client, pack_count=4, verdict="too_light", delta_g=350, weight_g=4150, **OPERATOR)
+    assert_fits(wide_window, qtbot)
+    show_box(client, verdict="box_too_heavy", delta_g=-1130, weight_g=11480,
+             box={"steady_g": 11480}, **OPERATOR)
+    assert_fits(wide_window, qtbot)
+
+
+@pytest.mark.parametrize("button", ["close_early_button", "void_button", "reprint_button"])
+def test_supervisor_prompts_fit_with_wide_fonts(wide_window, client, qtbot, button):
+    if button == "reprint_button":
+        show(client, is_carton_closed=True, carton_code=LONG_CODE, can_reprint=True, **OPERATOR)
+    else:
+        show(client, pack_count=4, carton_code=LONG_CODE, **OPERATOR)
+    getattr(wide_window, button).click()
+    if wide_window.confirmation_overlay.isVisible():
+        wide_window.confirm_button.click()
+    assert wide_window.supervisor_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+def test_a_skipped_label_prompt_fits_with_wide_fonts(wide_window, client, qtbot):
+    show(client, **{**UNPRINTED, "carton_code": LONG_CODE}, **OPERATOR)
+    wide_window.skip_label_button.click()
+    wide_window.confirm_button.click()
+    wide_window.confirm_button.click()
+    assert wide_window.supervisor_overlay.isVisible()
+    assert_fits(wide_window, qtbot)
+
+
+def assert_button_text_fits(button):
+    """The text as drawn (one or two lines) fits the button."""
+    shown = QPushButton.text(button).split("\n")
+    metrics = QFontMetrics(button.font())
+    assert max(metrics.horizontalAdvance(line) for line in shown) <= button.width() - 24, shown
+    assert metrics.lineSpacing() * len(shown) <= button.height(), shown
+
+
+def test_the_reprint_button_text_is_fitted_when_it_changes(wide_window, client, qtbot):
+    show(client, **{**UNPRINTED, "carton_code": LONG_CODE}, **OPERATOR)
+    assert_fits(wide_window, qtbot)
+    show(client, is_carton_closed=True, carton_code=LONG_CODE, can_reprint=True, **OPERATOR)
+    button = wide_window.reprint_button
+    assert button.text() == "Reprint label (supervisor)"
+    assert_fits(wide_window, qtbot)
+    assert_button_text_fits(button)
+
+
+@pytest.mark.parametrize("name", ["closed", "full_heavy_packs", "three_accepted"])
+def test_supervisor_button_texts_fit_with_wide_fonts(wide_window, client, qtbot, name):
+    show(client, **FIT_STATES[name], **OPERATOR)
+    assert_fits(wide_window, qtbot)
+    for button in (wide_window.close_early_button, wide_window.void_button,
+                   wide_window.reprint_button):
+        if button.isVisible():
+            assert_button_text_fits(button)
+    show_heavy_box(client, **OPERATOR)
+    assert_fits(wide_window, qtbot)
+    assert_button_text_fits(wide_window.accept_box_button)

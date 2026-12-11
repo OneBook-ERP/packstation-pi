@@ -499,7 +499,13 @@ class LoginOverlay(Overlay):
 
 
 class SupervisorOverlay(Overlay):
-    """A supervisor confirms an item switch or a skipped label with their PIN or badge."""
+    """A supervisor confirms a supervisor-only action with their PIN or badge: close early, void,
+    accept a wrong box, reprint a printed label, label done by hand, or a device change.
+
+    The caller gives the title (what is being confirmed, e.g. "Void carton S01-... (4 packs)");
+    the overlay adds the instruction line below it. Not shown when a supervisor is logged in or
+    login is off: those send the command without asking.
+    """
 
     def __init__(self, parent: QWidget, on_confirm):
         super().__init__(parent)

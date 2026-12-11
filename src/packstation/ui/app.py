@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from packstation.devices import DeviceChoice, describe
-from packstation.service import DEVICE_COMMANDS, VOID_REASON, StationState
+from packstation.service import DEVICE_COMMANDS, OVERRIDE_REASONS, VOID_REASON, StationState
 from packstation.ui import theme
 from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
 from packstation.ui.icons import DeviceIcon
@@ -79,12 +79,41 @@ def shown_pack_count(state: StationState) -> int:
 
 SKIP_REASON = "Supervisor: label handled manually"
 SMALL_WEIGHT_TWO_ROWS = 44
+CALL_SUPERVISOR = " - call a supervisor"
 
 
-def label_failure_text(error: str) -> str:
-    """One line about an unprinted label; the service's own wording is not wrapped twice."""
+def is_supervisor_view(state: StationState) -> bool:
+    """Station configuration is shown: login is off, or a supervisor is logged in."""
+    if not state.login_required:
+        return True
+    return bool(state.operator) and state.operator.get("role") == "Supervisor"
+
+
+def is_printed_reprint(state: StationState) -> bool:
+    """Reprint would print a label that already printed (a supervisor action); an unprinted
+    label, also one printing for the first time right now, is the operator's Print label."""
+    if state.is_label_unprinted:
+        return False
+    job = state.label_job or {}
+    return not (job.get("phase") == "printing" and job.get("kind") != "reprint")
+
+
+def reprint_button_text(state: StationState) -> str:
+    return "Reprint label (supervisor)" if is_printed_reprint(state) else "Print label"
+
+
+def label_failure_text(state: StationState) -> str:
+    """One line about an unprinted label; the service's own wording is not wrapped twice.
+
+    An operator may print a label that never printed; anything else needs a supervisor."""
+    error = state.printer_error or ""
     reason = error if error.startswith("Label not printed") else f"Label not printed ({error})"
-    return f"{reason} - tap Reprint"
+    if is_supervisor_view(state):
+        button = "Reprint label" if is_printed_reprint(state) else "Print label"
+        return f"{reason} - tap {button}"
+    if is_printed_reprint(state):
+        return reason + CALL_SUPERVISOR
+    return f"{reason} - tap Print label or call a supervisor"
 
 
 def status_text(state: StationState) -> str:
@@ -100,21 +129,21 @@ def status_text(state: StationState) -> str:
     if is_steady_wrong and state.verdict in ("box_too_light", "box_too_heavy"):
         text += "\n" + SUPERVISOR_BOX_HINT
     if state.printer_error:
-        text += "\n" + label_failure_text(state.printer_error)
+        text += "\n" + label_failure_text(state)
     return text
 
 
 def scale_fault_text(state: StationState) -> str:
-    """Status while the scale is missing, with the service message when there is one."""
-    if state.message:
-        return f"Scale not connected - {state.message}"
-    return "Scale not connected"
+    """Status while the scale is missing, with the service message when there is one; an
+    operator cannot reach the devices, so they are told to call a supervisor."""
+    text = f"Scale not connected - {state.message}" if state.message else "Scale not connected"
+    return text if is_supervisor_view(state) else text + CALL_SUPERVISOR
 
 
 def closed_text(state: StationState) -> str:
     """Status once a carton is closed, including a print failure."""
     if state.printer_error:
-        return label_failure_text(state.printer_error)
+        return label_failure_text(state)
     if state.message:
         return state.message
     last_line = BOX_REMOVED_TEXT if is_box_weighed(state) else (
@@ -203,7 +232,9 @@ LOG_OUT_HINT = "Log out"
 CONFIRM_LOG_OUT_HINT = "Tap again to log out"
 LOG_OUT_CONFIRM_S = 3.0
 SUPERVISOR_LOG_OUT_HINT = "Supervisor - Log out"
-SUPERVISOR_COMMANDS = ("select_item", "skip_label")
+# Confirmed by a supervisor unless one is logged in (or login is off); reprint only when printed.
+SUPERVISOR_COMMANDS = ("close_partial", "void", "accept_box", "skip_label", "reprint")
+REASON_TITLE = "Why accept this box?"
 NOTICE_HINT = " - tap to hide"
 
 
@@ -264,6 +295,8 @@ class OperatorWindow(QWidget):
         self._state: StationState | None = None
         self._pending_command: str | None = None
         self._pending_item: str | None = None
+        self._override_reason: str | None = None
+        self._override_weight_g: int | None = None
         self._listed_items: tuple | None = None
         self._devices_checked = False
         self.background = theme.GREY
@@ -273,10 +306,11 @@ class OperatorWindow(QWidget):
         self._build_item_list()
         self.label_overlay = LabelOverlay(
             self,
-            retry=lambda: self._send("reprint"),
+            retry=self._reprint,
             skip=lambda: self._ask("skip_label"),
             devices=self._open_devices,
         )
+        self._build_reasons()
         self._build_confirmation()
         self.devices_overlay = DevicesOverlay(
             self, self._client.send_command,
@@ -306,7 +340,8 @@ class OperatorWindow(QWidget):
         super().resizeEvent(event)
         self._apply_width_mode()
         overlays = (
-            self.item_overlay, self.label_overlay, self.confirmation_overlay, self.devices_overlay,
+            self.item_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
+            self.devices_overlay,
             self.supervisor_overlay, self.login_overlay, self.stale_overlay, self.connecting_overlay,
         )
         for overlay in overlays:
@@ -397,15 +432,18 @@ class OperatorWindow(QWidget):
 
     def _build_button_row(self) -> QHBoxLayout:
         self.close_button = make_button("Close carton and print label", 16)
-        self.close_early_button = make_button("Close early")
-        self.void_button = make_button("Void carton")
-        self.reprint_button = make_button("Reprint label")
+        self.close_early_button = make_button("Close early (supervisor)", two_lines=True)
+        self.void_button = make_button("Void carton (supervisor)", two_lines=True)
+        self.accept_box_button = make_button("Accept box (supervisor)", two_lines=True)
+        self.accept_box_button.hide()
+        self.reprint_button = make_button("Reprint label (supervisor)", two_lines=True)
         self.skip_label_button = make_button("Label done by hand")
         self.connect_button = make_button("Connect device")
         self.connect_button.clicked.connect(self._open_devices)
         self.connect_button.hide()
         self.close_button.clicked.connect(lambda: self._send("close_carton"))
-        self.reprint_button.clicked.connect(lambda: self._send("reprint"))
+        self.reprint_button.clicked.connect(self._reprint)
+        self.accept_box_button.clicked.connect(self._open_reasons)
         self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
         self.void_button.clicked.connect(lambda: self._ask("void"))
         self.skip_label_button.clicked.connect(lambda: self._ask("skip_label"))
@@ -415,6 +453,7 @@ class OperatorWindow(QWidget):
             (self.close_button, 3),
             (self.close_early_button, 2),
             (self.void_button, 2),
+            (self.accept_box_button, 2),
             (self.reprint_button, 2),
             (self.skip_label_button, 2),
         ):
@@ -469,6 +508,44 @@ class OperatorWindow(QWidget):
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.confirm_button)
         layout.addLayout(buttons)
+
+    def _build_reasons(self) -> None:
+        """Touch list of the fixed override reasons (the station has no keyboard)."""
+        self.reason_overlay = Overlay(self)
+        self.reason_overlay.layout_.setContentsMargins(24, 12, 24, 12)
+        layout = self.reason_overlay.layout_
+        layout.setSpacing(8)
+        title = make_label(20, bold=True)
+        title.setText(REASON_TITLE)
+        layout.addWidget(title, 1)
+        self.reason_buttons = []
+        for reason in OVERRIDE_REASONS:
+            button = make_button(reason, 18)
+            button.clicked.connect(lambda _checked=False, chosen=reason: self._choose_reason(chosen))
+            self.reason_buttons.append(button)
+            layout.addWidget(button)
+        self.reason_cancel_button = make_button("Cancel", 18)
+        self.reason_cancel_button.setObjectName("cancel")
+        self.reason_cancel_button.clicked.connect(self.reason_overlay.hide)
+        layout.addWidget(self.reason_cancel_button)
+
+    def _open_reasons(self) -> None:
+        state = self._state
+        if state is None or self._is_busy or not self._allowed_actions(state)["accept_box"]:
+            return
+        self._override_weight_g = state.box["steady_g"]
+        self.reason_overlay.show()
+        self.reason_overlay.raise_()
+
+    def _choose_reason(self, reason: str) -> None:
+        self.reason_overlay.hide()
+        self._override_reason = reason
+        self._ask("accept_box")
+
+    def _refresh_reasons(self, state: StationState) -> None:
+        if self.reason_overlay.isVisible() and not self._is_still_allowed("accept_box", state):
+            self.reason_overlay.hide()
+            self._show_notice(NO_LONGER_AVAILABLE)
 
     def _build_item_list(self) -> None:
         """Touch list of the station's items; a choice still needs a confirmation."""
@@ -556,6 +633,7 @@ class OperatorWindow(QWidget):
             self.login_overlay.reset()
             self.supervisor_overlay.hide()
             self.item_overlay.hide()
+            self.reason_overlay.hide()
             self.devices_overlay.hide()
             self._dismiss_confirmation()
             self._end_refresh()
@@ -569,6 +647,7 @@ class OperatorWindow(QWidget):
         if self.connecting_overlay.isVisible():
             return
         self.item_overlay.hide()
+        self.reason_overlay.hide()
         self.devices_overlay.hide()
         self.supervisor_overlay.hide()
         self._dismiss_confirmation()
@@ -605,7 +684,10 @@ class OperatorWindow(QWidget):
             self.label_overlay.fall_back()
         if self.label_overlay.isVisible():
             self.item_overlay.hide()
+        self._refresh_reasons(state)
         self._refresh_confirmation()
+        if self.devices_overlay.isVisible() and not is_supervisor_view(state):
+            self.devices_overlay.hide()  # the supervisor logged out, or login was switched on
         self.devices_overlay.update_state(state)
         self._update_login(state)
         self._check_devices_at_start(state)
@@ -619,6 +701,7 @@ class OperatorWindow(QWidget):
         if is_locked:
             if not self.login_overlay.isVisible():
                 self.item_overlay.hide()
+                self.reason_overlay.hide()
                 self.devices_overlay.hide()
                 self.supervisor_overlay.hide()
                 self._dismiss_confirmation()
@@ -694,33 +777,29 @@ class OperatorWindow(QWidget):
         if state is not None and state.login_required and state.operator and self._activity.is_due():
             self._client.send_command("activity")
 
-    def _needs_supervisor(self) -> bool:
+    def _needs_supervisor(self, command: str | None) -> bool:
+        """A supervisor-only command while an operator (not a supervisor) is logged in."""
         state = self._state
-        if state is None or not state.login_required:
+        if state is None or command not in SUPERVISOR_COMMANDS or is_supervisor_view(state):
             return False
-        return not (state.operator and state.operator.get("role") == "Supervisor")
+        return command != "reprint" or is_printed_reprint(state)
+
+    def _is_still_allowed(self, command: str, state: StationState) -> bool:
+        """An override already under way stays open for the whole box step: a steady reading
+        that wavers while the supervisor comes is checked again by the service."""
+        if command == "accept_box":
+            return state.box is not None
+        return self._allowed_actions(state)[command]
 
     def _supervisor_action_allowed(self, state: StationState) -> bool:
         command = self.supervisor_overlay.command
         if command == "set_device":
             return self.devices_overlay.isVisible()
-        if command not in SUPERVISOR_COMMANDS or not self._allowed_actions(state)[command]:
-            return False
-        if command == "select_item":
-            item = self.supervisor_overlay.fields.get("item")
-            return any(entry["item"] == item for entry in state.items)
-        return True
+        return command in SUPERVISOR_COMMANDS and self._is_still_allowed(command, state)
 
     def _ask_supervisor(self, command: str, fields: dict) -> None:
         state = self._state
-        if command == "select_item":
-            entry = next((e for e in state.items if e["item"] == fields.get("item")), None)
-            title = f"Switch to {(entry or {}).get('item_name') or fields.get('item')}"
-        elif command == "set_device":
-            title = f"Change the {fields.get('device')} to {describe(DeviceChoice(fields.get('kind'), fields.get('port')))}"
-        else:
-            title = f"Skip the label for {unbroken(state.carton_code)}"
-        self.supervisor_overlay.open(command, fields, title, state)
+        self.supervisor_overlay.open(command, fields, supervisor_title(command, fields, state), state)
 
     def _supervisor_confirmed(self, operator_id: str, pin: str) -> None:
         overlay = self.supervisor_overlay
@@ -737,16 +816,18 @@ class OperatorWindow(QWidget):
             self._send(command, **fields)
 
     def _check_devices_at_start(self, state: StationState) -> None:
-        """Open the Devices dialog once at start when a real device is missing; never in simulation."""
-        if self._devices_checked or not state.devices:
+        """Open the Devices dialog once at start when a real device is missing; never in simulation,
+        and only for a supervisor (or with login off): operators never reach the devices."""
+        if self._devices_checked or not state.devices or not is_supervisor_view(state):
             return
         # Only a dialog that really opened uses up the one automatic opening.
         self._devices_checked = not needs_attention(state.devices) or self._open_devices()
 
     def _open_devices(self) -> bool:
+        """The Devices dialog; the icons stay as status for an operator but open nothing."""
         if self._state is None or self._is_stale or self.connecting_overlay.isVisible():
             return False
-        if self._is_locked():
+        if self._is_locked() or not is_supervisor_view(self._state):
             return False
         self.item_overlay.hide()
         self.devices_overlay.open()
@@ -827,6 +908,7 @@ class OperatorWindow(QWidget):
             ) and not in_box_step,
             "skip_label": state.is_label_unprinted,
             "select_item": len(state.items) > 1 and state.item_switch_blocked is None,
+            "accept_box": in_box_step and state.box.get("steady_g") is not None and has_scale,
         }
 
     def _update_buttons(self, state: StationState) -> None:
@@ -843,6 +925,9 @@ class OperatorWindow(QWidget):
         self.close_button.setEnabled(allowed["close_carton"] and is_idle)
         self.close_early_button.setEnabled(allowed["close_partial"] and is_idle)
         self.void_button.setEnabled(allowed["void"] and is_idle)
+        self.accept_box_button.setVisible(allowed["accept_box"])
+        self.accept_box_button.setEnabled(allowed["accept_box"] and is_idle)
+        self.reprint_button.setText(reprint_button_text(state))
         self.reprint_button.setVisible(allowed["reprint"])
         self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
         self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
@@ -852,11 +937,13 @@ class OperatorWindow(QWidget):
         is_missing = needs_attention(state.devices) or (
             state.verdict == "scale_unavailable" and scale_is_real(state.devices)
         )
-        self.connect_button.setVisible(is_missing)
+        is_supervisor = is_supervisor_view(state)
+        self.connect_button.setVisible(is_missing and is_supervisor)
         self.connect_button.setEnabled(not self._is_stale)
         self.label_overlay.set_actions(
             can_retry=allowed["reprint"] and is_idle, can_skip=allowed["skip_label"] and is_idle
         )
+        self.label_overlay.set_setup_allowed(is_supervisor)
 
     def _refresh_config(self) -> None:
         """Ask the station to pull the item config now; weighing never waits for it."""
@@ -910,6 +997,14 @@ class OperatorWindow(QWidget):
             self._update_buttons(self._state)
         self._client.send_command(command, **fields)
 
+    def _reprint(self) -> None:
+        """Print label (an unprinted label) goes straight out; a printed one needs a supervisor."""
+        if self._needs_supervisor("reprint"):
+            if not self._is_busy:
+                self._ask_supervisor("reprint", {})
+            return
+        self._send("reprint")
+
     def _on_busy_timeout(self) -> None:
         if not self._is_awaiting_state:
             self._release_busy()
@@ -931,12 +1026,17 @@ class OperatorWindow(QWidget):
             return
         chosen = next((entry for entry in state.items if entry["item"] == self._pending_item), None)
         is_gone = self._pending_command == "select_item" and chosen is None
-        if not self._allowed_actions(state)[self._pending_command] or is_gone:
+        if not self._is_still_allowed(self._pending_command, state) or is_gone:
             self._dismiss_confirmation()
             self._show_notice(NO_LONGER_AVAILABLE)
             return
         if self._pending_command == "select_item":
             text = switch_text(chosen)
+        elif self._pending_command == "accept_box":
+            # The reading confirmed is the steady one on screen; it follows a new steady
+            # reading and keeps the last one while the reading moves.
+            self._override_weight_g = state.box.get("steady_g") or self._override_weight_g
+            text = override_confirmation_text(state, self._override_weight_g)
         else:
             text = confirmation_text(self._pending_command, state, self._confirmation_step)
         self.confirmation_text.setText(text)
@@ -949,17 +1049,24 @@ class OperatorWindow(QWidget):
             self._confirmation_step = 2
             self._refresh_confirmation()
             return
-        item = self._pending_item
+        fields = self._command_fields(command)
         self._dismiss_confirmation()
-        fields = {"item": item} if command == "select_item" else COMMAND_FIELDS.get(command, {})
-        if command in SUPERVISOR_COMMANDS and self._needs_supervisor():
+        if self._needs_supervisor(command):
             self._ask_supervisor(command, fields)
         elif command:
             self._send(command, **fields)
 
+    def _command_fields(self, command: str | None) -> dict:
+        if command == "select_item":
+            return {"item": self._pending_item}
+        if command == "accept_box":
+            return {"reason": self._override_reason, "weight_g": self._override_weight_g}
+        return dict(COMMAND_FIELDS.get(command, {}))
+
     def _dismiss_confirmation(self) -> None:
         self._pending_command = None
         self._pending_item = None
+        self._override_reason = None
         self._confirmation_step = 1
         self.confirmation_overlay.hide()
 
@@ -978,6 +1085,38 @@ def confirmation_text(command: str, state: StationState, step: int = 1) -> str:
         )
     noun = "pack" if state.pack_count == 1 else "packs"
     return f"Void this carton?\nThe {state.pack_count} {noun} counted will be discarded."
+
+
+def override_confirmation_text(state: StationState, weight_g: int | None = None) -> str:
+    """Question before a supervisor accepts a box outside its window, with the reading that
+    goes on the label (the steady reading on screen unless weight_g is given)."""
+    expected = state.box["expected_g"]
+    weight = state.box.get("steady_g") if weight_g is None else weight_g
+    difference = round(weight - expected)
+    side = "heavy" if difference > 0 else "light"
+    return (
+        f"Accept this box at {kilograms(weight)}?"
+        f"\nExpected {kilograms(expected)} - the box is {abs(difference)} g {side}."
+        f"\nThe label will print {kilograms(weight)}."
+    )
+
+
+def supervisor_title(command: str, fields: dict, state: StationState) -> str:
+    """What the supervisor is asked to confirm, in the supervisor overlay's title."""
+    if command == "set_device":
+        choice = describe(DeviceChoice(fields.get("kind"), fields.get("port")))
+        return f"Change the {fields.get('device')} to {choice}"
+    code = unbroken(state.carton_code)
+    if command == "accept_box":
+        return f"Accept the box at {kilograms(fields.get('weight_g'))}"
+    if command == "close_partial":
+        return f"Close the carton early ({state.pack_count} of {state.packs_per_carton} packs)"
+    if command == "void":
+        noun = "pack" if state.pack_count == 1 else "packs"
+        return f"Void the carton ({state.pack_count} {noun})"
+    if command == "reprint":
+        return f"Reprint label {code}"
+    return f"Skip label {code}"  # short: a long carton code must not wrap the title to 3 lines
 
 
 def skip_label_text(carton_code: str | None, step: int) -> str:

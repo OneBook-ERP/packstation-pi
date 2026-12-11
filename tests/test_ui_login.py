@@ -261,7 +261,7 @@ def test_locking_closes_dialogs_and_clears_a_half_typed_pin(window, client):
     assert panel.selected_name() == ""
 
 
-def test_the_devices_dialog_waits_for_a_login(window, client):
+def test_the_devices_dialog_waits_for_a_supervisor_login(window, client):
     missing = [{"device": "scale", "kind": "serial", "port": None, "state": "not_found",
                 "reason": "No port"},
                {"device": "printer", "kind": "simulated", "port": None, "state": "simulated",
@@ -269,6 +269,8 @@ def test_the_devices_dialog_waits_for_a_login(window, client):
     show(client, devices=missing)
     assert not window.devices_overlay.isVisible()
     show(client, LOGGED_IN, devices=missing)
+    assert not window.devices_overlay.isVisible(), "an operator never gets the devices"
+    show(client, LOGGED_IN, operator=MEERA, devices=missing)
     assert window.devices_overlay.isVisible()
 
 
@@ -290,16 +292,29 @@ def switch_item(window, client, state=LOGGED_IN):
     window.confirm_button.click()
 
 
-def test_an_operator_switching_items_needs_a_supervisor_pin(window, client):
+def void_carton(window, client, state=LOGGED_IN):
+    """An operator voids the open carton: the confirmation, then the supervisor prompt."""
+    show(client, state, pack_count=4)
+    window.void_button.click()
+    window.confirm_button.click()
+
+
+def test_item_picker_works_for_an_operator_without_a_supervisor(window, client):
     switch_item(window, client)
+    assert not window.supervisor_overlay.isVisible()
+    assert client.payloads[-1] == {"cmd": "select_item", "item": "ITEM-2"}
+
+
+def test_an_operator_voiding_needs_a_supervisor_pin(window, client):
+    void_carton(window, client)
     overlay = window.supervisor_overlay
     assert overlay.isVisible()
     assert [button.operator_id for button in overlay.panel.tiles.buttons] == ["OP-MEERA"]
-    assert "select_item" not in client.commands
+    assert "void" not in client.commands
     tile(overlay.panel, "OP-MEERA").click()
     type_pin(overlay.panel, "975310")
     overlay.panel.pad.ok_button.click()
-    assert client.payloads[-1] == {"cmd": "select_item", "item": "ITEM-2",
+    assert client.payloads[-1] == {"cmd": "void", "reason": "Voided at the station",
                                    "supervisor_id": "OP-MEERA", "supervisor_pin": "975310"}
     assert not overlay.isVisible()
 
@@ -334,7 +349,7 @@ def test_skip_label_asks_twice_then_for_a_supervisor(window, client):
 
 def test_no_supervisor_at_this_station_says_whom_to_ask(window, client):
     no_supervisor = [entry for entry in TILES if not entry["supervisor"]]
-    switch_item(window, client, replace(LOGGED_IN, operators=no_supervisor))
+    void_carton(window, client, replace(LOGGED_IN, operators=no_supervisor))
     overlay = window.supervisor_overlay
     assert overlay.isVisible()
     assert overlay.panel.tiles.buttons == []
@@ -348,15 +363,15 @@ def test_the_login_screen_still_asks_to_tap_a_name(window, client):
 
 
 def test_cancel_closes_the_supervisor_confirmation_without_a_command(window, client):
-    switch_item(window, client)
+    void_carton(window, client)
     window.supervisor_overlay.cancel_button.click()
     assert not window.supervisor_overlay.isVisible()
-    assert "select_item" not in client.commands
+    assert "void" not in client.commands
 
 
 def test_the_supervisor_confirmation_closes_when_the_action_is_gone(window, client):
-    switch_item(window, client)
-    show(client, LOGGED_IN, items=ITEMS, active_item="ITEM-1", item_switch_blocked="Finish the carton to switch")
+    void_carton(window, client)
+    show(client, LOGGED_IN, pack_count=0, is_carton_closed=True, carton_code="S01-X")
     assert not window.supervisor_overlay.isVisible()
 
 
@@ -397,9 +412,9 @@ def test_slow_typing_is_not_a_badge_and_enter_never_presses_a_button(window, cli
 
 
 def test_a_supervisor_badge_confirms_the_pending_action(window, client, clock):
-    switch_item(window, client)
+    void_carton(window, client)
     scan(window, clock, "TEST-BADGE-MEERA")
-    assert client.payloads[-1] == {"cmd": "select_item", "item": "ITEM-2",
+    assert client.payloads[-1] == {"cmd": "void", "reason": "Voided at the station",
                                    "supervisor_badge": "TEST-BADGE-MEERA"}
 
 
@@ -495,7 +510,7 @@ def test_the_login_screen_fits_with_wide_fonts(qtbot, client, clock, wide_fonts,
 @pytest.mark.parametrize("size", [(800, 480), (1024, 600)])
 def test_the_supervisor_confirmation_fits_with_wide_fonts(qtbot, client, clock, wide_fonts, size):
     window = make_window(qtbot, client, clock, size)
-    switch_item(window, client, replace(LOGGED_IN, operators=LONG_TILES))
+    void_carton(window, client, replace(LOGGED_IN, operators=LONG_TILES))
     window.supervisor_overlay.panel.tiles.buttons[0].click()
     assert window.supervisor_overlay.isVisible()
     assert_overlay_fits(window, window.supervisor_overlay, qtbot)
@@ -531,7 +546,7 @@ def test_the_no_supervisor_and_badge_pause_texts_fit_with_wide_fonts(qtbot, clie
                                                                        wide_fonts, size):
     window = make_window(qtbot, client, clock, size)
     no_supervisor = [entry for entry in TILES if not entry["supervisor"]]
-    switch_item(window, client, replace(LOGGED_IN, operators=no_supervisor))
+    void_carton(window, client, replace(LOGGED_IN, operators=no_supervisor))
     qtbot.wait(20)
     assert window.supervisor_overlay.isVisible()
     assert_status_fits(window.supervisor_overlay.panel)
