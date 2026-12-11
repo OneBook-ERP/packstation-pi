@@ -1,0 +1,256 @@
+# Operations
+
+How to install, update and look after a station today. The commands assume the Pi from the demo:
+hostname `station-01`, user `station`, files under `~/packstation`. Replace the address with
+yours. The Mac below is the development computer that holds this repository.
+
+Items marked "not verified" are things this page could not confirm from the code. The
+[demo runbook](demo-runbook.md) has older and more detailed notes on the same subjects.
+
+## What is on the Pi
+
+| Path or unit | What |
+|---|---|
+| `~/packstation/venv` | Python virtual environment with the installed `packstation` package (in its `site-packages`). |
+| `~/packstation/config.json` | Station settings and ERP credentials (mode 600). |
+| `~/packstation/station.db` | The local database (path set by `db_path`). |
+| `~/.config/systemd/user/packstation.service`, `packstation-ui.service` | The two units. |
+| `~/.config/labwc/autostart` | One managed line that starts the UI at login. |
+
+## Installing a new Pi
+
+1. Raspberry Pi OS with the desktop (Wayland, labwc), a user that auto-logs in, Python 3 with
+   `venv`. Not verified: the exact image used on `station-01`.
+2. From the Mac, in the repository's `station` folder:
+
+```bash
+ssh station@station-01.local 'mkdir -p packstation/source'
+rsync -a --delete pyproject.toml README.md src deploy station@station-01.local:packstation/source/
+ssh station@station-01.local 'cd ~/packstation/source && bash deploy/install.sh'
+```
+
+The installer creates the venv and installs the package, writes `config.json` only if missing
+(mode 600), installs and enables the two user units, adds the autostart line, and restarts the
+units. Add `--simulate` (both devices), `--simulate-scale` or `--simulate-printer` for a demo
+without hardware. Give the same flags every time: the installer rewrites the unit file.
+
+3. Edit `~/packstation/config.json`: `station_code`, `erp_url`, `api_key`, `api_secret`, devices,
+   label settings (see [architecture.md](architecture.md#configjson-reference)). Restart.
+4. Pair the scale and printer from the Devices screen.
+
+Limit: the installer runs `pip install` on the source. The current Pi's virtual environment has
+no build tools, so that step cannot rebuild the package there. That is why updates use the copy
+method below. Whether a clean install on a fresh Pi with internet works end to end is not
+re-verified here. The installer's tests pass.
+
+## Updating a Pi today (copy into site-packages)
+
+The Pi runs an installed copy of the package, not the repository. The update is a file copy plus
+a restart.
+
+```bash
+# on the Mac, in the station folder, after the tests pass
+rsync -a --delete src/packstation/ \
+  station@station-01.local:packstation/venv/lib/python3.13/site-packages/packstation/
+ssh station@station-01.local \
+  'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart packstation.service packstation-ui.service'
+```
+
+The Python folder name (`python3.13`) is from the plan, which says the Pi runs 3.13.5. Check with
+`ls ~/packstation/venv/lib` first.
+
+Limits of this method:
+
+| Limit | Effect |
+|---|---|
+| No rollback | The old files are overwritten. Keep a copy first: `cp -a` the folder on the Pi before copying. |
+| The package metadata is not updated | The software version sent to ERPNext (`software_version`) is read from the installed metadata and keeps showing the old number. |
+| New Python dependencies are not installed | A change in `pyproject.toml` dependencies needs an install with network and build tools. |
+| The unit files and the installer are not touched | Copy `deploy/*.service` by hand and run `systemctl --user daemon-reload` when they change. |
+| No check that the Pi and the repository match | Compare by file listing or checksum if in doubt. |
+| By hand, per Pi | Does not scale to 35 stations. Remote update and rollback is Phase 4 (not built). |
+
+After copying, watch the logs for a minute (see Logs).
+
+## Network address options (`erp_url`)
+
+| Option | Use |
+|---|---|
+| Dev Mac by IP, now `http://192.168.0.109:8102` | Works, but the address changed once already (from 192.168.1.x). If the Mac gets a new address, sync stops until the config is changed. |
+| Dev Mac by name, `http://<mac-name>.local:8102` | Works (tested). Survives address changes. Needs mDNS on the network. |
+| A router reservation for the Mac | Keeps the IP fixed. Not done. |
+| Production | The fixed Onebook URL, over https. Needs the customer's Onebook plan to allow a custom app and API users (an open question, see [open-points.md](open-points.md)). |
+
+Change it, then restart the service:
+
+```bash
+python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path.home() / "packstation" / "config.json"
+c = json.loads(p.read_text()); c["erp_url"] = "http://192.168.0.109:8102"
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+chmod 600 ~/packstation/config.json
+systemctl --user restart packstation.service
+```
+
+Check from the Pi that the ERP answers: the top bar shows the sync count and config age, and the
+Refresh button reports "Could not reach the ERP" when it fails.
+
+## Enabling operator login
+
+1. In ERPNext open the Pack Operator and press the **Set PIN** button. A PIN is 4 to 6 digits.
+   The ERP stores only a hash. Give the PIN to the operator by a private route. Do not write
+   PINs in a repository, a ticket or a chat.
+2. Make sure the operator is allowed at this station in ERPNext (the station only receives
+   operators set up for it). Badges: the ERP stores a hash of the badge code; how the code is entered in ERPNext is in the ob-packstation repository, not checked here.
+3. On the Pi set `"login_required": true` in `config.json` (the shipped example already does).
+4. `systemctl --user restart packstation.service`. The service pulls operators within about 10
+   seconds, or press Refresh on the screen once.
+5. Check: the login screen shows name tiles; a wrong PIN shakes the dots; 5 wrong PINs lock that
+   operator for 60 seconds.
+
+If the screen says "No operators loaded - connect to ERP once", the station has not reached the
+ERP yet. If it says "No operators are set up for this station in ERPNext", fix it in ERPNext.
+To run without login (demos), set `"login_required": false`.
+
+Status: the login code is built and unit tested. The first test on the real Pi is under way, so
+treat badge scanning, lockout and idle lock on hardware as not fully verified yet.
+
+## Label sizes
+
+Label settings are in `config.json` (full list in [architecture.md](architecture.md#configjson-reference)).
+
+Current loaded stock: 50x25 mm, one across, direct thermal.
+
+```json
+"label_language": "tspl",
+"label_width_mm": 50, "label_height_mm": 25,
+"label_columns": 1, "label_row_gap_mm": 3
+```
+
+The gap value 3 is the code default, not a measurement of this roll. The size and TSPL language
+are what the project verified on the printer. Earlier stock was 35x25 mm three across
+(`label_columns` 3, `label_column_pitch_mm` 37, `label_margin_left_mm` 1).
+
+To change the size:
+
+1. Set the width and height of one label, the number of columns, the pitch and the margin, and
+   `label_row_gap_mm` to match the roll. Use 0 only for continuous paper.
+2. Make sure the whole row fits `label_head_width_mm`. The station refuses to start otherwise.
+3. Preview before printing: `.venv/bin/python deploy/label_preview.py --out row.png` in the
+   repository (from the real TSPL program at 203 dpi).
+4. Restart `packstation.service`, print a test label from the Devices screen.
+5. If labels drift or skip, calibrate the printer's gap sensor and check the gap value.
+
+Only direct thermal stock prints on this printer without a ribbon. Test a new roll by scratching
+it with a fingernail: it should go grey. Blank-printing stock was seen once and looks like a fault.
+
+## Pairing devices
+
+Use the Devices screen on the Pi: choose Bluetooth, scan, pick the device, pair (type a PIN on
+the on-screen keypad if asked), then Test. The choice is saved to `config.json`.
+
+- Printer: use its classic Bluetooth address (name like `H30C Pro_xxxx`). The entry whose name
+  ends in `-LE` is for phone apps and does not work. Do not remove and re-pair the printer to
+  clear a busy link.
+- Scale: OPAL004 over Bluetooth, reads kilograms.
+- "searching - Not tested yet" on a printer after a restart is expected until the first print or
+  Test.
+
+From a terminal: `bluetoothctl devices`, `bluetoothctl info <address>`.
+
+## Screen sharing (wayvnc)
+
+The Pi shares its screen with wayvnc as a systemd user service for the user `station`, with TLS,
+on port 5900. The password is not in any repository. Keep it in the team's password manager.
+
+What this repository knows: the service is not part of `deploy/`. Its unit file and wayvnc
+config live on the Pi only. The exact files are not verified here, so look at them on the Pi:
+
+```bash
+systemctl --user status wayvnc.service
+systemctl --user cat wayvnc.service
+ls ~/.config/wayvnc
+```
+
+Connect from the Mac with a VNC client to `station-01.local:5900` (accept the certificate on
+first use, then enter the password). Anyone on the same network who knows the password can see
+and tap the screen, so share the address only inside the plant network.
+
+Stop sharing:
+
+```bash
+systemctl --user stop wayvnc.service
+systemctl --user disable wayvnc.service    # so it does not return after a reboot
+```
+
+Remove it completely: also delete the unit file and the `~/.config/wayvnc` folder (this deletes
+the TLS key and the stored password).
+
+## Screenshot with grim
+
+```bash
+ssh station@station-01.local \
+  'WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) grim /tmp/screen.png'
+scp station@station-01.local:/tmp/screen.png .
+```
+
+`wayland-0` is the display name the UI unit uses. The screen may show operator names: do not
+publish screenshots taken at a logged-in screen.
+
+## Logs
+
+```bash
+journalctl --user -u packstation.service -n 200 --no-pager
+journalctl --user -u packstation-ui.service -n 200 --no-pager
+journalctl --user -u packstation.service -f          # follow
+systemctl --user status packstation.service packstation-ui.service
+```
+
+Whether the journal is kept after a reboot on the Pi is not verified. The logs never contain PINs,
+badge codes or the API secret (the code strips credentials from error text). If you get "No
+journal files were found", the journal is not persistent for that user.
+
+## Backups
+
+Two files matter: `config.json` (settings and ERP credentials) and `station.db` (cartons not yet
+synced exist only here). Back up the database with SQLite's own copy, not a plain file copy,
+because the database is in WAL mode and may be written to.
+
+```bash
+ssh station@station-01.local 'python3 - <<PY
+import sqlite3, pathlib
+home = pathlib.Path.home() / "packstation"
+src = sqlite3.connect(home / "station.db"); dst = sqlite3.connect(home / "station-backup.db")
+src.backup(dst); dst.close(); src.close()
+PY'
+mkdir -p backup-station-01
+scp station@station-01.local:packstation/station-backup.db station@station-01.local:packstation/config.json ./backup-station-01/
+```
+
+Treat the backup folder as secret: `config.json` holds the API secret and the database holds
+operator hashes. Do not put it in a repository. Once everything is synced the carton history is
+also in ERPNext. Restore: stop `packstation.service`, copy the files back, keep mode 600, start.
+
+## Troubleshooting
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| Screen says "Log in to start packing" | Login is on and nobody is logged in. | Log in. Packs are not counted until then. |
+| "No operators loaded - connect to ERP once" | The station never reached the ERP. | Check `erp_url`, the network and the API key, then Refresh. |
+| "No operators are set up for this station in ERPNext" | The ERP list for this station is empty. | Add operators to this station in ERPNext, with PINs. |
+| Top bar says N waiting to sync | Network or ERP down, or wrong address. | Nothing is lost. Fix the network or `erp_url`. It resumes by itself. |
+| "N need attention" | The ERP refused a carton (a 4xx other than the retry cases). | Look at the log for the reply text. Fix the cause in ERPNext. |
+| Refresh says "Could not reach the ERP" | Wrong address, Mac asleep, new IP, firewall. | Ping the address from the Pi. Try the `.local` name. |
+| Service will not start, "Invalid configuration" | A bad or missing config value, or a label row wider than `label_head_width_mm`. | Read the message in the log. Fix `config.json`. |
+| Service refuses to start with a different printer mode | Unprinted cartons exist from the other printer mode. | Print or skip those labels first, or start from a fresh database. |
+| Printer shows "searching - Not tested yet" | Normal after a restart with a Bluetooth address. | Print a label or press Test. |
+| Printer error "paper jam, out of paper" with paper loaded | Gap sensor lost the labels, or the gap setting does not match the roll. | Reseat the roll, check `label_row_gap_mm`, calibrate, Retry. |
+| Label comes out blank | Thermal-transfer stock in a direct thermal printer. | Use direct thermal stock. |
+| Label text is cut or off to one side | Row wider than the printable area, or wrong pitch or margin. | Preview, then adjust pitch, margin and head width. |
+| Scale shows unavailable | Scale off, out of range or not connected. | Switch on, check Devices. Bluetooth reconnects by itself. |
+| Weight flickers and packs do not count | Unsteady surface. | Steady the scale. The `scale_stable_band_g` setting exists, but change it only with reason. |
+| Screen is black or frozen | UI crashed or the desktop session is not running. | `systemctl --user status packstation-ui.service`. Weighing continues in the service. |
+| Cannot share the screen | wayvnc not running. | See the wayvnc section. |
+| ERPNext shows an old software version | The copy update does not refresh the package metadata. | Expected today. |

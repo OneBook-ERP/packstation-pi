@@ -56,6 +56,37 @@ uv venv && uv pip install -e ".[dev]"
 ruff check src deploy tests
 ```
 
+## Documentation
+
+| Page | For |
+|---|---|
+| [docs/context.md](docs/context.md) | Why this exists, the customer process, goals, key decisions, hardware, glossary, and the API contract with the ERPNext app. Start here. |
+| [docs/architecture.md](docs/architecture.md) | Processes, store, weighing rules, printing, devices, login, data flow of one carton, failure behaviour, `config.json` reference, security notes. |
+| [docs/operations.md](docs/operations.md) | Installing and updating a Pi, network address, enabling login, label sizes, pairing, screen sharing, screenshots, logs, backups, troubleshooting. |
+| [docs/branding.md](docs/branding.md) | Where the logo lives and how to change it. |
+| [docs/demo-runbook.md](docs/demo-runbook.md) | Detailed demo and hardware notes (older, long). |
+| [docs/open-points.md](docs/open-points.md) | Decisions and work still open. |
+| [docs/design/](docs/design/README.md) | Original design specs and plans, with a note on what is superseded. |
+
 ## Status
 
-Runs on a Raspberry Pi 4 (800x480 touch display) with the real OPAL004 Bluetooth scale and the Helett H30C Pro Bluetooth printer (TSPL, 35 x 25 mm labels three across: one carton prints a row of three identical labels, see `docs/img/label-35x25-3up.png`). The printer link and TSPL were checked on the Pi; a printed label is not verified yet: the loaded roll is not direct thermal and prints blank (see the runbook). Still to do: the RS-232 scale protocol parser. Dashboard and Dispatch tabs are not part of this project yet.
+As of 2026-12-11. Tests: 1229 pass (`pytest`). They use simulated devices and an offscreen screen,
+so they prove the logic, not the hardware.
+
+| Area | State |
+|---|---|
+| Weighing, counting, cartons, store, sync with retries | Built. Unit tested. Run on the demo Pi against the dev ERPNext. |
+| Scale: OPAL004 over Bluetooth | Verified on the Pi. |
+| Printer: Helett H30C Pro over Bluetooth, TSPL | Verified on the Pi, with 50x25 mm labels (one across). 35x25 mm three across was used earlier. |
+| Label size settings (`label_width_mm`, `label_height_mm`, `label_columns`, `label_row_gap_mm`) | Built. The 50x25 mm setting is the one in use. Print head width of the printer is still not verified (`label_head_width_mm`). |
+| Operator login (name tile plus PIN, badge scan, lockout, idle lock) | Built and unit tested. The first test on the real Pi is under way: PINs are set with the Set PIN button on a Pack Operator in ERPNext, and `login_required` is set in `config.json`. Badge scanning on hardware is not confirmed. |
+| Branding | The Onebook logo is on the login screen. Top bar, splash and label are not branded yet. See [docs/branding.md](docs/branding.md). |
+| Station telemetry to ERPNext (scale and printer state, waiting cartons, software version, last seen) | Built. Sent with each config pull. |
+| Screen sharing | wayvnc on the Pi (systemd user service, TLS, port 5900). Set up on the Pi only: it is not in this repository, and the password is not stored in any repository. |
+| Updating a Pi | By hand: copy `src/packstation` into the Pi's installed package and restart. See [docs/operations.md](docs/operations.md). Remote update and rollback is Phase 4, not built. |
+| RS-232 scale | A generic line parser exists. It is not checked against a real wired scale. |
+| Dashboard and Dispatch tabs | On hold. Not part of this project now. |
+| Shift runs, stock posting, reports, floor plan | In the ERPNext app [ob-packstation](https://github.com/OneBook-ERP/ob-packstation), not here. |
+
+A printer reached by Bluetooth address shows "searching - Not tested yet" after each service
+restart until the first successful print or Test. This is expected.
