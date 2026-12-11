@@ -10,6 +10,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -622,6 +623,9 @@ class StationService:
             target = self._reprint_target()
             if target is None:
                 raise ValueError("No closed carton to reprint")
+            # Checked again here: the label may have printed since the dispatch looked.
+            if target.printed_at is not None and self._login.required and supervisor_id is None:
+                raise LoginRefused(SUPERVISOR_NEEDED, supervisor_needed=True)
             operator_id = supervisor_id or self._operator_id()
         self._print_label(target, operator_id)
         with self._lock:
@@ -1518,7 +1522,9 @@ def _packs(count: int) -> str:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value)
 
 
 def _override_reason(reason: object) -> str:

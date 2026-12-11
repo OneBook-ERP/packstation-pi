@@ -275,3 +275,35 @@ def test_a_print_runner_that_cannot_start_frees_the_printer(tmp_path):
     assert state.label_job["phase"] == "failed"
     assert command(rig, "reprint")["ok"]  # not "Printer is busy"
     assert rig.store.last_closed_carton().printed_at is not None
+
+
+def test_a_label_that_prints_between_the_check_and_the_reprint_still_needs_a_supervisor(tmp_path):
+    rig = Rig(tmp_path, printer=FailingPrinter(), login=True)
+    log_in(rig)
+    rig.weigh_packs(10)
+    command(rig, "close_carton")
+    carton = rig.store.last_closed_carton()
+    assert carton.printed_at is None
+    rig.printer.is_broken = False
+    service = rig.service
+    checked = service._needs_supervisor
+
+    def check_then_the_print_thread_finishes(name):
+        answer = checked(name)
+        with service._lock:  # the automatic print completes right after the check
+            service._record_print_result(carton, None)
+        return answer
+
+    service._needs_supervisor = check_then_the_print_thread_finishes
+    sent = len(rig.printer.sent)
+    refused_for_a_supervisor(command(rig, "reprint"))
+    assert len(rig.printer.sent) == sent
+    assert rig.store.last_closed_carton().reprint_count == 0
+
+
+@pytest.mark.parametrize("weight", [float("nan"), float("inf"), float("-inf")])
+def test_override_with_a_weight_that_is_not_finite_is_refused(box_rig, weight):
+    heavy_box(box_rig)
+    reply = command(box_rig, "accept_box", reason=REASON, weight_g=weight, **MEERA)
+    assert reply == {"ok": False, "error": BOX_CHANGED}
+    assert box_rig.store.current_open_carton().status == "weighing"
