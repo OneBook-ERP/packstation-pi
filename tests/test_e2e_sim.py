@@ -302,7 +302,7 @@ def test_switching_items_between_two_cartons_syncs_each_with_its_own_snapshot(st
 
 
 def test_operators_cached_online_log_in_offline_and_the_erp_learns_who_packed(erp):
-    from operator_fixtures import ASHA_PIN, RAVI_PIN, erp_reply
+    from operator_fixtures import ASHA_PIN, MEERA_PIN, RAVI_PIN, erp_reply
 
     erp.operators = erp_reply()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="e2e") as directory:
@@ -321,7 +321,10 @@ def test_operators_cached_online_log_in_offline_and_the_erp_learns_who_packed(er
             assert station.command(cmd="logout") == {"ok": True, "cmd": "logout"}
             station.command(cmd="login", operator_id="OP-RAVI", pin=RAVI_PIN)
             assert station.weigh_pack().pack_count == 4
-            assert station.command(cmd="close_partial") == {"ok": True}
+            refused = station.command(cmd="close_partial")
+            assert (refused["ok"], refused["supervisor_needed"]) == (False, True)
+            assert station.command(cmd="close_partial", supervisor_id="OP-MEERA",
+                                   supervisor_pin=MEERA_PIN) == {"ok": True}
             erp.start()
             assert station.worker.push_pending() == 1
             [carton] = erp.cartons.values()

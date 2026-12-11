@@ -553,11 +553,15 @@ def test_a_logged_in_supervisor_changes_a_device_without_a_second_pin(tmp_path):
     assert [event[2] for event in rig.store.events() if event[1] == "device_change"] == ["OP-MEERA"]
 
 
-def test_reconnecting_the_same_device_needs_no_supervisor_and_is_not_a_change(tmp_path):
+def test_reconnecting_the_same_device_needs_a_supervisor_but_is_not_a_change(tmp_path):
     rig = login_station(tmp_path)
 
     reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyUSB0")
+    assert reply["ok"] is False
+    assert reply["supervisor_needed"] is True
 
+    reply = rig.command(cmd="set_device", device="scale", kind="serial", port="/dev/ttyUSB0",
+                        supervisor_id="OP-MEERA", supervisor_pin=MEERA_PIN)
     assert reply["ok"] is True
     assert [event for event in rig.store.events() if event[1] == "device_change"] == []
 

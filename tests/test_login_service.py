@@ -87,7 +87,7 @@ def test_logging_in_starts_counting_and_records_the_operator(rig):
     rig.weigh_packs(2)
     carton = rig.store.current_open_carton()
     assert (carton.operator_id, carton.operator_name) == ("OP-ASHA", "Asha Kumar")
-    assert command(rig, "close_partial")["ok"]
+    assert command(rig, "close_partial", supervisor_id="OP-MEERA", supervisor_pin=MEERA_PIN)["ok"]
     closed = rig.store.last_closed_carton()
     assert closed.closed_by_id == "OP-ASHA"
     payload = carton_payload(closed, rig.config)
@@ -194,7 +194,7 @@ def test_the_next_operator_takes_over_the_open_carton_and_the_handover_is_journa
     state = rig.weigh_pack()
     assert state.pack_count == 4
     assert state.carton_operator == {"id": "OP-ASHA", "name": "Asha Kumar"}
-    command(rig, "close_partial")
+    command(rig, "close_partial", supervisor_badge=MEERA_BADGE)
     closed = rig.store.last_closed_carton()
     assert (closed.operator_id, closed.closed_by_id) == ("OP-ASHA", "OP-RAVI")
     handovers = [event for event in rig.store.events() if event[1] == "handover"]
@@ -225,14 +225,19 @@ def test_an_operator_removed_by_a_config_pull_is_logged_out(rig):
     assert rig.service.tick().locked
 
 
-def test_reprints_record_who_asked(rig):
+def test_reprints_record_the_supervisor_who_confirmed(rig):
     log_in(rig)
     rig.weigh_packs(10)
     command(rig, "close_carton")
     command(rig, "logout")
     log_in(rig, "OP-RAVI", RAVI_PIN)
+    assert command(rig, "reprint")["supervisor_needed"] is True
+    assert command(rig, "reprint", supervisor_id="OP-MEERA", supervisor_pin=MEERA_PIN)["ok"]
+    assert rig.store.reprint_log(rig.store.last_closed_carton().id) == [("OP-MEERA",)]
+    command(rig, "logout")
+    log_in(rig, "OP-MEERA", MEERA_PIN)
     assert command(rig, "reprint")["ok"]
-    assert rig.store.reprint_log(rig.store.last_closed_carton().id) == [("OP-RAVI",)]
+    assert rig.store.reprint_log(rig.store.last_closed_carton().id)[-1] == ("OP-MEERA",)
 
 
 def switchable(rig):
@@ -240,29 +245,24 @@ def switchable(rig):
     rig.service.tick()
 
 
-def test_an_operator_needs_a_supervisor_to_switch_items(rig):
+def test_an_operator_switches_items_between_cartons_without_a_supervisor(rig):
     switchable(rig)
     log_in(rig)
     reply = command(rig, "select_item", item="ITEM-2")
-    assert reply["ok"] is False
-    assert reply["error"] == "A supervisor must confirm this"
-    assert reply["supervisor_needed"] is True
-    wrong = command(rig, "select_item", item="ITEM-2", supervisor_id="OP-RAVI", supervisor_pin=RAVI_PIN)
-    assert wrong["error"] == "Ravi Shankar is not a supervisor"
-    reply = command(rig, "select_item", item="ITEM-2", supervisor_id="OP-MEERA",
-                    supervisor_pin=MEERA_PIN)
     assert reply["ok"], reply
     assert rig.service.tick().active_item == "ITEM-2"
-    assert rig.store.item_switch_log()[-1][3] == "OP-MEERA"
+    assert rig.store.item_switch_log()[-1][3] == "OP-ASHA"
     assert rig.service.tick().operator["id"] == "OP-ASHA"
     event = [e for e in rig.store.events() if e[1] == "item_switch"][-1]
-    assert (event[2], event[4]) == ("OP-MEERA", "ITEM-1 -> ITEM-2 (for OP-ASHA)")
+    assert (event[2], event[4]) == ("OP-ASHA", "ITEM-1 -> ITEM-2")
+    rig.weigh_pack()
+    assert command(rig, "select_item", item="ITEM-1")["error"] == "Finish the open carton first"
 
 
 def test_a_supervisor_badge_confirms_too(rig):
-    switchable(rig)
     log_in(rig)
-    reply = command(rig, "select_item", item="ITEM-2", supervisor_badge=MEERA_BADGE)
+    rig.weigh_packs(2)
+    reply = command(rig, "close_partial", supervisor_badge=MEERA_BADGE)
     assert reply["ok"], reply
 
 
@@ -274,10 +274,10 @@ def test_a_logged_in_supervisor_switches_without_a_second_pin(rig):
 
 
 def test_a_wrong_supervisor_pin_counts_towards_the_supervisor_lockout(rig):
-    switchable(rig)
     log_in(rig)
+    rig.weigh_pack()
     for _ in range(5):
-        command(rig, "select_item", item="ITEM-2", supervisor_id="OP-MEERA", supervisor_pin="0000")
+        command(rig, "void", supervisor_id="OP-MEERA", supervisor_pin="0000")
     assert rig.service.tick().lockouts == {"OP-MEERA": 60}
 
 
@@ -403,11 +403,13 @@ def test_a_void_is_journalled_with_the_operator_the_carton_and_the_reason(tmp_pa
     rig.weigh_packs(3)
     code = rig.store.current_open_carton().code
 
-    assert command(rig, "void", reason="Wrong item packed")["ok"]
+    assert command(rig, "void", reason="Wrong item packed")["supervisor_needed"] is True
+    assert command(rig, "void", reason="Wrong item packed", supervisor_id="OP-MEERA",
+                   supervisor_pin=MEERA_PIN)["ok"]
 
     events = [event for event in rig.store.events() if event[1] == "void"]
-    assert [(event[2], event[3]) for event in events] == [("OP-ASHA", code)]
-    assert "3 packs" in events[0][4] and "Wrong item packed" in events[0][4]
+    assert [(event[2], event[3]) for event in events] == [("OP-MEERA", code)]
+    assert events[0][4] == "3 packs: Wrong item packed (for OP-ASHA)"
 
 
 def test_a_void_without_login_or_reason_is_still_journalled(tmp_path):

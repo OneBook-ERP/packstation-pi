@@ -44,7 +44,13 @@ from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.scale.simulated import SimulatedScale
-from packstation.store import CartonRecord, CartonStore, complete_item_config, config_value
+from packstation.store import (
+    BoxOverride,
+    CartonRecord,
+    CartonStore,
+    complete_item_config,
+    config_value,
+)
 from packstation.weighing import (
     EMPTY_BELOW_G,
     BoxWeigher,
@@ -66,8 +72,21 @@ DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devic
 LOGIN_COMMANDS = frozenset({"login", "login_badge", "logout"})
 # What works on the login screen: logging in, looking at the devices, and pulling the operators.
 COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
-    {"activity", "devices", "scan_devices", "refresh_config", "sim_weight"}
-) | PAIRING_COMMANDS
+    {"activity", "devices", "refresh_config", "sim_weight"}
+)
+# Checked in the service (spec 4.4): a logged-in supervisor, or a supervisor's PIN or badge sent
+# with the command. A reprint of a printed label is checked too (see _needs_supervisor).
+SUPERVISOR_COMMANDS = frozenset({"close_partial", "void", "accept_box", "skip_label",
+                                 "scan_devices", "test_device", "set_device", "pairing_pin",
+                                 "pairing_cancel"})
+OVERRIDE_REASONS = ("Different carton or cover used", "Box damaged or wet",
+                    "Packs re-checked by hand", "Other - supervisor will explain")
+BOX_NOT_WAITING = "No box is waiting to be weighed"
+BOX_NOT_STEADY = "The box is not steady on the scale - wait, then try again"
+BOX_CHANGED = "The weight changed - check the box and confirm again"
+OVERRIDE_NEEDS_REASON = "A reason is required to accept the box"
+OVERRIDE_REASON_TOO_LONG = "The reason is too long (at most 200 characters)"
+LOGIN_OFF_NOTICE = "Login is off: supervisor actions need no confirmation"
 LOG_IN_FIRST = "Log in first"
 LOGIN_MESSAGE = "Log in to start packing - packs are not counted"
 LOGIN_BOX_MESSAGE = "Log in to weigh the box - the carton is kept"
@@ -283,6 +302,7 @@ class StationService:
         self._counter_key: tuple | None = None
         self._box: BoxWeigher | None = None
         self._box_key: tuple | None = None
+        self._box_steady: tuple[tuple | None, int | None] = (None, None)  # (box key, steady_g)
         self._last_weight: int | None = None
         self._last_is_stable = True
         self._reset_weight: tuple[int | None] | None = None
@@ -313,6 +333,8 @@ class StationService:
             self._label_job = self._new_job(
                 self._pending, "print", LABEL_FAILED, f"Label not printed for {self._pending.code}"
             )
+        if not config.login_required:
+            LOGGER.warning(LOGIN_OFF_NOTICE)
 
     def _unprinted_error(self) -> str | None:
         if self._pending is None or self._is_printing:
@@ -380,6 +402,7 @@ class StationService:
     def _weigh_box(self, item_config: dict | None) -> StationState:
         """Judge the closed box; an accepted box closes the carton and its label prints."""
         verdict = self._box_weigher(self._open).feed(self._last_weight, self._last_is_stable)
+        self._box_steady = (self._box_key, verdict.steady_g)
         if verdict.state == State.BOX_ACCEPTED and verdict.accepted_weight_g is not None:
             self._close_weighed(verdict.accepted_weight_g)
         return self._state(verdict, item_config, self._scale_lost_message(verdict))
@@ -398,14 +421,67 @@ class StationService:
         return self._box
 
     def _close_weighed(self, gross_weight_g: int) -> None:
-        """Store the accepted box in one write, then hand the label to the print runner."""
+        """Store the accepted box in one write, then hand the label to the print runner.
+
+        A runner that cannot even start (no thread) frees the printer at once: the carton stays
+        closed with its label unprinted, so Print label works instead of "Printer is busy"."""
         self._login.touch()
         closed = self._store.close_weighed_carton(
             self._open.id, gross_weight_g, self._operator_id()
         )
         self._after_close(closed)
         data = self._begin_print(closed, "close")
-        self._print_runner(lambda: self._complete_print(closed, data))
+        try:
+            self._print_runner(lambda: self._complete_print(closed, data))
+        except Exception:
+            LOGGER.exception("The label print for %s could not be started", closed.code)
+            if data is not None:
+                self._label_job = {**self._label_job, "phase": LABEL_FAILED,
+                                   "error": LABEL_NOT_SENT}
+                self._printer_error = LABEL_NOT_SENT
+                self._end_print()
+
+    def accept_box(
+        self, reason: str | None, weight_g: object, supervisor_id: str | None
+    ) -> CartonRecord:
+        """Supervisor override: close the waiting carton at the service's own steady reading.
+
+        weight_g is the reading the supervisor confirmed; it must still match the steady reading
+        (within the steady band). The override is journalled and the label prints as on a close.
+        """
+        with self._lock:
+            if not self._is_weighing():
+                raise ValueError(BOX_NOT_WAITING)
+            reason = _override_reason(reason)
+            steady_g = self._current_steady_g()
+            if steady_g is None:
+                raise ValueError(BOX_NOT_STEADY)
+            if not _is_number(weight_g) or abs(steady_g - weight_g) > self._box.stable_band_g:
+                raise ValueError(BOX_CHANGED)
+            carton = self._open
+            self._login.touch()
+            closed = self._store.close_weighed_carton(
+                carton.id, steady_g, self._operator_id(), BoxOverride(reason, supervisor_id)
+            )
+            self._store.add_event(
+                "box_override", supervisor_id, carton.code,
+                f"reading {steady_g} g, expected {round(carton.expected_gross_g)} g"
+                f" (+-{round(carton.box_tolerance_g)} g): {reason}",
+            )
+            LOGGER.warning("Box of %s accepted at %s g by supervisor %s: %s", carton.code,
+                           steady_g, supervisor_id or "(login off)", reason)
+            self._after_close(closed)
+            data = self._begin_print(closed, "close")
+        self._complete_print(closed, data)
+        with self._lock:
+            return self._last_closed
+
+    def _current_steady_g(self) -> int | None:
+        """The steady out-of-window reading of the box weigher running now, if any."""
+        key, steady_g = self._box_steady
+        if key is None or key != self._box_key:
+            return None
+        return steady_g
 
     def _after_close(self, closed: CartonRecord) -> None:
         # The fallback notice stays through the first carton of the new item.
@@ -505,11 +581,25 @@ class StationService:
         with self._lock:
             return self._last_closed
 
-    def close_partial(self) -> CartonRecord:
-        """Explicitly close the carton early; the label shows the real pack count."""
-        return self.close_carton(partial=True)
+    def close_partial(self, supervisor_id: str | None = None) -> CartonRecord:
+        """Explicitly close the carton early; the label shows the real pack count.
 
-    def void_carton(self, reason: str | None = None) -> None:
+        Journalled with the supervisor who confirmed it (None when login is off)."""
+        with self._lock:
+            carton = self._require_open()
+            detail = self._for_operator(_packs(len(carton.packs)), supervisor_id)
+        closed = self.close_carton(partial=True)
+        self._store.add_event("close_partial", supervisor_id, carton.code, detail)
+        return closed
+
+    def _for_operator(self, detail: str, supervisor_id: str | None) -> str:
+        """Name the operator a supervisor acted for, when that is someone else."""
+        current = self._operator_id()
+        if current not in (None, supervisor_id):
+            return f"{detail} (for {current})"
+        return detail
+
+    def void_carton(self, reason: str | None = None, supervisor_id: str | None = None) -> None:
         """Cancel the open carton so it is never synced; journalled with who, how many packs
         and why (packs weighed but discarded is what a dispute asks about)."""
         reason = (reason.strip()[:SKIP_REASON_LIMIT] if isinstance(reason, str) else "") or VOID_REASON
@@ -517,26 +607,31 @@ class StationService:
             carton = self._require_open()
             self._store.void_carton(carton.id)
             count = len(carton.packs)
+            by = supervisor_id or self._operator_id()
             self._store.add_event(
-                "void", self._operator_id(), carton.code,
-                f"{count} {'pack' if count == 1 else 'packs'}: {reason}",
+                "void", by, carton.code, self._for_operator(f"{_packs(count)}: {reason}", by)
             )
             LOGGER.warning("Carton %s voided (%s packs) by %s: %s", carton.code, count,
-                           self._operator_id() or "(login off)", reason)
+                           by or "(login off)", reason)
             self._finish_open_carton()
 
-    def reprint_last(self) -> None:
-        """Print the last closed carton again with the same code and log the reprint."""
+    def reprint_last(self, supervisor_id: str | None = None) -> None:
+        """Print the last closed carton again with the same code and log the reprint (with the
+        supervisor who confirmed it, else the operator logged in)."""
         with self._lock:
-            self._last_closed = self._last_closed or self._store.last_closed_carton()
-            target = self._pending or self._last_closed
+            target = self._reprint_target()
             if target is None:
                 raise ValueError("No closed carton to reprint")
-            operator_id = self._operator_id()
+            operator_id = supervisor_id or self._operator_id()
         self._print_label(target, operator_id)
         with self._lock:
             if self._printer_error is not None:
                 raise PrinterError(self._printer_error)
+
+    def _reprint_target(self) -> CartonRecord | None:
+        """The oldest unprinted label, else the last closed carton."""
+        self._last_closed = self._last_closed or self._store.last_closed_carton()
+        return self._pending or self._last_closed
 
     def skip_label(self, reason: str | None, skipped_by: str | None = None) -> None:
         """Supervisor action: count the oldest unprinted carton as labelled by hand.
@@ -566,7 +661,7 @@ class StationService:
     def select_item(self, item: str | None, switched_by: str | None = None) -> None:
         """Make another listed item active; only between cartons, never with a label waiting.
 
-        switched_by is the supervisor who confirmed the switch (None when login is off)."""
+        switched_by is who switched: the operator logged in (None when login is off)."""
         with self._lock:
             if self._open is not None:
                 raise ValueError(SWITCH_REFUSED_MESSAGE)
@@ -701,25 +796,35 @@ class StationService:
         self._login.touch()
         if name in LOGIN_COMMANDS or name == "activity":
             return self._dispatch_login(name, request)
+        supervisor_id = None
+        if self._needs_supervisor(name):
+            supervisor_id = self._authorize_supervisor(request)
         commands = {
             "close_carton": self.close_carton,
-            "close_partial": self.close_partial,
             "dismiss_notice": self.dismiss_notice,
-            "reprint": self.reprint_last,
             "retry_failed": self.retry_failed,
             "refresh_config": self.refresh_config,
         }
         if name in commands:
             result = commands[name]()
             return result if isinstance(result, dict) else None
+        if name == "close_partial":
+            self.close_partial(supervisor_id)
+            return None
+        if name == "reprint":
+            self.reprint_last(supervisor_id)
+            return None
         if name == "void":
-            self.void_carton(request.get("reason"))
+            self.void_carton(request.get("reason"), supervisor_id)
+            return None
+        if name == "accept_box":
+            self.accept_box(request.get("reason"), request.get("weight_g"), supervisor_id)
             return None
         if name == "skip_label":
-            self.skip_label(request.get("reason"), self._authorize_supervisor(request))
+            self.skip_label(request.get("reason"), supervisor_id)
             return None
         if name == "select_item":
-            self.select_item(request.get("item"), self._authorize_supervisor(request))
+            self.select_item(request.get("item"), self._operator_id())
             return None
         if name == "devices":
             return self.device_overview()
@@ -739,6 +844,17 @@ class StationService:
             self._scale.set_weight(int(request["grams"]))
             return None
         raise ValueError(f"Unknown command: {name}")
+
+    def _needs_supervisor(self, name: str | None) -> bool:
+        """Supervisor-only commands, and a reprint of a label that already printed. set_device
+        asks for itself, after refusing a choice the station never takes."""
+        if name == "set_device":
+            return False
+        if name == "reprint":
+            with self._lock:
+                target = self._reprint_target()
+            return target is not None and target.printed_at is not None
+        return name in SUPERVISOR_COMMANDS
 
     # --- operator login ------------------------------------------------------------------------
 
@@ -915,17 +1031,15 @@ class StationService:
         LOGGER.info("Test label printed on %s", describe(self._devices.printer))
 
     def _set_device_command(self, request: dict) -> dict:
-        """set_device from the interface: a real change needs a supervisor when login is on.
-
-        Reconnecting the same device is not a change. A choice the station refuses anyway (a
-        simulated device on a production station) is refused before a supervisor is asked.
+        """set_device from the interface: needs a supervisor when login is on, also to reconnect
+        the same device (which is not journalled as a change). A choice the station refuses
+        anyway (a simulated device on a production station) is refused before a supervisor is
+        asked.
         """
         device, kind, port = request.get("device"), request.get("kind"), request.get("port")
         choice = validate_choice(device, kind, port)
         self._require_allowed_kind(device, choice)
-        changed_by = self._operator_id()
-        if choice != self._device_choice(device):
-            changed_by = self._authorize_supervisor(request) or changed_by
+        changed_by = self._authorize_supervisor(request)
         return self.set_device(device, kind, port, changed_by=changed_by)
 
     def _device_choice(self, device: str) -> DeviceChoice:
@@ -1397,6 +1511,24 @@ def default_device_setup(scale: Scale, printer: PrinterTransport) -> DeviceSetup
         else DeviceChoice("usb", printer_port)
     )
     return DeviceSetup(scale=scale_choice, printer=printer_choice, list_ports=list_ports)
+
+
+def _packs(count: int) -> str:
+    return f"{count} {'pack' if count == 1 else 'packs'}"
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _override_reason(reason: object) -> str:
+    """The stripped reason of a box override, 1 to 200 characters."""
+    text = reason.strip() if isinstance(reason, str) else ""
+    if not text:
+        raise ValueError(OVERRIDE_NEEDS_REASON)
+    if len(text) > SKIP_REASON_LIMIT:
+        raise ValueError(OVERRIDE_REASON_TOO_LONG)
+    return text
 
 
 def _local_time(closed_at: str | None) -> str | None:
