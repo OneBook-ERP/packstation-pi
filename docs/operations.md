@@ -165,14 +165,20 @@ From a terminal: `bluetoothctl devices`, `bluetoothctl info <address>`.
 The Pi shares its screen with wayvnc as a systemd user service for the user `station`, with TLS,
 on port 5900. The password is not in any repository. Keep it in the team's password manager.
 
-What this repository knows: the service is not part of `deploy/`. Its unit file and wayvnc
-config live on the Pi only. The exact files are not verified here, so look at them on the Pi:
+wayvnc 0.10 (Raspberry Pi OS Trixie package `wayvnc`, with `grim` for screenshots) is installed on
+the Pi. The service is not part of `deploy/`: it is set up by hand, once per Pi. As set up on
+station-01:
 
-```bash
-systemctl --user status wayvnc.service
-systemctl --user cat wayvnc.service
-ls ~/.config/wayvnc
-```
+- `~/.config/wayvnc/config`, file mode 600: `address=0.0.0.0`, `port=5900`, `enable_auth=true`,
+  `username=station`, a generated 14-character `password`, and `private_key_file` and
+  `certificate_file` pointing at a self-signed certificate (`key.pem`, `cert.pem` in the same
+  folder, 10 years, made with `openssl req -x509 -newkey rsa:3072 -nodes`).
+- `~/.config/systemd/user/wayvnc.service`: runs `/usr/bin/wayvnc` with `WAYLAND_DISPLAY=wayland-0`
+  and `XDG_RUNTIME_DIR=/run/user/1000`, `Restart=on-failure`, enabled so it starts after a reboot.
+
+It listens on every address of the Pi, so it is only as private as the network the Pi is on.
+Check it with `systemctl --user status wayvnc.service`. Use a VNC client that supports the
+encryption (TigerVNC or RealVNC Viewer); the macOS built-in Screen Sharing may not.
 
 Connect from the Mac with a VNC client to `station-01.local:5900` (accept the certificate on
 first use, then enter the password). Anyone on the same network who knows the password can see
