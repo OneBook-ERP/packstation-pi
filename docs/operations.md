@@ -117,6 +117,65 @@ To run without login (demos), set `"login_required": false`.
 Status: the login code is built and unit tested. The first test on the real Pi is under way, so
 treat badge scanning, lockout and idle lock on hardware as not fully verified yet.
 
+## Box weigh
+
+After the last pack (or a supervisor's early close) the station asks for the closed box, weighs it
+and prints the label by itself. Box weigh is on for an item exactly when its Box Tolerance in
+ERPNext is above 0; an item left at 0 keeps the older flow with the **Close carton and print label**
+button. The settings are made in ERPNext (see the ob-packstation operations guide, "Setting up an
+item for box weigh"), never on the station.
+
+### Upgrade order
+
+1. Upgrade the ERPNext app and run `migrate` first. A station upgraded before its app sends box
+   data the old app drops (the box weight then stays only on the Pi, and the station logs once
+   `The ERP did not store the box weight (older ob_packstation app)`), and, with an old app, the
+   station reads no box settings, so box weigh stays off and packs are held 10 s until the app is
+   upgraded.
+2. Back up `station.db` (see Backups).
+3. Copy the station package and restart (see Updating a Pi today). The new columns are added to the
+   database at start. A carton that was open before the upgrade finishes with the Close button
+   (it has no box tolerance) and holds each pack for 10 s. Cartons closed before the upgrade
+   reprint with the net weight, exactly as before, and sync with `box_weighed` false.
+4. Set up the items in ERPNext, then press Refresh on the station. The values apply from the next
+   carton.
+
+### Measuring the packing weight
+
+The packing weight is the weight of the empty carton plus its cover, per item.
+
+1. Log in at the station as a supervisor and open Devices, **Test** on the scale. Its reading is
+   in grams.
+2. Put an empty carton with its cover on the scale, hold steady, note the reading. Repeat with
+   a few cartons and use the typical value.
+3. Enter it as Packing Weight (g) on the item's Pack Item Standard row in ERPNext, with a Box
+   Tolerance (see the app guide), then press Refresh on the station.
+
+Real packing weights, the heaviest box and the scale's capacity are not measured in these docs
+(unverified; part of the hardware test on `station-01`).
+
+### What the operator sees
+
+| Screen text | Meaning |
+|---|---|
+| `Carton complete - clear the scale, close the box, then put the box on the scale` | The last pack is still on the platform, or the station restarted. Lift it, close the box. |
+| `Put the closed box on the scale` | Platform empty, waiting for the box. |
+| `Box OK - hold steady 3 s` | The box is in range. Keep it still until the count ends; the label prints by itself. |
+| `Box too light by N g - check the box and weigh again` / `too heavy` | Check the box (a missing or extra pack, wrong carton or cover) and lift it off and put it on again as often as needed. |
+| second line `Still wrong after checking? A supervisor can accept the box`, button **Accept box (supervisor)** | The wrong reading is steady. Only a supervisor can accept it. |
+| `Scale not connected - box weigh waits for the scale - carton kept with N packs` | Nothing is accepted without a reading. |
+
+A supervisor override: tap **Accept box (supervisor)**, pick one of four reasons (`Different carton
+or cover used`, `Box damaged or wet`, `Packs re-checked by hand`, `Other - supervisor will
+explain`), confirm `Accept this box at N kg?`, then the supervisor's PIN or badge (not needed if a
+supervisor is logged in). The label prints the box reading. The carton in ERPNext shows Box
+Override, the reason and the supervisor; the journal (`operator_events`) has a `box_override` line
+with the reading, expected weight, tolerance and reason. A power cut during the box step keeps the
+carton and its packs; after the restart the box is lifted and put on again.
+
+A carton stuck in `weighing` (the box is gone, the scale cannot be fixed) is voided by a
+supervisor with **Void carton (supervisor)**; it was never sent to the ERP.
+
 ## Label sizes
 
 Label settings are in `config.json` (full list in [architecture.md](architecture.md#configjson-reference)).
@@ -256,7 +315,11 @@ also in ERPNext. Restore: stop `packstation.service`, copy the files back, keep 
 | Label comes out blank | Thermal-transfer stock in a direct thermal printer. | Use direct thermal stock. |
 | Label text is cut or off to one side | Row wider than the printable area, or wrong pitch or margin. | Preview, then adjust pitch, margin and head width. |
 | Scale shows unavailable | Scale off, out of range or not connected. | Switch on, check Devices. Bluetooth reconnects by itself. |
-| Weight flickers and packs do not count | Unsteady surface. | Steady the scale. The `scale_stable_band_g` setting exists, but change it only with reason. |
+| Weight flickers and packs do not count | Unsteady surface, or the pack was lifted before the hold ended (10 s by default). | Steady the scale and keep the pack on until the count ends. The `scale_stable_band_g` setting exists, but change it only with reason. |
+| Box keeps saying too light or too heavy | Packing weight or box tolerance in ERPNext does not match the real carton and cover, or a pack is missing or extra. | Check the box. Re-measure the packing weight (see Box weigh). |
+| Label does not print after the box was weighed | The carton closed but the printer failed. | Packing is blocked; tap **Print label** (an operator may). Printed labels can be reprinted only by a supervisor. |
+| No Devices entry, **Connect device** or **Printer setup** missing | Operators cannot reach the devices. | A supervisor logs in at the station. |
+| The screen shows only a carton and cannot pack | A carton waits in `weighing` for its box. | Weigh the box, or a supervisor voids the carton. |
 | Screen is black or frozen | UI crashed or the desktop session is not running. | `systemctl --user status packstation-ui.service`. Weighing continues in the service. |
 | Cannot share the screen | wayvnc not running. | See the wayvnc section. |
 | ERPNext shows an old software version | The copy update does not refresh the package metadata. | Expected today. |
