@@ -97,9 +97,10 @@ def test_cannot_add_pack_to_closed_carton(store):
 def test_voided_carton_is_not_synced(store):
     carton = open_carton(store)
     fill(store, carton, 4)
-    store.close_carton(carton.id, is_partial=False)
     store.void_carton(carton.id)
     assert store.unsynced_cartons() == []
+    with pytest.raises(ValueError):
+        store.close_carton(carton.id, is_partial=False)
 
 
 def test_void_open_carton_frees_the_slot(store):

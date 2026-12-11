@@ -12,6 +12,7 @@ from pathlib import Path
 
 from packstation.codes import generate_carton_code
 from packstation.operators import BadgeHashing, CachedOperator
+from packstation.weighing import DEFAULT_BOX_HOLD_S, DEFAULT_PACK_HOLD_S
 
 SYNC_EXCERPT_LIMIT = 200
 CONFIG_PULLED_AT = "config_pulled_at"
@@ -33,8 +34,8 @@ ITEM_CONFIG_DEFAULTS = {
     "items_per_pack": 1,
     "packing_weight_g": 0,
     "box_tolerance_g": 0,
-    "pack_hold_s": 10,
-    "box_hold_s": 3,
+    "pack_hold_s": DEFAULT_PACK_HOLD_S,
+    "box_hold_s": DEFAULT_BOX_HOLD_S,
 }
 
 SCHEMA = """
@@ -118,6 +119,18 @@ ADDED_COLUMNS = {
         # The label outcome the ERP acknowledged (Printed / Skipped), or "rejected <status>";
         # NULL while the ERP has not heard it.
         ("label_synced", "TEXT"),
+        # Box weigh (snapshots at open; NULL on legacy rows reads as off / the default holds).
+        ("packing_weight_g", "REAL"),
+        ("box_tolerance_g", "REAL"),
+        ("pack_hold_s", "INTEGER"),
+        ("box_hold_s", "INTEGER"),
+        ("expected_gross_g", "REAL"),
+        ("weigh_started_at", "TEXT"),
+        ("gross_weight_g", "REAL"),
+        ("box_weighed_at", "TEXT"),
+        ("box_override", "INTEGER NOT NULL DEFAULT 0"),
+        ("override_reason", "TEXT"),
+        ("override_supervisor", "TEXT"),
     ),
     "reprints": (("operator_id", "TEXT"),),
     "item_switches": (("operator_id", "TEXT"),),
@@ -127,6 +140,8 @@ METADATA_UPSERT = (
     "INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
 )
 UNSYNCED_FILTER = "status = 'closed' AND synced = 0 AND sync_failed_status IS NULL"
+# The carton being built: packs going in ('open') or the closed box on the scale ('weighing').
+CURRENT_STATUSES = ("open", "weighing")
 
 
 @dataclass(frozen=True)
@@ -140,6 +155,14 @@ class FailedCarton:
     code: str
     http_status: int
     body_excerpt: str
+
+
+@dataclass(frozen=True)
+class BoxOverride:
+    """A supervisor accepting a box whose weight is outside its tolerance."""
+
+    reason: str
+    supervisor_id: str | None
 
 
 @dataclass(frozen=True)
@@ -164,11 +187,41 @@ class CartonRecord:
     operator_name: str | None = None
     closed_by_id: str | None = None
     label_skipped_by: str | None = None
+    packing_weight_g: float = 0
+    box_tolerance_g: float = 0
+    pack_hold_s: int = DEFAULT_PACK_HOLD_S
+    box_hold_s: int = DEFAULT_BOX_HOLD_S
+    expected_gross_g: float | None = None
+    weigh_started_at: str | None = None
+    gross_weight_g: float | None = None
+    box_weighed_at: str | None = None
+    box_override: bool = False
+    override_reason: str | None = None
+    override_supervisor: str | None = None
 
     @property
     def qty(self) -> int:
         """Pieces in the carton: packs times the items per pack snapshotted at open."""
         return len(self.packs) * self.items_per_pack
+
+    @property
+    def net_weight_g(self) -> int:
+        """The sum of the rounded pack weights (the ERP's total_weight_grams)."""
+        return sum(round(pack.weight_g) for pack in self.packs)
+
+    @property
+    def weighs_box(self) -> bool:
+        """The item snapshotted at open has its closed box weighed."""
+        return self.box_tolerance_g > 0
+
+    @property
+    def is_box_weighed(self) -> bool:
+        return self.gross_weight_g is not None
+
+    @property
+    def label_weight_g(self) -> int:
+        """What the label prints: the box reading when weighed, else the net."""
+        return round(self.gross_weight_g) if self.is_box_weighed else self.net_weight_g
 
 
 def config_value(item_config: dict, name: str):
@@ -223,27 +276,38 @@ class CartonStore:
         items_per_pack: int = 1,
         operator_id: str | None = None,
         operator_name: str | None = None,
+        packing_weight_g: float = 0,
+        box_tolerance_g: float = 0,
+        pack_hold_s: int = DEFAULT_PACK_HOLD_S,
+        box_hold_s: int = DEFAULT_BOX_HOLD_S,
     ) -> CartonRecord:
-        """Start a new carton with a fresh code; only one may be open.
+        """Start a new carton with a fresh code; only one may be open or weighing.
 
-        The item and its settings, items per pack included, are snapshotted on the carton, and
-        so is the operator logged in (who packs it).
+        The item and its settings, items per pack and the box weigh settings included, are
+        snapshotted on the carton (a later config change applies from the next carton), and so
+        is the operator logged in (who packs it).
         """
         with self._lock, self._connection:
             if self.current_open_carton() is not None:
                 raise ValueError("A carton is already open")
             cursor = self._connection.execute(
                 "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton,"
-                " opened_at, item_name, items_per_pack, operator_id, operator_name)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " opened_at, item_name, items_per_pack, operator_id, operator_name,"
+                " packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (generate_carton_code(self._station_code), item, target_g, tolerance_g,
                  packs_per_carton, self._timestamp(), item_name, items_per_pack, operator_id,
-                 operator_name),
+                 operator_name, packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s),
             )
             return self._load(cursor.lastrowid)
 
     def add_pack(self, carton_id: int, weight_g: float, at: datetime | None = None) -> None:
-        """Record an accepted pack on an open carton."""
+        """Record an accepted pack on an open carton.
+
+        The pack that fills a carton that weighs its box also starts the box weigh, in the
+        same transaction: after a power cut the carton is either open without the pack or
+        weighing with it.
+        """
         with self._lock, self._connection:
             carton = self._load(carton_id)
             if carton.status != "open":
@@ -254,12 +318,48 @@ class CartonStore:
                 "INSERT INTO packs (carton_id, weight_g, weighed_at) VALUES (?, ?, ?)",
                 (carton_id, weight_g, self._timestamp(at)),
             )
+            if carton.weighs_box and len(carton.packs) + 1 == carton.packs_per_carton:
+                self._begin_weighing(self._load(carton_id), is_partial=False, at=at)
+
+    def start_box_weigh(self, carton_id: int, is_partial: bool) -> CartonRecord:
+        """Close an open carton early (or a full one) into the box weigh step."""
+        with self._lock, self._connection:
+            carton = self._load(carton_id)
+            self._check_can_close(carton, is_partial)
+            if not carton.weighs_box:
+                raise ValueError("Carton does not weigh its box")
+            self._begin_weighing(carton, is_partial)
+            return self._load(carton_id)
+
+    def close_weighed_carton(
+        self,
+        carton_id: int,
+        gross_weight_g: float,
+        closed_by_id: str | None,
+        override: BoxOverride | None = None,
+    ) -> CartonRecord:
+        """Accept the box: status, gross, acceptance time, closer and any override in one write."""
+        if override is not None and not override.reason.strip():
+            raise ValueError("A box override needs a reason")
+        with self._lock, self._connection:
+            if self._load(carton_id).status != "weighing":
+                raise ValueError("Carton is not weighing")
+            now = self._timestamp()
+            self._connection.execute(
+                "UPDATE cartons SET status = 'closed', closed_at = ?, closed_by_id = ?,"
+                " gross_weight_g = ?, box_weighed_at = ?, box_override = ?,"
+                " override_reason = ?, override_supervisor = ? WHERE id = ?",
+                (now, closed_by_id, gross_weight_g, now, int(override is not None),
+                 override.reason.strip() if override else None,
+                 override.supervisor_id if override else None, carton_id),
+            )
+            return self._load(carton_id)
 
     def current_open_carton(self) -> CartonRecord | None:
-        """Return the half-built carton to resume, if any."""
+        """Return the carton being built to resume (open or weighing its box), if any."""
         with self._lock:
             row = self._connection.execute(
-                "SELECT id FROM cartons WHERE status = 'open'"
+                "SELECT id FROM cartons WHERE status IN (?, ?)", CURRENT_STATUSES
             ).fetchone()
             return self._load(row["id"]) if row else None
 
@@ -283,10 +383,13 @@ class CartonStore:
     def close_carton(
         self, carton_id: int, is_partial: bool, closed_by_id: str | None = None
     ) -> CartonRecord:
-        """Close a carton; fewer packs than planned requires is_partial."""
+        """Close a carton; fewer packs than planned requires is_partial. A carton that weighs
+        its box closes only through start_box_weigh and close_weighed_carton."""
         with self._lock, self._connection:
             carton = self._load(carton_id)
             self._check_can_close(carton, is_partial)
+            if carton.weighs_box:
+                raise ValueError("Carton weighs its box; start the box weigh")
             self._connection.execute(
                 "UPDATE cartons SET status = 'closed', is_partial = ?, closed_at = ?,"
                 " closed_by_id = ? WHERE id = ?",
@@ -295,8 +398,10 @@ class CartonStore:
             return self._load(carton_id)
 
     def void_carton(self, carton_id: int) -> None:
-        """Cancel a carton so it is never synced."""
+        """Cancel the carton being built (open or weighing) so it is never synced."""
         with self._lock, self._connection:
+            if self._load(carton_id).status not in CURRENT_STATUSES:
+                raise ValueError("Only an open or weighing carton can be voided")
             self._connection.execute(
                 "UPDATE cartons SET status = 'voided' WHERE id = ?", (carton_id,)
             )
@@ -648,6 +753,17 @@ class CartonStore:
         if not is_partial and len(carton.packs) < carton.packs_per_carton:
             raise ValueError("Carton is not full; close it as partial")
 
+    def _begin_weighing(
+        self, carton: CartonRecord, is_partial: bool, at: datetime | None = None
+    ) -> None:
+        """Move a carton to 'weighing' with its expected gross (inside the caller's write)."""
+        self._connection.execute(
+            "UPDATE cartons SET status = 'weighing', is_partial = ?, expected_gross_g = ?,"
+            " weigh_started_at = ? WHERE id = ?",
+            (int(is_partial), carton.net_weight_g + carton.packing_weight_g,
+             self._timestamp(at), carton.id),
+        )
+
     def _timestamp(self, at: datetime | None = None) -> str:
         return (at or self._clock()).astimezone(UTC).isoformat()
 
@@ -680,7 +796,25 @@ class CartonStore:
             operator_name=row["operator_name"],
             closed_by_id=row["closed_by_id"],
             label_skipped_by=row["label_skipped_by"],
+            **_box_fields(row),
         )
+
+
+def _box_fields(row: sqlite3.Row) -> dict:
+    """The box weigh columns of a carton row; NULL on a legacy row reads as off / the defaults."""
+    return {
+        "packing_weight_g": row["packing_weight_g"] or 0,
+        "box_tolerance_g": row["box_tolerance_g"] or 0,
+        "pack_hold_s": row["pack_hold_s"] or DEFAULT_PACK_HOLD_S,
+        "box_hold_s": row["box_hold_s"] or DEFAULT_BOX_HOLD_S,
+        "expected_gross_g": row["expected_gross_g"],
+        "weigh_started_at": row["weigh_started_at"],
+        "gross_weight_g": row["gross_weight_g"],
+        "box_weighed_at": row["box_weighed_at"],
+        "box_override": bool(row["box_override"]),
+        "override_reason": row["override_reason"],
+        "override_supervisor": row["override_supervisor"],
+    }
 
 
 def _make_private(path: Path) -> None:
