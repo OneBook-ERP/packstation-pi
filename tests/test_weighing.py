@@ -2,7 +2,18 @@ import time
 
 import pytest
 
-from packstation.weighing import PackCounter
+from packstation.weighing import (
+    BOX_HOLD_RANGE_S,
+    BOX_TOLERANCE_RANGE_G,
+    DEFAULT_BOX_HOLD_S,
+    DEFAULT_PACK_HOLD_S,
+    HOLD_MS,
+    MIN_HOLD_S,
+    PACK_HOLD_RANGE_S,
+    PACKING_WEIGHT_RANGE_G,
+    PackCounter,
+    box_settings_problem,
+)
 
 
 class FakeClock:
@@ -214,3 +225,95 @@ def test_a_pack_settling_in_the_window_is_never_counted_while_unstable(counter, 
 def test_unstable_reading_outside_the_window_keeps_the_honest_verdict(counter):
     assert counter.feed(4000, is_stable=False).state == "too_light"
     assert counter.feed(10, is_stable=False).state == "empty"
+
+
+def test_pack_in_range_verdicts_carry_the_total_hold(clock):
+    counter = PackCounter(1000, 20, 10, hold_ms=10000, clock=clock)
+
+    first = counter.feed(1000)
+    clock.advance_ms(9900)
+    almost = counter.feed(1000)
+    clock.advance_ms(200)
+    done = counter.feed(1000)
+
+    assert (first.state, first.hold_total_ms, first.hold_remaining_ms) == ("in_range", 10000, 10000)
+    assert (almost.state, almost.hold_total_ms, almost.hold_remaining_ms) == ("in_range", 10000, 100)
+    assert done.state == "accepted"
+    assert done.accepted_weight_g == 1000
+
+
+def test_the_counter_keeps_its_one_second_default_hold(clock):
+    assert HOLD_MS == 1000
+    assert PackCounter(4500, 100, 10, clock=clock).feed(4500).hold_total_ms == 1000
+
+
+def test_hold_constants():
+    assert (DEFAULT_PACK_HOLD_S, DEFAULT_BOX_HOLD_S, MIN_HOLD_S) == (10, 3, 1)
+    assert PACK_HOLD_RANGE_S == (1, 60)
+    assert BOX_HOLD_RANGE_S == (1, 30)
+    assert PACKING_WEIGHT_RANGE_G == (0, 20000)
+    assert BOX_TOLERANCE_RANGE_G == (10, 2000)
+
+
+EXAMPLE_ITEM = {
+    "target_g": 1000,
+    "tolerance_g": 20,
+    "packing_weight_g": 350,
+    "box_tolerance_g": 50,
+    "pack_hold_s": 10,
+    "box_hold_s": 3,
+}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"box_tolerance_g": 5},
+        {"box_tolerance_g": 9},
+        {"box_tolerance_g": 2001},
+        {"box_tolerance_g": 980},
+        {"box_tolerance_g": -1},
+        {"box_tolerance_g": None},
+        {"box_tolerance_g": True},
+        {"pack_hold_s": 0},
+        {"pack_hold_s": 61},
+        {"pack_hold_s": 1.5},
+        {"pack_hold_s": None},
+        {"box_hold_s": 0},
+        {"box_hold_s": 31},
+        {"packing_weight_g": -1},
+        {"packing_weight_g": 20001},
+        {"packing_weight_g": "350"},
+    ],
+)
+def test_box_settings_problem(changes):
+    item = {**EXAMPLE_ITEM, **changes}
+
+    problem = box_settings_problem(**item)
+
+    assert problem is not None
+    assert next(iter(changes)) in problem
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"box_tolerance_g": 0},
+        {"box_tolerance_g": 10},
+        {"box_tolerance_g": 979},
+        {"packing_weight_g": 0},
+        {"packing_weight_g": 20000},
+        {"pack_hold_s": 1, "box_hold_s": 1},
+        {"pack_hold_s": 60, "box_hold_s": 30},
+    ],
+)
+def test_box_settings_within_their_limits_have_no_problem(changes):
+    assert box_settings_problem(**{**EXAMPLE_ITEM, **changes}) is None
+
+
+def test_box_tolerance_must_stay_below_the_lightest_accepted_pack():
+    item = {**EXAMPLE_ITEM, "target_g": 200, "tolerance_g": 50, "box_tolerance_g": 150}
+
+    assert "150" in box_settings_problem(**item)
+    assert box_settings_problem(**{**item, "box_tolerance_g": 149}) is None
