@@ -44,8 +44,15 @@ from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.scale.simulated import SimulatedScale
-from packstation.store import CartonRecord, CartonStore, complete_item_config
-from packstation.weighing import EMPTY_BELOW_G, PackCounter, State, Verdict, settings_problem
+from packstation.store import CartonRecord, CartonStore, complete_item_config, config_value
+from packstation.weighing import (
+    EMPTY_BELOW_G,
+    BoxWeigher,
+    PackCounter,
+    State,
+    Verdict,
+    settings_problem,
+)
 
 LOGGER = logging.getLogger(__name__)
 NO_CONFIGURATION_MESSAGE = "No station configuration yet"
@@ -63,6 +70,7 @@ COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
 ) | PAIRING_COMMANDS
 LOG_IN_FIRST = "Log in first"
 LOGIN_MESSAGE = "Log in to start packing - packs are not counted"
+LOGIN_BOX_MESSAGE = "Log in to weigh the box - the carton is kept"
 NO_OPERATORS_MESSAGE = "No operators loaded - connect to ERP once"
 NO_OPERATORS_HERE_MESSAGE = "No operators are set up for this station in ERPNext"
 SUPERVISOR_NEEDED = "A supervisor must confirm this"
@@ -79,7 +87,10 @@ LABEL_NOT_MADE = "The label could not be made"
 LABEL_NOT_SENT = "The label could not be sent"
 LABEL_NOT_RECORDED = "The label print could not be recorded"
 PRINT_DEADLINE_S = 15.0  # a printer without its own write deadline
-CounterFactory = Callable[[float, float, int], PackCounter]
+BOX_SNAPSHOT_FIELDS = ("packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s")
+BOX_WAITING_MESSAGE = "The box is being weighed - the label prints when it is accepted"
+CounterFactory = Callable[[float, float, int, int], PackCounter]  # target, tolerance, packs, hold
+BoxFactory = Callable[[int, int, int], BoxWeigher]  # expected, box tolerance, hold_ms
 
 
 def installed_version() -> str | None:
@@ -94,9 +105,25 @@ SOFTWARE_VERSION = installed_version()
 
 
 def default_counter_factory(
-    target_g: float, tolerance_g: float, packs_per_carton: int
+    target_g: float, tolerance_g: float, packs_per_carton: int, hold_ms: int
 ) -> PackCounter:
-    return PackCounter(round(target_g), round(tolerance_g), packs_per_carton)
+    return PackCounter(round(target_g), round(tolerance_g), packs_per_carton, hold_ms=hold_ms)
+
+
+def default_box_factory(expected_g: int, tolerance_g: int, hold_ms: int) -> BoxWeigher:
+    return BoxWeigher(expected_g, tolerance_g, hold_ms)
+
+
+def start_daemon_thread(job: Callable[[], None]) -> None:
+    """Run a label print beside the polling loop, so a slow printer never holds a tick."""
+
+    def run() -> None:
+        try:
+            job()
+        except Exception:
+            LOGGER.exception("Printing the label failed")
+
+    threading.Thread(target=run, name="label-print", daemon=True).start()
 
 
 @dataclass(frozen=True)
@@ -147,6 +174,12 @@ class StationState:
     the seconds left for each operator locked out after wrong PINs; login_message says why
     nobody can log in (no operators cached yet). carton_operator is who opened the open carton
     (it stays theirs across a lock until another operator takes it over).
+
+    hold_total_ms is the length of the hold running now (the item's pack hold, or the carton's
+    box hold in the box step), for the hold bar. box is set while the carton waits for its closed
+    box: expected_g (net + packing), tolerance_g, net_g, packing_g, steady_g (a steady reading
+    outside the window, offered for a supervisor override, else None), waiting_since (local
+    HH:MM the box step began) and is_partial.
     """
 
     verdict: str
@@ -187,6 +220,8 @@ class StationState:
     login_message: str | None = None
     carton_operator: dict | None = None
     pairing: dict | None = None
+    hold_total_ms: int = 0
+    box: dict | None = None
 
     @classmethod
     def blank(cls) -> "StationState":
@@ -223,12 +258,16 @@ class StationService:
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         devices: DeviceSetup | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        box_factory: BoxFactory = default_box_factory,
+        print_runner: Callable[[Callable[[], None]], None] = start_daemon_thread,
     ):
         self._config = config
         self._scale = scale
         self._printer = printer
         self._store = store
         self._counter_factory = counter_factory
+        self._box_factory = box_factory
+        self._print_runner = print_runner
         self._options = options
         self._online_probe = online_probe
         self._config_refresher = config_refresher
@@ -242,6 +281,8 @@ class StationService:
         self._pending = store.oldest_unprinted_carton()
         self._counter: PackCounter | None = None
         self._counter_key: tuple | None = None
+        self._box: BoxWeigher | None = None
+        self._box_key: tuple | None = None
         self._last_weight: int | None = None
         self._last_is_stable = True
         self._reset_weight: tuple[int | None] | None = None
@@ -314,8 +355,13 @@ class StationService:
         if self._pending is not None:
             return self._blocked_state(item_config)
         if self._login.is_locked:
-            # The weight is shown, but nothing is counted until someone logs in.
+            # The weight is shown, but nothing is counted or judged until someone logs in.
+            if self._is_weighing():
+                self._box_key = None  # after the login the box is lifted and weighed afresh
+                return self._state(self._idle_verdict(), item_config, LOGIN_BOX_MESSAGE)
             return self._state(self._idle_verdict(), item_config, LOGIN_MESSAGE)
+        if self._is_weighing():
+            return self._weigh_box(item_config)
         problem = self._settings_problem(item_config)
         if problem is not None:
             return self._state(self._idle_verdict(), item_config, problem)
@@ -327,12 +373,56 @@ class StationService:
             self._record_pack(verdict.accepted_weight_g, item_config)
         return self._state(verdict, item_config, self._scale_lost_message(verdict))
 
+    def _is_weighing(self) -> bool:
+        """The carton being built is closed and waits for its box on the scale."""
+        return self._open is not None and self._open.status == "weighing"
+
+    def _weigh_box(self, item_config: dict | None) -> StationState:
+        """Judge the closed box; an accepted box closes the carton and its label prints."""
+        verdict = self._box_weigher(self._open).feed(self._last_weight, self._last_is_stable)
+        if verdict.state == State.BOX_ACCEPTED and verdict.accepted_weight_g is not None:
+            self._close_weighed(verdict.accepted_weight_g)
+        return self._state(verdict, item_config, self._scale_lost_message(verdict))
+
+    def _box_weigher(self, carton: CartonRecord) -> BoxWeigher:
+        """The weigher for this carton's box, new (empty first) when the carton or its box
+        settings change, after a restart, a lock, an error or a scale change."""
+        key = (carton.id, carton.expected_gross_g, carton.box_tolerance_g, carton.box_hold_s)
+        if key != self._box_key:
+            self._box = self._box_factory(
+                round(carton.expected_gross_g), round(carton.box_tolerance_g),
+                carton.box_hold_s * 1000,
+            )
+            self._box.set_stable_band(self._config.scale_stable_band_g)
+            self._box_key = key
+        return self._box
+
+    def _close_weighed(self, gross_weight_g: int) -> None:
+        """Store the accepted box in one write, then hand the label to the print runner."""
+        self._login.touch()
+        closed = self._store.close_weighed_carton(
+            self._open.id, gross_weight_g, self._operator_id()
+        )
+        self._after_close(closed)
+        data = self._begin_print(closed, "close")
+        self._print_runner(lambda: self._complete_print(closed, data))
+
+    def _after_close(self, closed: CartonRecord) -> None:
+        # The fallback notice stays through the first carton of the new item.
+        self._set_item_notice(None)
+        self._finish_open_carton()
+        self._last_closed = closed
+        self._begin_closed_screen()
+        self._refresh_pending()
+
     def _scale_lost_message(self, verdict: Verdict) -> str | None:
         """While the scale is away the open carton stays as it is; nothing is counted."""
         if verdict.state != State.SCALE_UNAVAILABLE or self._open is None:
             return None
         count = len(self._open.packs)
         packs = "1 pack" if count == 1 else f"{count} packs"
+        if self._is_weighing():
+            return f"box weigh waits for the scale - carton kept with {packs}"
         return f"carton kept with {packs} - packing resumes when the scale is back"
 
     def _settings_problem(self, item_config: dict | None) -> str | None:
@@ -375,6 +465,7 @@ class StationService:
         self._reset_weight = (self._last_weight,)
         self._last_weight = None
         self._counter_key = None
+        self._box_key = None
         with contextlib.suppress(Exception):
             self._open = self._store.current_open_carton()
         base = self._last_state or StationState.blank()
@@ -392,6 +483,8 @@ class StationService:
     def close_carton(self, partial: bool = False) -> CartonRecord:
         """Close the open carton and print its label.
 
+        A carton whose item weighs its box is not closed here: it moves to the box weigh step
+        (the label prints when the box is accepted) and that carton is returned.
         A PrinterError never reopens or loses the carton: it is reported through
         printer_error (the command still replies ok) and the label can be reprinted. The
         carton counts as unprinted from the moment it closes, so no pack is accepted
@@ -399,14 +492,14 @@ class StationService:
         """
         with self._lock:
             carton = self._require_open()
+            if self._is_weighing():
+                raise ValueError(BOX_WAITING_MESSAGE)
             is_partial = partial and len(carton.packs) < carton.packs_per_carton
+            if carton.weighs_box:
+                self._open = self._store.start_box_weigh(carton.id, is_partial)
+                return self._open
             closed = self._store.close_carton(carton.id, is_partial, self._operator_id())
-            # The fallback notice stays through the first carton of the new item.
-            self._set_item_notice(None)
-            self._finish_open_carton()
-            self._last_closed = closed
-            self._begin_closed_screen()
-            self._refresh_pending()
+            self._after_close(closed)
             data = self._begin_print(closed, "close")
         self._complete_print(closed, data)
         with self._lock:
@@ -964,6 +1057,7 @@ class StationService:
             self._allow_simulation = choice.is_simulated
             self._reset_weight = (EMPTY_BELOW_G,)
             self._counter_key = None
+            self._box_key = None
             return replaced
         replaced, self._printer = self._printer, built
         self._devices.printer = choice
@@ -998,21 +1092,31 @@ class StationService:
         self._open = None
         self._reset_weight = (self._last_weight,)
         self._counter_key = None
+        self._box_key = None
 
     def _counter_for(self, item_config: dict | None) -> PackCounter | None:
-        """The counter for the open carton, or for the configured item when none is open."""
+        """The counter for the open carton, or for the configured item when none is open; the
+        pack hold comes from the carton's snapshot, else from the item."""
         values = self._carton_values(self._open) if self._open else self._config_values(item_config)
         if values is None:
             return None
-        if values != self._counter_key:
-            self._counter = self._new_counter(values)
-            self._counter_key = values
+        key = (*values, self._pack_hold_ms(item_config))
+        if key != self._counter_key:
+            self._counter = self._new_counter(key)
+            self._counter_key = key
         return self._counter
 
-    def _new_counter(self, values: tuple) -> PackCounter:
-        target_g, tolerance_g, packs_per_carton = values
+    def _pack_hold_ms(self, item_config: dict) -> int:
+        if self._open is not None:
+            return self._open.pack_hold_s * 1000
+        return config_value(item_config, "pack_hold_s") * 1000
+
+    def _new_counter(self, key: tuple) -> PackCounter:
+        target_g, tolerance_g, packs_per_carton, hold_ms = key
         packs_done = len(self._open.packs) if self._open else 0
-        counter = self._counter_factory(target_g, tolerance_g, packs_per_carton - packs_done)
+        counter = self._counter_factory(
+            target_g, tolerance_g, packs_per_carton - packs_done, hold_ms
+        )
         counter.set_stable_band(self._config.scale_stable_band_g)
         self._require_empty_platform(counter)
         return counter
@@ -1048,6 +1152,7 @@ class StationService:
                 item_config.get("items_per_pack", 1),
                 operator_id=current.operator_id if current else None,
                 operator_name=current.full_name if current else None,
+                **{name: config_value(item_config, name) for name in BOX_SNAPSHOT_FIELDS},
             )
         self._store.add_pack(self._open.id, weight_g)
         self._open = self._store.current_open_carton()
@@ -1091,7 +1196,7 @@ class StationService:
             "pack_count": len(carton.packs),
             "qty": carton.qty,
             "items_per_pack": carton.items_per_pack,
-            "total_weight_g": round(sum(pack.weight_g for pack in carton.packs)),
+            "total_weight_g": carton.label_weight_g,
             "closed_at": _local_time(carton.closed_at),
             "reprint": carton.reprint_count + 1 if kind == "reprint" else 0,
             "is_partial": bool(carton.is_partial),
@@ -1171,7 +1276,7 @@ class StationService:
             carton_code=carton.code,
             item_name=carton.item_name or carton.item,
             pack_count=len(carton.packs),
-            total_weight_g=round(sum(pack.weight_g for pack in carton.packs)),
+            total_weight_g=carton.label_weight_g,
             closed_at=datetime.fromisoformat(carton.closed_at).astimezone(),
             station_code=self._config.station_code,
             is_partial=carton.is_partial,
@@ -1225,8 +1330,25 @@ class StationService:
             label_job=self._label_job,
             reduce_motion=self._config.reduce_motion,
             pairing=self._pairing_view(),
+            hold_total_ms=verdict.hold_total_ms,
+            box=self._box_view(verdict),
             **self._login_fields(),
         )
+
+    def _box_view(self, verdict: Verdict) -> dict | None:
+        """What the box step shows: the expected box and its window, while the box waits."""
+        if not self._is_weighing():
+            return None
+        carton = self._open
+        return {
+            "expected_g": round(carton.expected_gross_g),
+            "tolerance_g": round(carton.box_tolerance_g),
+            "net_g": carton.net_weight_g,
+            "packing_g": round(carton.packing_weight_g),
+            "steady_g": verdict.steady_g,
+            "waiting_since": _local_clock(carton.weigh_started_at),
+            "is_partial": bool(carton.is_partial),
+        }
 
     def _login_fields(self) -> dict:
         current = self._login.current
@@ -1281,6 +1403,13 @@ def _local_time(closed_at: str | None) -> str | None:
     if closed_at is None:
         return None
     return datetime.fromisoformat(closed_at).astimezone().isoformat(timespec="seconds")
+
+
+def _local_clock(at: str | None) -> str | None:
+    """A stored UTC time as local HH:MM."""
+    if at is None:
+        return None
+    return datetime.fromisoformat(at).astimezone().strftime("%H:%M")
 
 
 def _close(transport: object) -> None:

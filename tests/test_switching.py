@@ -5,7 +5,8 @@ import logging
 import pytest
 from rig import ITEM_CONFIG, FailingPrinter, Rig
 
-BOX_DEFAULTS = {"packing_weight_g": 0, "box_tolerance_g": 0, "pack_hold_s": 10, "box_hold_s": 3}
+# Box weigh off and the 1 s pack hold of the test items (the listed entries come out complete).
+BOX_OFF = {"packing_weight_g": 0, "box_tolerance_g": 0, "pack_hold_s": 1, "box_hold_s": 3}
 BEANS = {
     "item": "ITEM-2",
     "item_name": "Beans",
@@ -13,9 +14,9 @@ BEANS = {
     "tolerance_g": 10,
     "packs_per_carton": 4,
     "items_per_pack": 24,
-    **BOX_DEFAULTS,
+    **BOX_OFF,
 }
-PEANUTS_ENTRY = {**ITEM_CONFIG, "items_per_pack": 1, **BOX_DEFAULTS}
+PEANUTS_ENTRY = {**ITEM_CONFIG, "items_per_pack": 1, **BOX_OFF}
 REFUSED_OPEN = {"ok": False, "error": "Finish the open carton first"}
 
 

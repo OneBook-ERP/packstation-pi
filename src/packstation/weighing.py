@@ -246,6 +246,10 @@ class BoxWeigher:
     def stable_band_g(self) -> int:
         return self._steady.band_g
 
+    def set_stable_band(self, band_g: int) -> None:
+        """The station's steady band, at most half the box tolerance (at least 1 g)."""
+        self._steady.band_g = _band(band_g, self._tolerance_g)
+
     def feed(self, weight_g: int | None, is_stable: bool = True) -> Verdict:
         """Process one reading; None means the scale is unavailable, unstable restarts the hold."""
         if self._accepted:

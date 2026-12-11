@@ -26,8 +26,8 @@ class Rig:
                                login_required=False)
         self.service = StationService(
             config, self.scale, SimulatedPrinter(), store,
-            counter_factory=lambda target, tolerance, packs: PackCounter(
-                round(target), round(tolerance), packs, clock=self.clock
+            counter_factory=lambda target, tolerance, packs, hold_ms: PackCounter(
+                round(target), round(tolerance), packs, hold_ms=hold_ms, clock=self.clock
             ),
         )
 

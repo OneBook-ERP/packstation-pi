@@ -23,6 +23,7 @@ CONFIG_REPLY = {
     "target_weight_grams": 4500,
     "tolerance_grams": 100,
     "packs_per_carton": 10,
+    "pack_hold_seconds": 1,
 }
 
 
@@ -125,8 +126,8 @@ class Station:
             self.scale,
             self.printer,
             self.store,
-            counter_factory=lambda target, tolerance, packs: PackCounter(
-                round(target), round(tolerance), packs, clock=self.clock
+            counter_factory=lambda target, tolerance, packs, hold_ms: PackCounter(
+                round(target), round(tolerance), packs, hold_ms=hold_ms, clock=self.clock
             ),
             options=RuntimeOptions(allow_simulation=True),
             online_probe=lambda: self.worker.last_attempt_succeeded is not False,
@@ -260,6 +261,7 @@ BEANS_ROW = {
     "tolerance_grams": 20,
     "packs_per_carton": 4,
     "items_per_pack": 12,
+    "pack_hold_seconds": 1,
 }
 
 

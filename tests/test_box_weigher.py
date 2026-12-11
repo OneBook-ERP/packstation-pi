@@ -197,6 +197,14 @@ def test_box_band_is_never_wider_than_half_the_box_tolerance():
     assert BoxWeigher(10350, 1, 3000, stable_band_g=10).stable_band_g == 1
 
 
+def test_the_station_band_can_be_set_after_the_weigher_is_built():
+    weigher = BoxWeigher(10350, 50, 3000)
+    weigher.set_stable_band(20)
+    assert weigher.stable_band_g == 20
+    weigher.set_stable_band(40)
+    assert weigher.stable_band_g == 25
+
+
 @pytest.mark.parametrize(
     "value", ["box_clear", "box_empty", "box_too_light", "box_too_heavy", "box_in_range",
               "box_accepted"],
