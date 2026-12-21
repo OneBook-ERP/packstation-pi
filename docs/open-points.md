@@ -70,7 +70,7 @@ Known caveats: empty scale/printer state counts as healthy on the floor plan; Do
 
 ## J. Master box weigh (built 2026-12-12, not yet tried on hardware)
 
-- Hardware test on station-01 is still to do: the 13-step script is in `docs/superpowers/plans/2026-12-12-master-box-weigh.md` (Task 15, step 3) in the frappe-box repo. Back up `~/packstation/station.db` first and upgrade the ERPNext app before the station.
+- Hardware test on station-01 is still to do: the 13-step script is in [design/2026-12-12-master-box-weigh.md](design/2026-12-12-master-box-weigh.md) (Task 15, step 3). Back up `~/packstation/station.db` first and upgrade the ERPNext app before the station.
 - Real packing weight (empty carton plus cover) per item is not measured yet; the dev site uses 350 g for `Round 500ML T/T`. Box tolerance is 0 (off) for every other item until a manager sets it.
 - Scale capacity and what the OPAL004 sends near or above its limit are unknown; the box step must never accept an overload (hardware test step 12).
 - Dev site has four test cartons (S01-JJAH7Q9CJA, S01-88PS2N6SV6, S01-SABYF4R7ER, S01-8N9H5WYRES) in open Shift Run SR-2026-00003; no role can delete a Carton, so they count when that run closes.

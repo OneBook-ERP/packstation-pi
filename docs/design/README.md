@@ -1,6 +1,6 @@
 # Design documents
 
-These four files are the original design and plan documents, copied unchanged from the working
+These files are the original design and plan documents, copied unchanged from the working
 folder where they were written. They record what was decided and why at the time. They are
 history, not a description of the current code. For the current state read
 [../architecture.md](../architecture.md) and [../operations.md](../operations.md).
@@ -11,6 +11,8 @@ history, not a description of the current code. For the current state read
 | [2026-12-08-weigh-and-pack-station.md](2026-12-08-weigh-and-pack-station.md) | Implementation plan for the station and the first ERPNext app, in tasks (Task 1 to Task 19 and later). | Written for builders. Later tasks (login, label size, devices) were added as the work grew. The task list is the build history. |
 | [2026-12-09-erpnext-manufacturing-integration-design.md](2026-12-09-erpnext-manufacturing-integration-design.md) | Design for turning a carton into finished-goods stock in ERPNext (Stock Entry, Serial No, workspace). | Lives mostly in the ERPNext app repo (ob-packstation). Station changes in it are small. |
 | [2026-12-09-erpnext-manufacturing-integration.md](2026-12-09-erpnext-manufacturing-integration.md) | Implementation plan for the above. | Same: mostly ERPNext side. |
+| [2026-12-12-master-box-weigh-design.md](2026-12-12-master-box-weigh-design.md) | Design of the master box weigh: weigh the closed box, accept it within the item's box tolerance, print the label with that weight, supervisor-only station configuration. Every Ruling is binding. | Built 2026-12-12; hardware test on station-01 still to do (see ../open-points.md section J). |
+| [2026-12-12-master-box-weigh.md](2026-12-12-master-box-weigh.md) | Implementation plan for the above (Task 1 to Task 15). Task 15 step 3 is the 13-step hardware test script. | Written for builders. Built and unit-tested. |
 
 ## Parts of the 2026-12-08 design that are superseded
 
