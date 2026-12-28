@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QProgressBar,
+    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -29,6 +30,7 @@ from packstation.ui.items import (
 from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
+from packstation.ui.sidepanel import SidePanel
 from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
 
 LOGGER = logging.getLogger(__name__)
@@ -50,6 +52,7 @@ BACKGROUNDS = {
 HOLD_VERDICTS = ("in_range", "box_in_range")
 SUPERVISOR_BOX_HINT = "Still wrong after checking? A supervisor can accept the box"
 BOX_REMOVED_TEXT = "Take the box off the scale, then start the next carton"
+PANEL_TAB_WIDTH, PANEL_TAB_HEIGHT = 22, 96
 
 
 def kilograms(grams: float | None) -> str:
@@ -315,11 +318,13 @@ class OperatorWindow(QWidget):
         self._override_weight_g: int | None = None
         self._listed_items: tuple | None = None
         self._devices_checked = False
+        self._auto_closed: tuple | None = None
         self.background = theme.GREY
         self._styled_background: str | None = None
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
         self._build_item_list()
+        self._build_side_panel()
         self.label_overlay = LabelOverlay(
             self,
             retry=self._reprint,
@@ -342,6 +347,8 @@ class OperatorWindow(QWidget):
         self.input_watcher = InputWatcher(self, clock)
         self.input_watcher.badge_scanned.connect(self._on_badge)
         self.input_watcher.touched.connect(self._on_touch)
+        self.input_watcher.swiped_left.connect(self._open_panel)
+        self.input_watcher.swiped_right.connect(self.side_panel.hide)
         application = QApplication.instance()
         if application is not None:
             application.installEventFilter(self.input_watcher)
@@ -356,12 +363,16 @@ class OperatorWindow(QWidget):
         super().resizeEvent(event)
         self._apply_width_mode()
         overlays = (
-            self.item_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
+            self.item_overlay, self.side_panel, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
             self.devices_overlay,
             self.supervisor_overlay, self.login_overlay, self.stale_overlay, self.connecting_overlay,
         )
         for overlay in overlays:
             overlay.setGeometry(self.rect())
+        self.panel_tab.setGeometry(
+            self.width() - PANEL_TAB_WIDTH, (self.height() - PANEL_TAB_HEIGHT) // 2,
+            PANEL_TAB_WIDTH, PANEL_TAB_HEIGHT,
+        )
 
     def _build_main(self) -> None:
         self.notice_label = make_label(13, kind=TapLabel)
@@ -393,7 +404,6 @@ class OperatorWindow(QWidget):
         layout.addLayout(body, 1)
         layout.addWidget(self.packet_strip)
         layout.addWidget(self._build_counter_row())
-        layout.addLayout(self._build_button_row())
 
     def _build_top_bar(self) -> QWidget:
         """Slim bar: device icons, sync summary, config age and the manual refresh."""
@@ -446,7 +456,8 @@ class OperatorWindow(QWidget):
         row.addWidget(self.progress_bar, 1)
         return self.counter_bar
 
-    def _build_button_row(self) -> QHBoxLayout:
+    def _build_side_panel(self) -> None:
+        """Every carton action sits in the drawer; only a thin edge tab shows on the screen."""
         self.close_button = make_button("Close carton and print label", 16)
         self.close_early_button = make_button("Close early (supervisor)", two_lines=True)
         self.void_button = make_button("Void carton (supervisor)", two_lines=True)
@@ -463,18 +474,44 @@ class OperatorWindow(QWidget):
         self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
         self.void_button.clicked.connect(lambda: self._ask("void"))
         self.skip_label_button.clicked.connect(lambda: self._ask("skip_label"))
-        row = QHBoxLayout()
-        for button, stretch in (
-            (self.connect_button, 2),
-            (self.close_button, 3),
-            (self.close_early_button, 2),
-            (self.void_button, 2),
-            (self.accept_box_button, 2),
-            (self.reprint_button, 2),
-            (self.skip_label_button, 2),
+        self.panel_tab = QPushButton("\u2039", self)
+        self.panel_tab.setObjectName("panelTab")
+        self.panel_tab.setFont(theme.font(20, bold=True))
+        self.panel_tab.clicked.connect(self._open_panel)
+        self.side_panel = SidePanel(self)
+        for button in (
+            self.close_button,
+            self.close_early_button,
+            self.void_button,
+            self.accept_box_button,
+            self.reprint_button,
+            self.skip_label_button,
+            self.connect_button,
         ):
-            row.addWidget(button, stretch)
-        return row
+            self.side_panel.add_action(button)
+
+    def _open_panel(self) -> None:
+        if self._state is not None and not self._is_stale and not self._blocking_overlay():
+            self.side_panel.open()
+
+    def _blocking_overlay(self) -> bool:
+        """A dialog or full screen that the drawer must never cover."""
+        return any(overlay.isVisible() for overlay in (
+            self.item_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
+            self.devices_overlay, self.supervisor_overlay, self.login_overlay, self.stale_overlay,
+            self.connecting_overlay,
+        ))
+
+    def _print_full_carton(self, state: StationState) -> None:
+        """A full carton closes and prints by itself, once; the drawer button stays for a retry."""
+        if not self._allowed_actions(state)["close_carton"]:
+            self._auto_closed = None
+            return
+        carton = (state.carton_code, state.pack_count)
+        if self._auto_closed == carton or self._is_busy or self._is_locked():
+            return
+        self._auto_closed = carton
+        self._send("close_carton")
 
     def _apply_width_mode(self) -> None:
         """Packet table beside the weight on a large display, chip strip below it on 800x480."""
@@ -707,6 +744,9 @@ class OperatorWindow(QWidget):
         self.devices_overlay.update_state(state)
         self._update_login(state)
         self._check_devices_at_start(state)
+        if self._blocking_overlay():
+            self.side_panel.hide()
+        self._print_full_carton(state)
 
     # --- operator login ------------------------------------------------------------------------
 

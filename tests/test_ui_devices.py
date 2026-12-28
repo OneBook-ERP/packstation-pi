@@ -81,7 +81,7 @@ def test_a_simulated_station_never_opens_the_dialog_by_itself(window, client):
     show(client, devices=SIMULATED, verdict="scale_unavailable", weight_g=None)
 
     assert not window.devices_overlay.isVisible()
-    assert not window.connect_button.isVisible()
+    assert not window.connect_button.isVisibleTo(window.side_panel)
 
 
 def test_a_missing_real_device_opens_the_dialog_once_at_start(window, client):
@@ -99,7 +99,7 @@ def test_a_device_that_goes_missing_later_shows_the_connect_button(window, clien
     show(client, devices=PRINTER_ERROR)
 
     assert not window.devices_overlay.isVisible()
-    assert window.connect_button.isVisible()
+    assert window.connect_button.isVisibleTo(window.side_panel)
     window.connect_button.click()
     assert window.devices_overlay.isVisible()
 
@@ -108,7 +108,7 @@ def test_the_connect_button_shows_with_a_real_scale_missing(window, client):
     show(client, devices=SCALE_MISSING, verdict="scale_unavailable", weight_g=None)
     window.devices_overlay.close_button.click()
 
-    assert window.connect_button.isVisible()
+    assert window.connect_button.isVisibleTo(window.side_panel)
     assert window.connect_button.isEnabled()
     assert window.status_label.text().startswith("Scale not connected")
 
@@ -142,7 +142,7 @@ def show_failed_label(window, client, **login):
 def test_operators_see_no_device_or_printer_setup_entry_points(window, client, qtbot):
     show(client, devices=SCALE_MISSING, verdict="scale_unavailable", weight_g=None, **OPERATOR)
     assert not window.devices_overlay.isVisible(), "no automatic opening for an operator"
-    assert not window.connect_button.isVisible()
+    assert not window.connect_button.isVisibleTo(window.side_panel)
     assert window.status_label.text() == "Scale not connected - call a supervisor"
     assert window.scale_icon.isVisible() and window.scale_icon.is_fault
 
@@ -152,7 +152,7 @@ def test_operators_see_no_device_or_printer_setup_entry_points(window, client, q
     assert "devices" not in client.commands
 
     show(client, devices=PRINTER_ERROR, **OPERATOR)
-    assert not window.connect_button.isVisible()
+    assert not window.connect_button.isVisibleTo(window.side_panel)
     show_failed_label(window, client, devices=PRINTER_ERROR, **OPERATOR)
     assert not window.label_overlay.devices_button.isVisible()
     assert window.printer_icon.is_fault
@@ -163,7 +163,7 @@ def test_a_logged_in_supervisor_sees_them(window, client, qtbot, login):
     show(client, devices=SCALE_MISSING, verdict="scale_unavailable", weight_g=None, **login)
     assert window.devices_overlay.isVisible(), "opened once at start"
     window.devices_overlay.close_button.click()
-    assert window.connect_button.isVisible()
+    assert window.connect_button.isVisibleTo(window.side_panel)
     assert window.status_label.text() == "Scale not connected"
 
     qtbot.mouseClick(window.printer_icon, Qt.MouseButton.LeftButton)
@@ -175,7 +175,7 @@ def test_a_logged_in_supervisor_sees_them(window, client, qtbot, login):
 
 def test_login_off_shows_them(window, client, qtbot):
     show(client, devices=PRINTER_ERROR)
-    assert window.connect_button.isVisible()
+    assert window.connect_button.isVisibleTo(window.side_panel)
     window.connect_button.click()
     assert window.devices_overlay.isVisible()
     window.devices_overlay.close_button.click()
@@ -478,7 +478,7 @@ def test_the_connect_button_fits_beside_the_carton_buttons(qtbot, client, wide_f
     show(client, devices=PRINTER_ERROR, verdict="in_range", pack_count=3, weight_g=4510,
          hold_remaining_ms=900, item_name="Premium Extra Long Grain Aged Basmati Rice 4.5 kg")
 
-    assert window.connect_button.isVisible()
+    assert window.connect_button.isVisibleTo(window.side_panel)
     assert_fits(window, qtbot)
     assert window.connect_button.height() >= theme.TOUCH_HEIGHT
 

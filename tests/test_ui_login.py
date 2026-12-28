@@ -405,8 +405,9 @@ def test_a_refused_badge_says_why_on_the_login_screen(window, client, qtbot):
 
 
 def test_slow_typing_is_not_a_badge_and_enter_never_presses_a_button(window, client, clock):
-    show(client, LOGGED_IN, verdict="carton_full", pack_count=10)
-    window.close_button.setFocus()
+    show(client, LOGGED_IN, verdict="accepted", pack_count=3)
+    window.panel_tab.click()
+    window.void_button.setFocus()
     scan(window, clock, "1357", step=0.5)
     assert client.commands == []
 

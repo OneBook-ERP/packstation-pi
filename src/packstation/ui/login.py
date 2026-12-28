@@ -553,6 +553,9 @@ class SupervisorOverlay(Overlay):
         super().hide()
 
 
+SWIPE_DISTANCE = 80
+
+
 class InputWatcher(QObject):
     """Application-wide filter: badge scanner bursts and touches on one operator window.
 
@@ -562,26 +565,44 @@ class InputWatcher(QObject):
 
     badge_scanned = Signal(str)
     touched = Signal()
+    swiped_left = Signal()
+    swiped_right = Signal()
 
     def __init__(self, window: QWidget, clock):
         super().__init__(window)
         self._window = window
         self._clock = clock
         self.capture = BadgeCapture()
+        self._press = None
 
     def eventFilter(self, watched, event) -> bool:
         kind = event.type()
         if kind not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.MouseButtonPress,
-                        QEvent.Type.TouchBegin):
+                        QEvent.Type.TouchBegin, QEvent.Type.MouseButtonRelease):
             return False
         if not isinstance(watched, QWidget) or watched.window() is not self._window:
             return False
+        if kind == QEvent.Type.MouseButtonRelease:
+            self._release(event)
+            return False
+        if kind == QEvent.Type.MouseButtonPress:
+            self._press = event.globalPosition()
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.TouchBegin):
             self.touched.emit()
             return False
         if kind == QEvent.Type.KeyPress:
             self._key(event)
         return True
+
+    def _release(self, event) -> None:
+        """A mostly sideways drag of SWIPE_DISTANCE or more is a swipe, reported once."""
+        press, self._press = self._press, None
+        if press is None:
+            return
+        moved = event.globalPosition() - press
+        if abs(moved.x()) < SWIPE_DISTANCE or abs(moved.x()) < 2 * abs(moved.y()):
+            return
+        (self.swiped_left if moved.x() < 0 else self.swiped_right).emit()
 
     def _key(self, event) -> None:
         now = self._clock()

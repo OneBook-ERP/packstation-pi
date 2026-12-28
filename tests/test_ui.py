@@ -71,6 +71,13 @@ def show(client, **changes):
     client.state_received.emit(replace(BASE_STATE, **changes))
 
 
+def settle(window, client, **changes):
+    """Show a state, let the automatic close finish, and show the state again."""
+    show(client, **changes)
+    window.busy_timer.stop()
+    show(client, **changes)
+
+
 def test_in_range_state_is_green_with_hold_countdown(window, client):
     show(client, verdict="in_range", weight_g=4520, hold_remaining_ms=700, delta_g=-20)
 
@@ -124,7 +131,7 @@ def test_scale_unavailable_shows_not_connected_and_disables_close(window, client
 def test_close_button_enabled_only_when_full(window, client):
     show(client, verdict="accepted", pack_count=9)
     assert not window.close_button.isEnabled()
-    show(client, verdict="carton_full", pack_count=10)
+    settle(window, client, verdict="carton_full", pack_count=10)
 
     assert window.close_button.isEnabled()
     assert window.background == theme.BLUE
@@ -177,7 +184,7 @@ def test_close_early_and_void_disabled_for_empty_carton(window, client):
 
 
 def test_close_early_disabled_when_carton_full(window, client):
-    show(client, verdict="carton_full", pack_count=10)
+    settle(window, client, verdict="carton_full", pack_count=10)
 
     assert not window.close_early_button.isEnabled()
     assert window.void_button.isEnabled()
@@ -189,7 +196,7 @@ def test_closed_carton_shows_code_and_reprint(window, client):
     assert window.background == theme.CLOSED
     assert "CTN\u2011ABC123" in window.status_label.text(), "the code never wraps at its hyphen"
     assert "Remove the last pack, then start the next carton" in window.status_label.text()
-    assert window.reprint_button.isVisible()
+    assert window.reprint_button.isVisibleTo(window.side_panel)
     window.reprint_button.click()
     assert client.commands == ["reprint"]
 
@@ -214,7 +221,7 @@ def test_printer_error_shown_while_packing_with_reprint(window, client):
     show(client, verdict="too_light", delta_g=350, pack_count=2, printer_error="Out of paper")
 
     assert "Out of paper" in window.status_label.text()
-    assert window.reprint_button.isVisible()
+    assert window.reprint_button.isVisibleTo(window.side_panel)
 
 
 def test_double_tap_on_reprint_sends_one_command(window, client):
@@ -288,13 +295,13 @@ def test_open_confirmation_shows_updated_count(window, client):
 def test_reprint_hidden_while_packing(window, client):
     show(client, pack_count=2)
 
-    assert not window.reprint_button.isVisible()
+    assert not window.reprint_button.isVisibleTo(window.side_panel)
 
 
 def test_printer_error_offers_reprint(window, client):
     show(client, is_carton_closed=True, carton_code="CTN-1", printer_error="Printer offline")
 
-    assert window.reprint_button.isVisible()
+    assert window.reprint_button.isVisibleTo(window.side_panel)
     assert "Printer offline" in window.status_label.text()
 
 
@@ -653,14 +660,14 @@ UNPRINTED = {"is_carton_closed": True, "carton_code": "CTN-1", "is_label_unprint
 
 def test_skip_label_is_offered_only_while_a_label_is_unprinted(window, client):
     show(client, is_carton_closed=True, carton_code="CTN-1")
-    assert not window.skip_label_button.isVisible()
+    assert not window.skip_label_button.isVisibleTo(window.side_panel)
     show(client, printer_error="Out of paper", is_carton_closed=True, carton_code="CTN-1")
-    assert not window.skip_label_button.isVisible()
+    assert not window.skip_label_button.isVisibleTo(window.side_panel)
     show(client, **UNPRINTED)
 
-    assert window.skip_label_button.isVisible()
+    assert window.skip_label_button.isVisibleTo(window.side_panel)
     assert window.skip_label_button.isEnabled()
-    assert window.reprint_button.isVisible()
+    assert window.reprint_button.isVisibleTo(window.side_panel)
 
 
 def test_skipping_a_label_needs_two_confirmations_naming_the_carton(window, client):
@@ -1001,7 +1008,7 @@ def assert_text_fits(window, qtbot, container):
 
 @pytest.mark.parametrize("name", ["three_accepted", "carton_full", "closed"])
 def test_a_refresh_failure_notice_fits_with_wide_fonts(wide_window, client, qtbot, name):
-    show(client, **FIT_STATES[name])
+    settle(wide_window, client, **FIT_STATES[name])
     wide_window.refresh_button.click()
     client.reply_received.emit({"ok": True, "refreshed": False})
     show(client, **FIT_STATES[name])
@@ -1117,9 +1124,9 @@ def test_void_stays_on_in_the_box_step_while_the_scale_is_unavailable(window, cl
     show_box(client, verdict="scale_unavailable", weight_g=None,
              message="box weigh waits for the scale - carton kept with 10 packs")
 
-    assert window.void_button.isVisible()
+    assert window.void_button.isVisibleTo(window.side_panel)
     assert window.void_button.isEnabled()
-    assert not window.accept_box_button.isVisible()
+    assert not window.accept_box_button.isVisibleTo(window.side_panel)
     assert window.range_label.text() == (
         "Box waiting since 10:15 - only Void carton works until the scale is connected again"
     )
@@ -1142,11 +1149,11 @@ def test_the_box_step_shows_since_when_the_box_waits(window, client):
 
 
 def test_close_button_stays_for_an_item_without_box_weigh(window, client):
-    show(client, verdict="carton_full", pack_count=10)
+    settle(window, client, verdict="carton_full", pack_count=10)
 
-    assert window.close_button.isVisible()
+    assert window.close_button.isVisibleTo(window.side_panel)
     assert window.close_button.isEnabled()
-    assert window.close_early_button.isVisible()
+    assert window.close_early_button.isVisibleTo(window.side_panel)
 
 
 def test_closed_text_after_a_box_weigh(window, client):
@@ -1212,18 +1219,18 @@ def show_heavy_box(client, **changes):
 
 def test_accept_box_appears_only_for_a_steady_out_of_range_box(window, client):
     show_box(client, verdict="box_too_heavy", delta_g=-130, weight_g=10480)
-    assert not window.accept_box_button.isVisible()
+    assert not window.accept_box_button.isVisibleTo(window.side_panel)
 
     show_heavy_box(client)
-    assert window.accept_box_button.isVisible()
+    assert window.accept_box_button.isVisibleTo(window.side_panel)
     assert window.accept_box_button.isEnabled()
     assert window.accept_box_button.text() == "Accept box (supervisor)"
 
     show_box(client, verdict="box_in_range", weight_g=10350, hold_remaining_ms=900,
              hold_total_ms=3000)
-    assert not window.accept_box_button.isVisible()
+    assert not window.accept_box_button.isVisibleTo(window.side_panel)
     show(client, verdict="too_heavy", delta_g=-30, weight_g=4630, pack_count=3)
-    assert not window.accept_box_button.isVisible()
+    assert not window.accept_box_button.isVisibleTo(window.side_panel)
 
 
 def test_override_asks_reason_then_supervisor_then_sends_the_reading(window, client):
@@ -1279,7 +1286,7 @@ def test_an_override_of_a_box_inside_its_window_says_it_is_at_the_edge(window, c
     """A steady reading that keeps crossing the window edge offers the override in the window."""
     show_box(client, verdict="box_in_range", weight_g=steady_g, hold_remaining_ms=900,
              hold_total_ms=3000, box={"steady_g": steady_g})
-    assert window.accept_box_button.isVisible()
+    assert window.accept_box_button.isVisibleTo(window.side_panel)
     window.accept_box_button.click()
     window.reason_buttons[2].click()
 
