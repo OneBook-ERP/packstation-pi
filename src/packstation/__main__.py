@@ -19,6 +19,7 @@ from packstation.devices import (
     is_serial_path,
     validate_choice,
 )
+from packstation.health import read_health
 from packstation.ipc import IpcServer
 from packstation.printing.transport import (
     RFCOMM_CHANNEL,
@@ -234,7 +235,7 @@ def main(arguments: list[str] | None = None) -> None:
     store = CartonStore(config.db_path, station_code=config.station_code)
     ensure_printer_mode(store, printer_choice.is_simulated)
     # The service is built below; the worker reads its telemetry only once it runs.
-    worker = SyncWorker(store, config, telemetry=lambda: service.telemetry())
+    worker = SyncWorker(store, config, telemetry=lambda: {**service.telemetry(), **read_health()})
 
     def make_scale(choice: DeviceChoice) -> Scale:
         return build_scale_for(

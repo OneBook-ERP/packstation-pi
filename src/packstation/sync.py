@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import requests
 
 from packstation.config import StationConfig
+from packstation.health import FIELDS as HEALTH_FIELDS
 from packstation.operators import parse_operator_reply
 from packstation.store import CartonRecord, CartonStore
 from packstation.weighing import (
@@ -362,6 +363,10 @@ def telemetry_query(values: dict) -> dict:
         text = values.get(key)
         if isinstance(text, str) and text.strip():
             query[key] = text.strip()[:TELEMETRY_TEXT_LIMIT]
+    for key in HEALTH_FIELDS:
+        number = values.get(key)
+        if isinstance(number, (int, float)) and not isinstance(number, bool):
+            query[key] = number
     return query
 
 
