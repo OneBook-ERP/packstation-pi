@@ -31,6 +31,7 @@ from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.sidepanel import SidePanel
+from packstation.ui.weight import WeightLabel
 from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
 
 LOGGER = logging.getLogger(__name__)
@@ -81,7 +82,6 @@ def shown_pack_count(state: StationState) -> int:
 
 
 SKIP_REASON = "Supervisor: label handled manually"
-SMALL_WEIGHT_TWO_ROWS = 44
 CALL_SUPERVISOR = " - call a supervisor"
 
 
@@ -382,7 +382,7 @@ class OperatorWindow(QWidget):
         self.hold_bar.setTextVisible(False)
         self.hold_bar.setFixedHeight(10)
         self.hold_bar.hide()
-        self.weight_label = make_label(60, bold=True)
+        self.weight_label = WeightLabel()
         self.range_label = make_label(14)
         self.packet_table = PacketTable()
         self.packet_strip = PacketTable(compact=True)
@@ -525,7 +525,6 @@ class OperatorWindow(QWidget):
         self.item_button.setFixedWidth(ITEM_BUTTON_WIDTH[is_wide])
         self.operator_button.setFixedWidth(OPERATOR_BUTTON_WIDTH[is_wide])
         self.devices_overlay.set_wide(is_wide)
-        self._apply_weight_font()
         self._apply_status_font()
 
     def _apply_status_font(self) -> None:
@@ -536,15 +535,6 @@ class OperatorWindow(QWidget):
         wanted = theme.font(size, bold=True)
         if self.status_label.font().pointSizeF() != wanted.pointSizeF():
             self.status_label.setFont(wanted)
-
-    def _apply_weight_font(self) -> None:
-        """A second row of chips (more than ten packs) on the small display takes weight height."""
-        if self.is_wide:
-            size = 72
-        else:
-            size = 60 if self.packet_strip.chip_rows() <= 1 else SMALL_WEIGHT_TWO_ROWS
-        if self.weight_label.font().pointSizeF() != theme.font(size, bold=True).pointSizeF():
-            self.weight_label.setFont(theme.font(size, bold=True))
 
     def _build_confirmation(self) -> None:
         self.confirmation_overlay = Overlay(self)
@@ -923,7 +913,6 @@ class OperatorWindow(QWidget):
             packets.set_packs(
                 state.pack_weights_g, state.packs_per_carton, waiting_text(state), state.qty
             )
-        self._apply_weight_font()
         shown_count = state.packs_per_carton if state.is_carton_closed else state.pack_count
         self.count_label.setText(pieces_text(shown_pack_count(state), state.qty))
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
