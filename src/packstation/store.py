@@ -16,6 +16,8 @@ from packstation.weighing import DEFAULT_BOX_HOLD_S, DEFAULT_PACK_HOLD_S
 
 SYNC_EXCERPT_LIMIT = 200
 CONFIG_PULLED_AT = "config_pulled_at"
+LAST_ONLINE_AT = "last_online_at"
+LIMITS = "limits"
 ITEM_LIST = "item_list"
 ACTIVE_ITEM = "active_item"
 ITEM_NOTICE = "item_notice"
@@ -64,6 +66,16 @@ CREATE TABLE IF NOT EXISTS reprints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     carton_id INTEGER NOT NULL REFERENCES cartons(id),
     reprinted_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS loose_counts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    counted_at TEXT NOT NULL,
+    packs_g INTEGER NOT NULL,
+    pieces_g INTEGER NOT NULL,
+    operator_id TEXT,
+    item TEXT,
+    roll_run TEXT,
+    synced INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS item_config (
     key TEXT PRIMARY KEY,
@@ -132,6 +144,11 @@ ADDED_COLUMNS = {
         ("override_reason", "TEXT"),
         ("override_supervisor", "TEXT"),
     ),
+    "packs": (
+        ("override_reason", "TEXT"),
+        ("override_supervisor", "TEXT"),
+        ("override_run", "TEXT"),
+    ),
     "reprints": (("operator_id", "TEXT"),),
     "item_switches": (("operator_id", "TEXT"),),
 }
@@ -148,6 +165,17 @@ CURRENT_STATUSES = ("open", "weighing")
 class PackRecord:
     weight_g: float
     weighed_at: str
+    override_reason: str | None = None  # set on a pack accepted outside the window
+    override_supervisor: str | None = None
+
+
+@dataclass(frozen=True)
+class PackOverride:
+    """A supervisor accepting a pack outside its window, counted against a roll."""
+
+    reason: str
+    supervisor_id: str | None
+    run: str
 
 
 @dataclass(frozen=True)
@@ -310,7 +338,13 @@ class CartonStore:
             )
             return self._load(cursor.lastrowid)
 
-    def add_pack(self, carton_id: int, weight_g: float, at: datetime | None = None) -> None:
+    def add_pack(
+        self,
+        carton_id: int,
+        weight_g: float,
+        at: datetime | None = None,
+        override: PackOverride | None = None,
+    ) -> None:
         """Record an accepted pack on an open carton.
 
         The pack that fills a carton that weighs its box also starts the box weigh, in the
@@ -324,8 +358,11 @@ class CartonStore:
             if len(carton.packs) >= carton.packs_per_carton:
                 raise ValueError("Carton is already full")
             self._connection.execute(
-                "INSERT INTO packs (carton_id, weight_g, weighed_at) VALUES (?, ?, ?)",
-                (carton_id, weight_g, self._timestamp(at)),
+                "INSERT INTO packs (carton_id, weight_g, weighed_at, override_reason,"
+                " override_supervisor, override_run) VALUES (?, ?, ?, ?, ?, ?)",
+                (carton_id, weight_g, self._timestamp(at),
+                 override and override.reason, override and override.supervisor_id,
+                 override and override.run),
             )
             if carton.weighs_box and len(carton.packs) + 1 == carton.packs_per_carton:
                 self._begin_weighing(self._load(carton_id), is_partial=False, at=at)
@@ -458,6 +495,45 @@ class CartonStore:
                 (carton_id,),
             )
             return self._load(carton_id).reprint_count
+
+    def count_reprints_since(self, start: datetime) -> int:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT COUNT(*) FROM reprints WHERE reprinted_at >= ?", (self._timestamp(start),)
+            ).fetchone()[0]
+
+    def add_loose(self, packs_g: int, pieces_g: int, operator_id: str | None,
+                  item: str | None, roll_run: str | None) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO loose_counts (counted_at, packs_g, pieces_g, operator_id, item,"
+                " roll_run) VALUES (?, ?, ?, ?, ?, ?)",
+                (self._timestamp(), packs_g, pieces_g, operator_id, item, roll_run),
+            )
+
+    def last_loose(self) -> dict | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM loose_counts ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def unsynced_loose(self) -> list[dict]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM loose_counts WHERE synced = 0 ORDER BY id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_loose_synced(self, count_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("UPDATE loose_counts SET synced = 1 WHERE id = ?", (count_id,))
+
+    def count_cartons_closed_since(self, start: datetime) -> int:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT COUNT(*) FROM cartons WHERE closed_at >= ?", (self._timestamp(start),)
+            ).fetchone()[0]
 
     def reprint_log(self, carton_id: int) -> list[tuple[str | None]]:
         """Who asked for each reprint of a carton, oldest first."""
@@ -757,6 +833,29 @@ class CartonStore:
         value = self.get_metadata(CONFIG_PULLED_AT)
         return datetime.fromisoformat(value) if value else None
 
+    def mark_online(self) -> None:
+        """Remember when the ERP last answered."""
+        self.set_metadata(LAST_ONLINE_AT, self._timestamp())
+
+    def last_online_at(self) -> datetime | None:
+        value = self.get_metadata(LAST_ONLINE_AT)
+        return datetime.fromisoformat(value) if value else None
+
+    def save_limits(self, limits: dict) -> None:
+        """The ERP's limits and the open roll, as last pulled."""
+        self.set_metadata(LIMITS, json.dumps(limits))
+
+    def limits(self) -> dict:
+        value = self.get_metadata(LIMITS)
+        return json.loads(value) if value else {}
+
+    def count_allowed_packs(self, run: str) -> int:
+        """Packs accepted outside the window on a roll, voided cartons included."""
+        with self._lock:
+            return self._connection.execute(
+                "SELECT COUNT(*) FROM packs WHERE override_run = ?", (run,)
+            ).fetchone()[0]
+
     def get_metadata(self, key: str) -> str | None:
         """A station-level setting such as the printer mode, or None when never set."""
         with self._lock:
@@ -805,7 +904,8 @@ class CartonStore:
             "SELECT * FROM cartons WHERE id = ?", (carton_id,)
         ).fetchone()
         pack_rows = self._connection.execute(
-            "SELECT weight_g, weighed_at FROM packs WHERE carton_id = ? ORDER BY id",
+            "SELECT weight_g, weighed_at, override_reason, override_supervisor FROM packs"
+            " WHERE carton_id = ? ORDER BY id",
             (carton_id,),
         ).fetchall()
         return CartonRecord(
@@ -819,7 +919,7 @@ class CartonStore:
             is_partial=bool(row["is_partial"]),
             closed_at=row["closed_at"],
             reprint_count=row["reprint_count"],
-            packs=[PackRecord(pack["weight_g"], pack["weighed_at"]) for pack in pack_rows],
+            packs=[PackRecord(**dict(pack)) for pack in pack_rows],
             printed_at=row["printed_at"],
             item_name=row["item_name"],
             label_skipped_reason=row["label_skipped_reason"],

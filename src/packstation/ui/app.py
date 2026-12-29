@@ -16,7 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from packstation.devices import DeviceChoice, describe
-from packstation.service import DEVICE_COMMANDS, OVERRIDE_REASONS, VOID_REASON, StationState
+from packstation.service import (
+    DEVICE_COMMANDS,
+    OVERRIDE_REASONS,
+    PACK_REASONS,
+    VOID_REASON,
+    StationState,
+)
 from packstation.ui import theme
 from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
 from packstation.ui.icons import DeviceIcon
@@ -33,6 +39,7 @@ from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.sidepanel import SidePanel
 from packstation.ui.weight import WeightLabel
 from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
+from packstation.units import format_weight
 
 LOGGER = logging.getLogger(__name__)
 BACKGROUNDS = {
@@ -56,9 +63,8 @@ BOX_REMOVED_TEXT = "Take the box off the scale, then start the next carton"
 PANEL_TAB_WIDTH, PANEL_TAB_HEIGHT = 22, 96
 
 
-def kilograms(grams: float | None) -> str:
-    """Format grams as kilograms with three decimals."""
-    return "-- kg" if grams is None else f"{grams / 1000:.3f} kg"
+def weight_text(grams: float | None) -> str:
+    return "-- g" if grams is None else format_weight(grams)
 
 
 def pieces_text(packs: int, pieces: int) -> str:
@@ -102,7 +108,11 @@ def is_printed_reprint(state: StationState) -> bool:
 
 
 def reprint_button_text(state: StationState) -> str:
-    return "Reprint label (supervisor)" if is_printed_reprint(state) else "Print label"
+    if not is_printed_reprint(state):
+        return "Print label"
+    if state.reprints_left is None:
+        return "Reprint label (supervisor)"
+    return f"Reprint label ({state.reprints_left} left)"
 
 
 def label_failure_text(state: StationState) -> str:
@@ -174,7 +184,7 @@ VERDICT_TEXT = {
     "too_heavy": lambda state: f"Too heavy - remove about {abs(state.delta_g)} g",
     "in_range": lambda state: f"In range - hold steady {hold_seconds(state)} s",
     "accepted": lambda state: f"Pack {state.pack_count} accepted - remove it",
-    "carton_full": lambda _state: "Carton full - close it",
+    "carton_full": lambda _state: "Carton full - printing the label",
     "box_clear": lambda _state: (
         "Carton complete - clear the scale, close the box, then put the box on the scale"
     ),
@@ -190,6 +200,13 @@ VERDICT_TEXT = {
 }
 
 
+def opening_loose_text(opening: dict) -> str:
+    return (
+        f"Opening loose ({opening['at']}): packs {weight_text(opening['packs_g'])},"
+        f" pieces {weight_text(opening['pieces_g'])}"
+    )
+
+
 def range_text(state: StationState) -> str:
     """Target and accept window line, or why the buttons are off during a scale fault."""
     if state.verdict == "scale_unavailable" and state.box is not None:
@@ -200,9 +217,9 @@ def range_text(state: StationState) -> str:
         return box_range_text(state.box)
     if state.target_g is None or state.tolerance_g is None:
         return state.item_name
-    low = kilograms(state.target_g - state.tolerance_g)
-    high = kilograms(state.target_g + state.tolerance_g)
-    return f"{state.item_name}   Target {kilograms(state.target_g)}   (accept {low} - {high})"
+    low = weight_text(state.target_g - state.tolerance_g)
+    high = weight_text(state.target_g + state.tolerance_g)
+    return f"{state.item_name}   Target {weight_text(state.target_g)}   (accept {low} - {high})"
 
 
 BOX_SCALE_FAULT_TEXT = "only Void carton works until the scale is connected again"
@@ -212,11 +229,11 @@ def box_range_text(box: dict) -> str:
     """Expected box weight with its parts and the accept window, and since when the box waits
     (spec 4.2: a carton stuck in the box step shows `waiting since HH:MM`)."""
     expected = box["expected_g"]
-    low = f"{(expected - box['tolerance_g']) / 1000:.3f}"
-    high = kilograms(expected + box["tolerance_g"])
+    low = weight_text(expected - box["tolerance_g"])
+    high = weight_text(expected + box["tolerance_g"])
     text = (
-        f"Box {kilograms(expected)} = packs {kilograms(box['net_g'])}"
-        f" + packing {kilograms(box['packing_g'])}   (accept {low} - {high})"
+        f"Box {weight_text(expected)} = packs {weight_text(box['net_g'])}"
+        f" + packing {weight_text(box['packing_g'])}   (accept {low} - {high})"
     )
     if box.get("is_partial"):
         text += "   PARTIAL"
@@ -231,11 +248,34 @@ def box_waiting_text(box: dict) -> str:
     return f"Box waiting since {since}" if since else "Box waiting"
 
 
+def allow_button_text(state: StationState) -> str:
+    if state.roll_batch is None:
+        return "Allow weight (no roll open)"
+    return f"Allow weight ({state.allow_left} left)"
+
+
+def offline_text(state: StationState) -> str:
+    """ "Offline since 14:20 (35 min)"; plain "Offline" when the ERP never answered."""
+    if state.offline_since is None:
+        return "Offline"
+    minutes = (state.offline_s or 0) // 60
+    if minutes < 1:
+        gone = "under 1 min"
+    elif minutes < 60:
+        gone = f"{minutes} min"
+    elif minutes < 24 * 60:
+        gone = f"{minutes // 60} h {minutes % 60} min"
+    else:
+        days = minutes // (24 * 60)
+        gone = f"{days} day" if days == 1 else f"{days} days"
+    return f"Offline since {state.offline_since} ({gone})"
+
+
 def sync_text(state: StationState) -> str:
     """Discreet sync summary; empty when there is nothing to mention."""
     parts = []
     if not state.is_online:
-        parts.append("Offline")
+        parts.append(offline_text(state))
     if state.sync_pending:
         parts.append(f"{state.sync_pending} waiting to sync")
     if state.sync_failed:
@@ -250,10 +290,14 @@ OPERATOR_BUTTON_WIDTH = {False: 150, True: 170}
 LOG_OUT_HINT = "Log out"
 CONFIRM_LOG_OUT_HINT = "Tap again to log out"
 LOG_OUT_CONFIRM_S = 3.0
+AUTO_CLOSE_RETRY_S = 5.0
 SUPERVISOR_LOG_OUT_HINT = "Supervisor - Log out"
 # Confirmed by a supervisor unless one is logged in (or login is off); reprint only when printed.
-SUPERVISOR_COMMANDS = ("close_partial", "void", "accept_box", "skip_label", "reprint")
+SUPERVISOR_COMMANDS = (
+    "close_partial", "void", "accept_box", "skip_label", "reprint", "allow_weight"
+)
 REASON_TITLE = "Why accept this box?"
+PACK_REASON_TITLE = "Why allow this weight?"
 NOTICE_HINT = " - tap to hide"
 
 
@@ -319,11 +363,13 @@ class OperatorWindow(QWidget):
         self._listed_items: tuple | None = None
         self._devices_checked = False
         self._auto_closed: tuple | None = None
+        self._auto_closed_at = 0.0
         self.background = theme.GREY
         self._styled_background: str | None = None
         self.setWindowTitle("Weigh and pack station")
         self._build_main()
         self._build_item_list()
+        self._build_loose_overlay()
         self._build_side_panel()
         self.label_overlay = LabelOverlay(
             self,
@@ -458,7 +504,9 @@ class OperatorWindow(QWidget):
 
     def _build_side_panel(self) -> None:
         """Every carton action sits in the drawer; only a thin edge tab shows on the screen."""
-        self.close_button = make_button("Close carton and print label", 16)
+        self.allow_button = make_button("Allow weight", two_lines=True)
+        self.allow_button.hide()
+        self.loose_button = make_button("Loose count (shift end)", two_lines=True)
         self.close_early_button = make_button("Close early (supervisor)", two_lines=True)
         self.void_button = make_button("Void carton (supervisor)", two_lines=True)
         self.accept_box_button = make_button("Accept box (supervisor)", two_lines=True)
@@ -468,9 +516,10 @@ class OperatorWindow(QWidget):
         self.connect_button = make_button("Connect device")
         self.connect_button.clicked.connect(self._open_devices)
         self.connect_button.hide()
-        self.close_button.clicked.connect(lambda: self._send("close_carton"))
         self.reprint_button.clicked.connect(self._reprint)
         self.accept_box_button.clicked.connect(self._open_reasons)
+        self.allow_button.clicked.connect(self._open_pack_reasons)
+        self.loose_button.clicked.connect(self._open_loose)
         self.close_early_button.clicked.connect(lambda: self._ask("close_partial"))
         self.void_button.clicked.connect(lambda: self._ask("void"))
         self.skip_label_button.clicked.connect(lambda: self._ask("skip_label"))
@@ -480,7 +529,8 @@ class OperatorWindow(QWidget):
         self.panel_tab.clicked.connect(self._open_panel)
         self.side_panel = SidePanel(self)
         for button in (
-            self.close_button,
+            self.allow_button,
+            self.loose_button,
             self.close_early_button,
             self.void_button,
             self.accept_box_button,
@@ -497,20 +547,23 @@ class OperatorWindow(QWidget):
     def _blocking_overlay(self) -> bool:
         """A dialog or full screen that the drawer must never cover."""
         return any(overlay.isVisible() for overlay in (
-            self.item_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
+            self.item_overlay, self.loose_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
             self.devices_overlay, self.supervisor_overlay, self.login_overlay, self.stale_overlay,
             self.connecting_overlay,
         ))
 
     def _print_full_carton(self, state: StationState) -> None:
-        """A full carton closes and prints by itself, once; the drawer button stays for a retry."""
+        """A full carton closes and prints by itself, and asks again if the close did not happen."""
         if not self._allowed_actions(state)["close_carton"]:
             self._auto_closed = None
             return
         carton = (state.carton_code, state.pack_count)
-        if self._auto_closed == carton or self._is_busy or self._is_locked():
+        if self._is_busy or self._is_locked():
             return
-        self._auto_closed = carton
+        now = time.monotonic()
+        if self._auto_closed == carton and now - self._auto_closed_at < AUTO_CLOSE_RETRY_S:
+            return
+        self._auto_closed, self._auto_closed_at = carton, now
         self._send("close_carton")
 
     def _apply_width_mode(self) -> None:
@@ -558,13 +611,16 @@ class OperatorWindow(QWidget):
         self.reason_overlay.layout_.setContentsMargins(24, 12, 24, 12)
         layout = self.reason_overlay.layout_
         layout.setSpacing(8)
-        title = make_label(20, bold=True)
-        title.setText(REASON_TITLE)
-        layout.addWidget(title, 1)
+        self.reason_title = make_label(20, bold=True)
+        self.reason_title.setText(REASON_TITLE)
+        layout.addWidget(self.reason_title, 1)
+        self._reason_command = "accept_box"
         self.reason_buttons = []
         for reason in OVERRIDE_REASONS:
             button = make_button(reason, 18)
-            button.clicked.connect(lambda _checked=False, chosen=reason: self._choose_reason(chosen))
+            button.clicked.connect(
+                lambda _checked=False, chosen=button: self._choose_reason(chosen.text())
+            )
             self.reason_buttons.append(button)
             layout.addWidget(button)
         self.reason_cancel_button = make_button("Cancel", 18)
@@ -572,21 +628,94 @@ class OperatorWindow(QWidget):
         self.reason_cancel_button.clicked.connect(self.reason_overlay.hide)
         layout.addWidget(self.reason_cancel_button)
 
+    def _build_loose_overlay(self) -> None:
+        """Weigh the loose packs, then the loose pieces, at the end of a shift."""
+        self.loose_overlay = Overlay(self)
+        self.loose_overlay.layout_.setContentsMargins(24, 12, 24, 12)
+        layout = self.loose_overlay.layout_
+        layout.setSpacing(10)
+        self.loose_title = make_label(22, bold=True)
+        self.loose_weight = make_label(48, bold=True)
+        self.loose_save_button = make_button("Save", 20)
+        self.loose_none_button = make_button("None", 18)
+        self.loose_cancel_button = make_button("Cancel", 18)
+        self.loose_cancel_button.setObjectName("cancel")
+        self.loose_save_button.clicked.connect(lambda: self._take_loose(self._state.weight_g))
+        self.loose_none_button.clicked.connect(lambda: self._take_loose(0))
+        self.loose_cancel_button.clicked.connect(self._cancel_loose)
+        for widget in (self.loose_title, self.loose_weight, self.loose_save_button,
+                       self.loose_none_button, self.loose_cancel_button):
+            layout.addWidget(widget)
+        self._loose_weights: list[int] | None = None
+
+    def _open_loose(self) -> None:
+        if self._is_busy or self._state is None or self._state.box is not None:
+            return
+        self._loose_weights = []
+        self._send("loose_begin")
+        self._refresh_loose(self._state)
+        self.loose_overlay.show()
+        self.loose_overlay.raise_()
+
+    def _take_loose(self, grams: int | None) -> None:
+        if self._loose_weights is None or grams is None or self._is_busy:
+            return
+        self._loose_weights.append(max(0, grams))
+        if len(self._loose_weights) < 2:
+            self._refresh_loose(self._state)
+            return
+        packs_g, pieces_g = self._loose_weights
+        self._close_loose()
+        self._send("save_loose", packs_g=packs_g, pieces_g=pieces_g)
+
+    def _cancel_loose(self) -> None:
+        self._close_loose()
+        self._send("loose_cancel")
+
+    def _close_loose(self) -> None:
+        self._loose_weights = None
+        self.loose_overlay.hide()
+
+    def _refresh_loose(self, state: StationState) -> None:
+        if self._loose_weights is None:
+            return
+        what = ("packs", "pieces")[len(self._loose_weights)]
+        self.loose_title.setText(f"Put the loose {what} on the scale")
+        self.loose_weight.setText(weight_text(state.weight_g))
+        self.loose_save_button.setText(f"Save loose {what}")
+        self.loose_save_button.setEnabled((state.weight_g or 0) > 0)
+        self.loose_none_button.setText(f"No loose {what}")
+
     def _open_reasons(self) -> None:
         state = self._state
         if state is None or self._is_busy or not self._allowed_actions(state)["accept_box"]:
             return
         self._override_weight_g = state.box["steady_g"]
+        self._show_reasons("accept_box", REASON_TITLE, OVERRIDE_REASONS)
+
+    def _open_pack_reasons(self) -> None:
+        state = self._state
+        if state is None or self._is_busy or not self._allowed_actions(state)["allow_weight"]:
+            return
+        self._override_weight_g = state.allow_weight_g
+        self._show_reasons("allow_weight", PACK_REASON_TITLE, PACK_REASONS)
+
+    def _show_reasons(self, command: str, title: str, reasons: tuple[str, ...]) -> None:
+        self._reason_command = command
+        self.reason_title.setText(title)
+        for button, reason in zip(self.reason_buttons, reasons, strict=True):
+            button.setText(reason)
         self.reason_overlay.show()
         self.reason_overlay.raise_()
 
     def _choose_reason(self, reason: str) -> None:
         self.reason_overlay.hide()
         self._override_reason = reason
-        self._ask("accept_box")
+        self._ask(self._reason_command)
 
     def _refresh_reasons(self, state: StationState) -> None:
-        if self.reason_overlay.isVisible() and not self._is_still_allowed("accept_box", state):
+        command = self._reason_command
+        if self.reason_overlay.isVisible() and not self._is_still_allowed(command, state):
             self.reason_overlay.hide()
             self._show_notice(NO_LONGER_AVAILABLE)
 
@@ -898,10 +1027,15 @@ class OperatorWindow(QWidget):
     def _fill_labels(self, state: StationState) -> None:
         self.status_label.setText(status_text(state))
         self._apply_status_font()
-        self.weight_label.setText(kilograms(state.weight_g))
-        self.range_label.setText(range_text(state))
+        self.weight_label.setText(weight_text(state.weight_g))
+        is_opening = state.opening_loose is not None and state.pack_count == 0
+        text = opening_loose_text(state.opening_loose) if is_opening else range_text(state)
+        if state.job_card and text:
+            text += f"\nJob card {state.job_card}"
+        self.range_label.setText(text)
         self._fill_hold_bar(state)
         self.sync_label.setText(sync_text(state))
+        self._refresh_loose(state)
         self.sync_label.setVisible(bool(self.sync_label.text()))
         self.config_label.setText(config_age_text(state.config_age_s))
         if not self.notice_timer.isActive():
@@ -955,27 +1089,31 @@ class OperatorWindow(QWidget):
             "skip_label": state.is_label_unprinted,
             "select_item": len(state.items) > 1 and state.item_switch_blocked is None,
             "accept_box": in_box_step and state.box.get("steady_g") is not None and has_scale,
+            "allow_weight": state.allow_weight_g is not None and not in_box_step and has_scale,
         }
 
     def _update_buttons(self, state: StationState) -> None:
         allowed = self._allowed_actions(state)
         is_idle = not self._is_busy and not self._is_stale
         self.operator_button.setEnabled(not self._is_stale)
-        for button in (self.close_button, self.close_early_button, self.void_button):
+        for button in (self.close_early_button, self.void_button):
             button.setVisible(not allowed["skip_label"])
         if state.box is not None:
-            self.close_button.hide()
             self.close_early_button.hide()
         self.skip_label_button.setVisible(allowed["skip_label"])
         self.skip_label_button.setEnabled(allowed["skip_label"] and is_idle)
-        self.close_button.setEnabled(allowed["close_carton"] and is_idle)
         self.close_early_button.setEnabled(allowed["close_partial"] and is_idle)
         self.void_button.setEnabled(allowed["void"] and is_idle)
+        self.allow_button.setVisible(state.allow_left is not None)
+        if state.allow_left is not None:
+            self.allow_button.setText(allow_button_text(state))
+        self.allow_button.setEnabled(allowed["allow_weight"] and is_idle)
         self.accept_box_button.setVisible(allowed["accept_box"])
         self.accept_box_button.setEnabled(allowed["accept_box"] and is_idle)
         self.reprint_button.setText(reprint_button_text(state))
         self.reprint_button.setVisible(allowed["reprint"])
-        self.reprint_button.setEnabled(allowed["reprint"] and is_idle)
+        is_used_up = state.reprints_left == 0 and not state.is_label_unprinted
+        self.reprint_button.setEnabled(allowed["reprint"] and is_idle and not is_used_up)
         self.refresh_button.setEnabled(is_idle and not self._is_refreshing)
         self.refresh_button.setText("Refreshing..." if self._is_refreshing else "Refresh")
         self.login_overlay.set_refreshing(self._is_refreshing, enabled=not self._is_busy)
@@ -1083,6 +1221,9 @@ class OperatorWindow(QWidget):
             # reading and keeps the last one while the reading moves.
             self._override_weight_g = state.box.get("steady_g") or self._override_weight_g
             text = override_confirmation_text(state, self._override_weight_g)
+        elif self._pending_command == "allow_weight":
+            self._override_weight_g = state.allow_weight_g or self._override_weight_g
+            text = allow_confirmation_text(state, self._override_weight_g)
         else:
             text = confirmation_text(self._pending_command, state, self._confirmation_step)
         self.confirmation_text.setText(text)
@@ -1105,7 +1246,7 @@ class OperatorWindow(QWidget):
     def _command_fields(self, command: str | None) -> dict:
         if command == "select_item":
             return {"item": self._pending_item}
-        if command == "accept_box":
+        if command in ("accept_box", "allow_weight"):
             return {"reason": self._override_reason, "weight_g": self._override_weight_g}
         return dict(COMMAND_FIELDS.get(command, {}))
 
@@ -1147,9 +1288,18 @@ def override_confirmation_text(state: StationState, weight_g: int | None = None)
     else:
         verdict = f"{abs(difference)} g {'heavy' if difference > 0 else 'light'}"
     return (
-        f"Accept this box at {kilograms(weight)}?"
-        f"\nExpected {kilograms(expected)} - the box is {verdict}."
-        f"\nThe label will print {kilograms(weight)}."
+        f"Accept this box at {weight_text(weight)}?"
+        f"\nExpected {weight_text(expected)} - the box is {verdict}."
+        f"\nThe label will print {weight_text(weight)}."
+    )
+
+
+def allow_confirmation_text(state: StationState, weight_g: int) -> str:
+    left = state.allow_left or 0
+    return (
+        f"Count this pack at {weight_text(weight_g)}?"
+        f"\nTarget {weight_text(state.target_g)} - outside the accepted range."
+        f"\n{left} allowed {'pack' if left == 1 else 'packs'} left on roll {state.roll_batch}."
     )
 
 
@@ -1159,8 +1309,10 @@ def supervisor_title(command: str, fields: dict, state: StationState) -> str:
         choice = describe(DeviceChoice(fields.get("kind"), fields.get("port")))
         return f"Change the {fields.get('device')} to {choice}"
     code = unbroken(state.carton_code)
+    if command == "allow_weight":
+        return f"Allow a pack of {weight_text(fields.get('weight_g'))}"
     if command == "accept_box":
-        return f"Accept the box at {kilograms(fields.get('weight_g'))}"
+        return f"Accept the box at {weight_text(fields.get('weight_g'))}"
     if command == "close_partial":
         return f"Close the carton early ({state.pack_count} of {state.packs_per_carton} packs)"
     if command == "void":

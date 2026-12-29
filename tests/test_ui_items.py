@@ -98,7 +98,7 @@ def test_tapping_the_picker_lists_every_item_with_its_target(window, client):
     assert [choice.item for choice in window.item_choices] == ["RICE-4500", "BEANS-1000"]
     beans = choice_for(window, "BEANS-1000")
     assert beans.name_text == "Kidney Beans 1 kg"
-    assert beans.detail_text == "Target 1.000 kg +- 0.020 - 4 packs of 12"
+    assert beans.detail_text == "Target 1.000 kg +- 20 g - 4 packs of 12"
     assert choice_for(window, "RICE-4500").detail_text.startswith("Now packing - Target 4.500 kg")
     assert all(choice.height() >= theme.TOUCH_HEIGHT for choice in window.item_choices)
     assert client.commands == []
@@ -111,14 +111,14 @@ def test_choosing_an_item_asks_for_confirmation_then_sends_select_item(window, c
 
     assert not window.item_overlay.isVisible()
     assert window.confirmation_overlay.isVisible()
-    assert window.confirmation_text.text() == "Switch to Kidney Beans 1 kg?\nTarget 1.000 kg +- 0.020"
+    assert window.confirmation_text.text() == "Switch to Kidney Beans 1 kg?\nTarget 1.000 kg +- 20 g"
     assert client.commands == []
     window.confirm_button.click()
     assert client.payloads == [{"cmd": "select_item", "item": "BEANS-1000"}]
 
 
 def test_switch_text_names_the_item_with_target_and_tolerance():
-    assert switch_text(RICE) == "Switch to Basmati 4.5 kg?\nTarget 4.500 kg +- 0.100"
+    assert switch_text(RICE) == "Switch to Basmati 4.5 kg?\nTarget 4.500 kg +- 100 g"
 
 
 def test_cancelling_the_switch_sends_nothing(window, client):

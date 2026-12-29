@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QLabel, QPushButton, QWidget
 from packstation.ipc import IpcServer
 from packstation.service import BOX_CHANGED, OVERRIDE_REASONS, VOID_REASON, StationState
 from packstation.ui import theme
-from packstation.ui.app import SKIP_REASON, OperatorWindow
+from packstation.ui.app import SKIP_REASON, OperatorWindow, sync_text
 from packstation.ui.client import StationClient
 from packstation.ui.packets import WAITING_TEXT, PacketTable
 
@@ -122,27 +122,26 @@ def test_scale_unavailable_shows_not_connected_and_disables_close(window, client
     show(client, verdict="scale_unavailable", weight_g=None, pack_count=10)
 
     assert window.status_label.text() == "Scale not connected"
-    assert window.weight_label.text() == "-- kg"
+    assert window.weight_label.text() == "-- g"
     assert window.background == theme.SCALE_FAULT
-    for button in (window.close_button, window.close_early_button, window.void_button):
+    for button in (window.close_early_button, window.void_button):
         assert not button.isEnabled()
 
 
-def test_close_button_enabled_only_when_full(window, client):
-    show(client, verdict="accepted", pack_count=9)
-    assert not window.close_button.isEnabled()
-    settle(window, client, verdict="carton_full", pack_count=10)
-
-    assert window.close_button.isEnabled()
-    assert window.background == theme.BLUE
-    assert window.status_label.text() == "Carton full - close it"
-
-
-def test_close_button_sends_command(window, client, qtbot):
+def test_a_full_carton_has_no_close_button_and_says_it_is_printing(window, client):
     show(client, verdict="carton_full", pack_count=10)
-    window.close_button.click()
 
+    assert not hasattr(window, "close_button")
+    assert window.background == theme.BLUE
+    assert window.status_label.text() == "Carton full - printing the label"
     assert client.commands == ["close_carton"]
+
+
+def test_a_refused_close_is_sent_again(window, client, monkeypatch):
+    monkeypatch.setattr("packstation.ui.app.AUTO_CLOSE_RETRY_S", 0.0)
+    settle(window, client, verdict="carton_full", pack_count=10, carton_code="C1")
+
+    assert client.commands == ["close_carton", "close_carton"]
 
 
 def test_close_early_requires_confirmation(window, client):
@@ -347,7 +346,6 @@ def test_command_failure_is_shown(window, client):
 
 def test_buttons_are_touch_sized(window):
     for button in (
-        window.close_button,
         window.close_early_button,
         window.void_button,
         window.reprint_button,
@@ -730,7 +728,7 @@ def test_screen_shows_station_not_responding_when_no_state_arrives(window, clien
 
     qtbot.waitUntil(window.stale_overlay.isVisible, timeout=2000)
     assert "Station not responding" in window.stale_text.text()
-    for button in (window.close_button, window.void_button, window.reprint_button,
+    for button in (window.void_button, window.reprint_button,
                    window.skip_label_button):
         assert not button.isEnabled()
     show(client, pack_count=4)
@@ -1105,7 +1103,7 @@ def test_box_range_line_shows_expected_net_and_packing(window, client):
     show_box(client, verdict="box_empty", weight_g=0)
 
     assert window.range_label.text() == (
-        "Box 10.350 kg = packs 10.000 kg + packing 0.350 kg   (accept 10.300 - 10.400 kg)"
+        "Box 10.350 kg = packs 10.000 kg + packing 350 g   (accept 10.300 kg - 10.400 kg)"
         "   waiting since 10:15"
     )
     show_box(client, verdict="box_empty", weight_g=0, box={"is_partial": True})
@@ -1116,7 +1114,7 @@ def test_box_range_line_shows_expected_net_and_packing(window, client):
 def test_no_close_or_print_button_during_the_box_step(window, client, verdict):
     show_box(client, verdict=verdict, weight_g=10300, delta_g=50, hold_total_ms=3000)
 
-    for button in (window.close_button, window.close_early_button, window.reprint_button):
+    for button in (window.close_early_button, window.reprint_button):
         assert not button.isVisible(), button.text()
 
 
@@ -1148,11 +1146,10 @@ def test_the_box_step_shows_since_when_the_box_waits(window, client):
     assert "waiting since" not in window.range_label.text()
 
 
-def test_close_button_stays_for_an_item_without_box_weigh(window, client):
+def test_close_early_stays_beside_a_full_carton_without_box_weigh(window, client):
     settle(window, client, verdict="carton_full", pack_count=10)
 
-    assert window.close_button.isVisibleTo(window.side_panel)
-    assert window.close_button.isEnabled()
+    assert client.commands == ["close_carton"]
     assert window.close_early_button.isVisibleTo(window.side_panel)
 
 
@@ -1471,3 +1468,80 @@ def test_supervisor_button_texts_fit_with_wide_fonts(wide_window, client, qtbot,
     show_heavy_box(client, **OPERATOR)
     assert_fits(wide_window, qtbot)
     assert_button_text_fits(wide_window.accept_box_button)
+
+
+@pytest.mark.parametrize("changes, text", [
+    ({"offline_since": None, "offline_s": None}, "Offline"),
+    ({"offline_since": "14:20", "offline_s": 20}, "Offline since 14:20 (under 1 min)"),
+    ({"offline_since": "14:20", "offline_s": 35 * 60}, "Offline since 14:20 (35 min)"),
+    ({"offline_since": "14:20", "offline_s": 2 * 3600 + 300}, "Offline since 14:20 (2 h 5 min)"),
+    ({"offline_since": "27 Dec 14:20", "offline_s": 3 * 86400}, "Offline since 27 Dec 14:20 (3 days)"),
+])
+def test_offline_indicator_says_how_long(changes, text):
+    assert sync_text(replace(BASE_STATE, is_online=False, **changes)) == text
+
+
+OFFERED = {"verdict": "too_heavy", "weight_g": 1025, "pack_count": 3, "allow_left": 2,
+           "allow_weight_g": 1025, "roll_batch": "R-001"}
+
+
+def test_the_allow_button_is_hidden_until_the_erp_turns_it_on(window, client):
+    show(client, verdict="accepted", pack_count=3)
+
+    assert not window.allow_button.isVisibleTo(window.side_panel)
+
+
+def test_the_allow_button_shows_what_is_left_and_why_it_is_off(window, client):
+    show(client, **{**OFFERED, "allow_weight_g": None})
+    assert window.allow_button.text() == "Allow weight (2 left)"
+    assert not window.allow_button.isEnabled()
+
+    show(client, **{**OFFERED, "roll_batch": None, "allow_weight_g": None})
+    assert window.allow_button.text() == "Allow weight (no roll open)"
+
+
+def test_allowing_a_weight_asks_why_confirms_and_sends_it(window, client):
+    show(client, **OFFERED)
+    window.allow_button.click()
+    assert window.reason_title.text() == "Why allow this weight?"
+    window.reason_buttons[0].click()
+    assert "Count this pack at 1.025 kg?" in window.confirmation_text.text()
+    window.confirm_button.click()
+
+    assert client.commands == ["allow_weight"]
+
+
+def test_the_reprint_button_says_how_many_are_left(window, client):
+    closed = {"is_carton_closed": True, "carton_code": "C1", "can_reprint": True}
+    show(client, **closed, reprints_left=1)
+    assert window.reprint_button.text() == "Reprint label (1 left)"
+    assert window.reprint_button.isEnabled()
+
+    show(client, **closed, reprints_left=0)
+    assert not window.reprint_button.isEnabled()
+
+
+def test_the_loose_count_weighs_packs_then_pieces_and_sends_both(window, client):
+    show(client, verdict="empty", weight_g=0)
+    window.loose_button.click()
+    assert window.loose_overlay.isVisible()
+    assert not window.loose_save_button.isEnabled()
+
+    window.busy_timer.stop()
+    show(client, verdict="empty", weight_g=350, loose_active=True)
+    assert window.loose_title.text() == "Put the loose packs on the scale"
+    window.loose_save_button.click()
+    window.busy_timer.stop()
+    show(client, verdict="empty", weight_g=0, loose_active=True)
+    assert window.loose_title.text() == "Put the loose pieces on the scale"
+    window.loose_none_button.click()
+
+    assert client.commands[0] == "loose_begin"
+    assert client.commands[-1] == "save_loose"
+    assert not window.loose_overlay.isVisible()
+
+
+def test_the_opening_loose_balance_is_shown_before_the_first_pack(window, client):
+    show(client, verdict="empty", opening_loose={"packs_g": 350, "pieces_g": 40, "at": "29 Dec 19:55"})
+
+    assert window.range_label.text() == "Opening loose (29 Dec 19:55): packs 350 g, pieces 40 g"

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 EMPTY_BELOW_G = 50
+OUTSIDE_HOLD_MS = 1000  # how long an out-of-range pack must be steady to be offered
 HOLD_MS = 1000  # PackCounter's parameter default; the service passes the item's pack hold
 DEFAULT_STABLE_BAND_G = 10  # two 5 g divisions of the OPAL scale
 DEFAULT_PACK_HOLD_S = 10
@@ -138,6 +139,7 @@ class PackCounter:
         self._awaiting_empty = False
         self._platform_loaded = False
         self._steady = SteadyHold(DEFAULT_STABLE_BAND_G, clock)
+        self._outside = SteadyHold(DEFAULT_STABLE_BAND_G, clock)
         self.set_stable_band(stable_band_g)
 
     @property
@@ -146,7 +148,7 @@ class PackCounter:
 
     def set_stable_band(self, band_g: int) -> None:
         """How far a reading of the hold may be from its centre (at most tolerance / 2)."""
-        self._steady.band_g = _band(band_g, self._tolerance_g)
+        self._steady.band_g = self._outside.band_g = _band(band_g, self._tolerance_g)
 
     @property
     def accepted_packs(self) -> list[int]:
@@ -175,7 +177,11 @@ class PackCounter:
     def _judge(self, weight_g: int, is_stable: bool) -> Verdict:
         delta_g = self._target_g - weight_g
         if abs(delta_g) > self._tolerance_g:
-            self._restart_hold()
+            self._steady.restart()
+            if is_stable and not self._awaiting_empty:
+                self._outside.add(weight_g)
+            else:
+                self._outside.restart()
             state = State.TOO_LIGHT if delta_g > 0 else State.TOO_HEAVY
             return Verdict(state, delta_g)
         if self._awaiting_empty:
@@ -185,8 +191,19 @@ class PackCounter:
             return self._in_range(self._hold_ms)
         return self._hold(weight_g)
 
+    def steady_outside_g(self) -> int | None:
+        """The weight of a pack outside the window that has been steady for a second, else None."""
+        if self._outside.held_ms < OUTSIDE_HOLD_MS or self._outside.is_drifting():
+            return None
+        return round(self._outside.mean_g())
+
+    def accept_outside(self, weight_g: int) -> None:
+        """Count a pack outside the window, on a supervisor's say-so."""
+        self._accept(weight_g)
+
     def _restart_hold(self) -> None:
         self._steady.restart()
+        self._outside.restart()
 
     def _hold(self, weight_g: int) -> Verdict:
         self._steady.add(weight_g)

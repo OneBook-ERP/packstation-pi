@@ -79,11 +79,21 @@ class SyncWorker:
         self._push_due = self._config_due = 0.0
         self.retry_delay_s = 0
         self.config_retry_delay_s = 0
-        self.last_attempt_succeeded: bool | None = None
+        self._last_attempt_succeeded: bool | None = None
         self._label_taken: str | None = None
         self._label_endpoint_missing = False
         self._box_warned = False
         self._telemetry = telemetry
+
+    @property
+    def last_attempt_succeeded(self) -> bool | None:
+        return self._last_attempt_succeeded
+
+    @last_attempt_succeeded.setter
+    def last_attempt_succeeded(self, succeeded: bool) -> None:
+        self._last_attempt_succeeded = succeeded
+        if succeeded:
+            self._store.mark_online()
 
     def push_pending(self) -> int:
         """Send unsynced cartons oldest first, then later reprints; stop at a transient failure."""
@@ -100,7 +110,45 @@ class SyncWorker:
         if self.push_labels() == STOP:
             return synced
         self.push_reprints()
+        self.push_loose()
         return synced
+
+    def push_loose(self) -> None:
+        """Send the loose counts; an ERP app without receive_loose keeps them waiting."""
+        for count in self._store.unsynced_loose():
+            if self._stop.is_set() or self._push_loose_count(count) != SYNCED:
+                return
+
+    def _push_loose_count(self, count: dict) -> str:
+        body = {"count": {
+            # The station's row number and time: the same count posted twice is stored once.
+            "uid": f"{self._config.station_code}-{count['id']}-{count['counted_at']}",
+            "station_code": self._config.station_code,
+            "counted_at": count["counted_at"],
+            "operator_id": count["operator_id"],
+            "item": count["item"],
+            "roll_run": count["roll_run"],
+            "packs_weight_g": count["packs_g"],
+            "pieces_weight_g": count["pieces_g"],
+        }}
+        try:
+            reply = self._request("post", "receive_loose", body)
+        except requests.RequestException as error:
+            LOGGER.warning("Loose count not sent: %s", self._describe(error))
+            return self._back_off()
+        status = reply.status_code
+        if status == 404:
+            return MISSING
+        if status >= 500 or status in AUTH_STATUSES or status in TRANSIENT_STATUSES:
+            LOGGER.warning("ERP returned %s for a loose count", status)
+            return self._back_off()
+        if status != 200:
+            LOGGER.error("ERP rejected a loose count with %s, not retried: %s",
+                         status, getattr(reply, "text", "")[:EXCERPT_LIMIT])
+        self._store.mark_loose_synced(count["id"])
+        self.retry_delay_s = 0
+        self.last_attempt_succeeded = True
+        return SYNCED
 
     def push_labels(self) -> str | None:
         """Tell the ERP the label outcome of cartons it already has (update_label).
@@ -227,6 +275,7 @@ class SyncWorker:
         self.last_attempt_succeeded = True
         self._store.save_item_config(vars(item_config))
         self._store.save_item_list([vars(item) for item in items])
+        self._store.save_limits(read_limits(reply.json()["message"]))
         self._store.mark_config_pulled()
         return item_config
 
@@ -400,6 +449,30 @@ def parse_station_config(reply) -> tuple[ItemConfig, list[ItemConfig]]:
     return default, items
 
 
+def read_limits(message: dict) -> dict:
+    """The supervisor limits and the open roll; an ERP without them, or a bad value, leaves the
+    feature off rather than failing the pull."""
+    limits = {}
+    for key in ("allow_weight_per_roll", "allow_weight_extra_g", "reprint_limit_per_shift"):
+        value = message.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            limits[key] = value
+    roll = message.get("roll")
+    if isinstance(roll, dict) and isinstance(roll.get("name"), str):
+        limits["roll"] = {"name": roll["name"], "batch_no": str(roll.get("batch_no") or "")}
+        if isinstance(roll.get("job_card"), str):
+            limits["roll"]["job_card"] = roll["job_card"]
+    if message.get("needs_job_card") is True:
+        limits["needs_job_card"] = True
+    shifts = message.get("shifts")
+    if isinstance(shifts, list):
+        limits["shifts"] = [
+            [str(shift.get("from_time")), str(shift.get("to_time"))]
+            for shift in shifts if isinstance(shift, dict)
+        ]
+    return limits
+
+
 def read_item_config(message: dict) -> ItemConfig:
     return ItemConfig(
         item=message["item"],
@@ -507,6 +580,16 @@ def _rounded(grams: float | None) -> int | None:
     return None if grams is None else round(grams)
 
 
+def pack_override_fields(pack) -> dict:
+    """Why and by whom a pack outside the window was counted; empty for an ordinary pack."""
+    if pack.override_reason is None:
+        return {}
+    return {
+        "override_reason": pack.override_reason,
+        "override_supervisor": pack.override_supervisor,
+    }
+
+
 def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
     """Build the receive_carton payload for a closed carton (with its label once done)."""
     weights = [round(pack.weight_g) for pack in carton.packs]
@@ -530,7 +613,8 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
         "closed_by_id": carton.closed_by_id,
         **box_fields(carton),
         "packs": [
-            {"sequence": number, "weight_grams": weight, "weighed_at": pack.weighed_at}
+            {"sequence": number, "weight_grams": weight, "weighed_at": pack.weighed_at,
+             **pack_override_fields(pack)}
             for number, (pack, weight) in enumerate(zip(carton.packs, weights), start=1)
         ],
     }

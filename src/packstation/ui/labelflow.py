@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 
+from packstation.units import format_weight
+
 CLOSING, PRINTING, PRINTED, FAILED = "closing", "printing", "printed", "failed"
 MIN_STAGE_S = 1.2
 PRINTED_HOLD_S = 6.0
@@ -230,7 +232,7 @@ def preview_lines(job: dict) -> tuple[str, str, str, str, str]:
     except (KeyError, TypeError, ValueError):
         closed = ""
     try:
-        weight = f"{job['total_weight_g'] / 1000:.3f} kg"
+        weight = format_weight(job["total_weight_g"])
     except (KeyError, TypeError):
         weight = ""
     return (str(job.get("code") or ""), str(job.get("item_name") or ""), count, weight, closed)

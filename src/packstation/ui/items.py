@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from packstation.ui import theme
+from packstation.units import format_weight
 
 CHANGE_HINT = "Change item"
 SCROLLBAR_WIDTH = 28
@@ -20,8 +21,9 @@ CHOICE_MARGIN_X, CHOICE_MARGIN_Y = 14, 6
 
 
 def target_text(entry: dict) -> str:
-    """Target and tolerance in kilograms, e.g. "Target 4.500 kg +- 0.100"."""
-    return f"Target {entry['target_g'] / 1000:.3f} kg +- {entry['tolerance_g'] / 1000:.3f}"
+    """Target and tolerance, e.g. "Target 500 g +- 20 g"."""
+    target, tolerance = format_weight(entry["target_g"]), format_weight(entry["tolerance_g"])
+    return f"Target {target} +- {tolerance}"
 
 
 def item_detail(entry: dict, is_active: bool) -> str:

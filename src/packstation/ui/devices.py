@@ -33,6 +33,7 @@ from packstation.ui import theme
 from packstation.ui.items import ElideLabel
 from packstation.ui.login import PinPad
 from packstation.ui.widgets import FitButton, Overlay, make_button, make_label
+from packstation.units import format_weight
 
 STATE_WORDS = {
     "connected": "Connected",
@@ -75,10 +76,6 @@ def needs_attention(devices: list[dict]) -> bool:
 
 def scale_is_real(devices: list[dict]) -> bool:
     return any(entry["device"] == SCALE and entry["kind"] != SIMULATED for entry in devices)
-
-
-def kilograms(grams: int) -> str:
-    return f"{grams / 1000:.3f} kg"
 
 
 class DeviceRow(QFrame):
@@ -583,7 +580,7 @@ class DevicesOverlay(Overlay):
         if status["device"] == SCALE:
             is_reading = status["state"] in ("connected", SIMULATED)
             if is_reading and state.weight_g is not None:
-                return f"Reading now: {kilograms(state.weight_g)}", True
+                return f"Reading now: {format_weight(state.weight_g)}", True
             if status["state"] == SIMULATED:
                 return SIMULATED_DETAIL[SCALE], True
             return status["reason"] or "", True
@@ -637,7 +634,7 @@ class DevicesOverlay(Overlay):
             return f"{name} test failed: {reply.get('error')}"
         if "weight_g" in reply:
             steadiness = "steady" if reply.get("is_stable") else "settling"
-            return f"Scale test: {kilograms(reply['weight_g'])} ({steadiness})"
+            return f"Scale test: {format_weight(reply['weight_g'])} ({steadiness})"
         if reply.get("simulated"):
             return "Simulated printer: nothing printed"
         return "Test label sent to the printer"

@@ -61,7 +61,7 @@ def heavy_box(rig):
 def test_the_matrix_constants():
     assert OVERRIDE_REASONS == ("Different carton or cover used", "Box damaged or wet",
                                 "Packs re-checked by hand", "Other - supervisor will explain")
-    assert SUPERVISOR_COMMANDS == {"close_partial", "void", "accept_box", "skip_label",
+    assert SUPERVISOR_COMMANDS == {"close_partial", "void", "accept_box", "skip_label", "allow_weight",
                                    "scan_devices", "test_device", "set_device", "pairing_pin",
                                    "pairing_cancel"}
     assert not {"scan_devices", "pairing_pin", "pairing_cancel"} & COMMANDS_WHILE_LOCKED

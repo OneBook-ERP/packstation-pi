@@ -6,6 +6,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+from packstation.units import format_weight
+
 DOTS_PER_INCH = 203
 MM_PER_INCH = 25.4
 DEFAULT_LABEL_WIDTH_MM = 100
@@ -182,11 +184,6 @@ def sanitize_text(text: str) -> str:
     printable = "".join(c if c.isprintable() else " " for c in text)
     stripped = "".join(c for c in printable if c not in FORBIDDEN_CHARACTERS)
     return stripped.encode("ascii", errors="replace").decode("ascii")
-
-
-def format_weight(total_weight_g: int) -> str:
-    """Weight in kilograms with three decimals."""
-    return f"{total_weight_g / 1000:.3f} kg"
 
 
 def qr_modules(data: str) -> int:

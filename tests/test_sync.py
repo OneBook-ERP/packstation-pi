@@ -99,6 +99,10 @@ class FakeErp:
                     return self._reply(*erp.reprint_reply(body))
                 if self.path.endswith("update_label"):
                     return self._reply(*erp.label_reply(body))
+                if self.path.endswith("receive_loose"):
+                    if erp.old_app:
+                        return self._reply(404, {"exc": "no such method"})
+                    return self._reply(200, {"message": {"uid": body["count"]["uid"]}})
                 carton = body["carton"]
                 if carton["carton_code"] in erp.carton_replies:
                     return self._reply(*erp.carton_replies[carton["carton_code"]])
@@ -1275,3 +1279,56 @@ def test_an_older_erp_reply_without_box_weighed_is_logged_once_and_the_carton_is
     assert all(row["box_weighed"] is True for row in erp.saved.values())
     warning = "The ERP did not store the box weight (older ob_packstation app)"
     assert caplog.text.count(warning) == 1
+
+
+def test_every_answer_from_the_erp_records_when_the_station_was_last_online(erp, store, tmp_path):
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+    assert store.last_online_at() is None
+
+    worker.pull_config()
+    first = store.last_online_at()
+    assert first is not None
+
+    erp.config_status = 503
+    worker.pull_config()
+    assert store.last_online_at() == first
+
+
+def test_a_loose_count_is_sent_once(erp, store, tmp_path):
+    store.add_loose(350, 40, "OP001", "RICE-1KG", None)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    worker.push_pending()
+    worker.push_pending()
+
+    sent = [request[2] for request in erp.requests if request[0].endswith("receive_loose")]
+    assert len(sent) == 1
+    count = sent[0]["count"]
+    assert (count["packs_weight_g"], count["pieces_weight_g"], count["operator_id"]) == (350, 40, "OP001")
+    assert count["station_code"] == "S1"
+    assert count["uid"].startswith("S1-")
+
+
+def test_an_erp_without_loose_counts_keeps_them_waiting(erp, store, tmp_path):
+    erp.old_app = True
+    store.add_loose(350, 0, None, "RICE-1KG", None)
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+
+    assert len(store.unsynced_loose()) == 1
+
+
+def test_limits_and_the_open_roll_are_cached_with_the_config(erp, store, tmp_path):
+    erp.config_message = {
+        **CONFIG_REPLY, "allow_weight_per_roll": 3, "allow_weight_extra_g": 20,
+        "reprint_limit_per_shift": 2, "needs_job_card": True,
+        "shifts": [{"from_time": "9:00:00", "to_time": "20:00:00"}],
+        "roll": {"name": "RUN-1", "batch_no": "R1", "job_card": "JC-1"},
+    }
+    SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert store.limits() == {
+        "allow_weight_per_roll": 3, "allow_weight_extra_g": 20, "reprint_limit_per_shift": 2,
+        "needs_job_card": True, "shifts": [["9:00:00", "20:00:00"]],
+        "roll": {"name": "RUN-1", "batch_no": "R1", "job_card": "JC-1"},
+    }

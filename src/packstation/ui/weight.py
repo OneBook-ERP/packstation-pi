@@ -45,12 +45,13 @@ class WeightLabel(QLabel):
         return number, unit
 
     def _measure(self, size: float) -> tuple[int, int]:
-        """Width and digit height of the reading at a digit size."""
+        """Width of the reading at a digit size, and its height down to the unit's descender."""
         number, unit = self._parts()
         digits = QFontMetrics(theme.font(size, bold=True))
         small = QFontMetrics(theme.font(size * UNIT_SHARE, bold=True))
         width = digits.horizontalAdvance(number) + small.horizontalAdvance(unit)
-        return width + int(size * GAP_SHARE), digits.capHeight()
+        rise = max(digits.capHeight(), -digits.tightBoundingRect(number).top())  # 0, 2 overshoot
+        return width + int(size * GAP_SHARE), rise + small.descent()
 
     def drawn_size(self) -> tuple[int, int]:
         return self._measure(self.font().pointSizeF() / theme.FONT_SCALE)
@@ -73,7 +74,8 @@ class WeightLabel(QLabel):
         width, height = self._measure(size)
         room = self.contentsRect()
         left = room.x() + (room.width() - width) // 2
-        baseline = room.y() + (room.height() + height) // 2
+        descent = QFontMetrics(theme.font(size * UNIT_SHARE, bold=True)).descent()
+        baseline = room.y() + (room.height() + height) // 2 - descent
         painter = QPainter(self)
         painter.setPen(QColor("white"))
         painter.setFont(self.font())

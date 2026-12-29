@@ -45,11 +45,13 @@ from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.scale.simulated import SimulatedScale
+from packstation.shifts import shift_start
 from packstation.store import (
     BoxOverride,
     CartonRecord,
     CartonStore,
     JournalEvent,
+    PackOverride,
     complete_item_config,
     config_value,
 )
@@ -78,11 +80,20 @@ COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
 )
 # Checked in the service (spec 4.4): a logged-in supervisor, or a supervisor's PIN or badge sent
 # with the command. A reprint of a printed label is checked too (see _needs_supervisor).
-SUPERVISOR_COMMANDS = frozenset({"close_partial", "void", "accept_box", "skip_label",
+SUPERVISOR_COMMANDS = frozenset({"close_partial", "void", "accept_box", "skip_label", "allow_weight",
                                  "scan_devices", "test_device", "set_device", "pairing_pin",
                                  "pairing_cancel"})
 OVERRIDE_REASONS = ("Different carton or cover used", "Box damaged or wet",
                     "Packs re-checked by hand", "Other - supervisor will explain")
+PACK_REASONS = ("Material variation", "Foil thickness differs", "Packs checked by hand",
+                "Other - supervisor will explain")
+NO_ROLL = "No roll is open on this machine"
+NO_ALLOWED_PACKS = "No allowed packs left on this roll"
+PACK_NOT_OFFERED = "The pack is not steady, or too far outside the range"
+LOOSE_MESSAGE = "Weighing loose stock - packs are not counted"
+LOOSE_TIMEOUT_S = 300.0
+LOOSE_LIMIT_G = 1_000_000
+NO_JOB_CARD = "No job card is running on this machine - start a roll on the Roll Desk"
 BOX_NOT_WAITING = "No box is waiting to be weighed"
 BOX_NOT_STEADY = "The box is not steady on the scale - wait, then try again"
 BOX_CHANGED = "The weight changed - check the box and confirm again"
@@ -224,6 +235,15 @@ class StationState:
     pack_weights_g: list[int] = field(default_factory=list)
     total_weight_g: int = 0
     config_age_s: int | None = None
+    offline_since: str | None = None  # local HH:MM, with the date when not today
+    offline_s: int | None = None
+    allow_left: int | None = None  # out-of-range packs left on the roll; None: feature off
+    allow_weight_g: int | None = None  # the steady out-of-range reading that may be accepted
+    roll_batch: str | None = None
+    reprints_left: int | None = None  # label reprints left this shift; None: no limit
+    loose_active: bool = False  # loose stock is being weighed
+    opening_loose: dict | None = None  # packs_g, pieces_g, at: the previous shift's loose stock
+    job_card: str | None = None
     items_per_pack: int = 1
     qty: int = 0
     items: list[dict] = field(default_factory=list)
@@ -302,6 +322,8 @@ class StationService:
         self._pending = store.oldest_unprinted_carton()
         self._counter: PackCounter | None = None
         self._counter_key: tuple | None = None
+        self._monotonic = monotonic
+        self._loose_until: float | None = None
         self._box: BoxWeigher | None = None
         self._box_key: tuple | None = None
         self._box_steady: tuple[tuple | None, int | None] = (None, None)  # (box key, steady_g)
@@ -384,11 +406,18 @@ class StationService:
                 self._box_key = None  # after the login the box is lifted and weighed afresh
                 return self._state(self._idle_verdict(), item_config, LOGIN_BOX_MESSAGE)
             return self._state(self._idle_verdict(), item_config, LOGIN_MESSAGE)
+        if self._loose_until is not None:
+            if self._monotonic() < self._loose_until:
+                return self._state(self._idle_verdict(), item_config, LOOSE_MESSAGE)
+            self._end_loose()
         if self._is_weighing():
             return self._weigh_box(item_config)
         problem = self._settings_problem(item_config)
         if problem is not None:
             return self._state(self._idle_verdict(), item_config, problem)
+        if self._open is None and self._is_missing_job_card():
+            self._counter_key = None  # a pack already on the scale must be lifted first
+            return self._state(self._idle_verdict(), item_config, NO_JOB_CARD)
         counter = self._counter_for(item_config)
         if counter is None:
             return self._state(self._idle_verdict(), item_config, NO_CONFIGURATION_MESSAGE)
@@ -633,6 +662,9 @@ class StationService:
             # Checked again here: the label may have printed since the dispatch looked.
             if target.printed_at is not None and self._login.required and supervisor_id is None:
                 raise LoginRefused(SUPERVISOR_NEEDED, supervisor_needed=True)
+            if target.printed_at is not None and self._reprints_left() == 0:
+                limit = self._store.limits()["reprint_limit_per_shift"]
+                raise ValueError(f"Reprint limit reached: {limit} per shift")
             operator_id = supervisor_id or self._operator_id()
         self._print_label(target, operator_id)
         with self._lock:
@@ -814,6 +846,8 @@ class StationService:
             "close_carton": self.close_carton,
             "dismiss_notice": self.dismiss_notice,
             "retry_failed": self.retry_failed,
+            "loose_begin": self.begin_loose,
+            "loose_cancel": self.cancel_loose,
             "refresh_config": self.refresh_config,
         }
         if name in commands:
@@ -830,6 +864,12 @@ class StationService:
             return None
         if name == "accept_box":
             self.accept_box(request.get("reason"), request.get("weight_g"), supervisor_id)
+            return None
+        if name == "save_loose":
+            self.save_loose(request.get("packs_g"), request.get("pieces_g"))
+            return None
+        if name == "allow_weight":
+            self.allow_weight(request.get("reason"), request.get("weight_g"), supervisor_id)
             return None
         if name == "skip_label":
             self.skip_label(request.get("reason"), supervisor_id)
@@ -1267,7 +1307,9 @@ class StationService:
             return None
         return item_config["target_g"], item_config["tolerance_g"], item_config["packs_per_carton"]
 
-    def _record_pack(self, weight_g: int, item_config: dict) -> None:
+    def _record_pack(
+        self, weight_g: int, item_config: dict, override: PackOverride | None = None
+    ) -> None:
         self._login.touch()
         if self._open is None:
             current = self._login.current
@@ -1282,7 +1324,7 @@ class StationService:
                 operator_name=current.full_name if current else None,
                 **{name: config_value(item_config, name) for name in BOX_SNAPSHOT_FIELDS},
             )
-        self._store.add_pack(self._open.id, weight_g)
+        self._store.add_pack(self._open.id, weight_g, override=override)
         self._open = self._store.current_open_carton()
 
     def _print_label(self, carton: CartonRecord, operator_id: str | None = None) -> None:
@@ -1442,6 +1484,12 @@ class StationService:
             sync_pending=self._store.count_unsynced(),
             sync_failed=self._store.count_failed(),
             is_online=self._online_probe(),
+            **self._offline_fields(),
+            **self._allow_fields(),
+            reprints_left=self._reprints_left(),
+            loose_active=self._loose_until is not None,
+            opening_loose=self._opening_loose(),
+            job_card=(self._store.limits().get("roll") or {}).get("job_card"),
             printer_error=self._visible_printer_error(),
             message=message,
             can_reprint=self._open is None and self._last_closed is not None,
@@ -1502,6 +1550,129 @@ class StationService:
         if pulled_at is None:
             return None
         return max(0, round((self._wall_clock() - pulled_at).total_seconds()))
+
+    def begin_loose(self) -> None:
+        """Stop counting packs while loose stock is on the scale."""
+        with self._lock:
+            if self._is_weighing():
+                raise ValueError("Finish the box on the scale first")
+            self._loose_until = self._monotonic() + LOOSE_TIMEOUT_S
+
+    def cancel_loose(self) -> None:
+        with self._lock:
+            self._end_loose()
+
+    def save_loose(self, packs_g: object, pieces_g: object) -> None:
+        """Keep the loose packs and pieces left at shift end: the next shift's opening balance."""
+        for value in (packs_g, pieces_g):
+            if type(value) is not int or not 0 <= value <= LOOSE_LIMIT_G:
+                raise ValueError("A loose weight must be whole grams, zero or more")
+        with self._lock:
+            roll = self._store.limits().get("roll")
+            item_config = self._active_item_config()
+            self._store.add_loose(
+                packs_g, pieces_g, self._operator_id(), (item_config or {}).get("item"),
+                roll["name"] if roll else None,
+            )
+            self._end_loose()
+
+    def _end_loose(self) -> None:
+        if self._loose_until is not None:
+            self._loose_until = None
+            self._counter_key = None  # whatever is still on the scale must be lifted first
+
+    def _shift_start(self) -> datetime:
+        shifts = self._store.limits().get("shifts", [])
+        return shift_start(self._wall_clock().astimezone(), shifts)
+
+    def _opening_loose(self) -> dict | None:
+        """The last count of an earlier shift, until the first box of this one is closed."""
+        last = self._store.last_loose()
+        if last is None or not (last["packs_g"] or last["pieces_g"]):
+            return None
+        counted = datetime.fromisoformat(last["counted_at"]).astimezone()
+        start = self._shift_start()
+        if counted >= start or self._store.count_cartons_closed_since(start):
+            return None
+        return {"packs_g": last["packs_g"], "pieces_g": last["pieces_g"],
+                "at": counted.strftime("%d %b %H:%M")}
+
+    def _is_missing_job_card(self) -> bool:
+        limits = self._store.limits()
+        return bool(limits.get("needs_job_card")) and not (limits.get("roll") or {}).get("job_card")
+
+    def _reprints_left(self) -> int | None:
+        limits = self._store.limits()
+        limit = limits.get("reprint_limit_per_shift")
+        if not limit:
+            return None
+        return max(0, limit - self._store.count_reprints_since(self._shift_start()))
+
+    def _allow_fields(self) -> dict:
+        limits = self._store.limits()
+        per_roll = limits.get("allow_weight_per_roll")
+        if not per_roll:
+            return {}
+        roll = limits.get("roll")
+        if roll is None:
+            return {"allow_left": per_roll}
+        left = max(0, per_roll - self._store.count_allowed_packs(roll["name"]))
+        return {
+            "allow_left": left,
+            "allow_weight_g": self._offered_weight_g(limits) if left else None,
+            "roll_batch": roll["batch_no"],
+        }
+
+    def _offered_weight_g(self, limits: dict) -> int | None:
+        """The counter's steady out-of-range reading, when it is within the allowed extra."""
+        item_config = self._active_item_config()
+        if (self._pending is not None or self._is_weighing() or self._login.is_locked
+                or self._settings_problem(item_config) is not None or self._last_weight is None):
+            return None
+        counter = self._counter_for(item_config)
+        steady_g = counter.steady_outside_g() if counter else None
+        if steady_g is None:
+            return None
+        values = self._carton_values(self._open) if self._open else self._config_values(item_config)
+        target_g, tolerance_g, _packs = values
+        limit_g = tolerance_g + limits.get("allow_weight_extra_g", 0)
+        return steady_g if abs(steady_g - target_g) <= limit_g else None
+
+    def allow_weight(self, reason: str | None, weight_g: object, supervisor_id: str | None) -> None:
+        """Supervisor override: count the steady out-of-range pack on the platform.
+
+        weight_g is the reading the supervisor confirmed; it must still be the steady one.
+        """
+        with self._lock:
+            reason = _override_reason(reason)
+            limits = self._store.limits()
+            roll = limits.get("roll")
+            if roll is None:
+                raise ValueError(NO_ROLL)
+            used = self._store.count_allowed_packs(roll["name"])
+            if used >= (limits.get("allow_weight_per_roll") or 0):
+                raise ValueError(NO_ALLOWED_PACKS)
+            steady_g = self._offered_weight_g(limits)
+            if steady_g is None or not _is_number(weight_g):
+                raise ValueError(PACK_NOT_OFFERED)
+            if abs(steady_g - weight_g) > self._config.scale_stable_band_g:
+                raise ValueError(BOX_CHANGED)
+            item_config = self._active_item_config()
+            counter = self._counter_for(item_config)
+            self._record_pack(steady_g, item_config, PackOverride(reason, supervisor_id, roll["name"]))
+            counter.accept_outside(steady_g)
+            LOGGER.warning("Pack of %s g allowed on roll %s by supervisor %s: %s", steady_g,
+                           roll["batch_no"], supervisor_id or "(login off)", reason)
+
+    def _offline_fields(self) -> dict:
+        """Since when the ERP has not answered; empty while online or before the first answer."""
+        last = None if self._online_probe() else self._store.last_online_at()
+        if last is None:
+            return {}
+        now = self._wall_clock().astimezone()
+        local = last.astimezone()
+        since = local.strftime("%H:%M" if local.date() == now.date() else "%d %b %H:%M")
+        return {"offline_since": since, "offline_s": max(0, round((now - local).total_seconds()))}
 
     def _visible_printer_error(self) -> str | None:
         if self._is_printing:

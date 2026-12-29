@@ -25,6 +25,7 @@ from packstation.operators import BadgeCapture
 from packstation.ui import theme
 from packstation.ui.items import SCROLLBAR_WIDTH, ElideLabel, two_lines
 from packstation.ui.widgets import FitButton, Overlay, make_button
+from packstation.units import format_weight
 
 PIN_MIN, PIN_MAX = 4, 6
 DELETE = "⌫"
@@ -62,8 +63,8 @@ def lockout_text(seconds: int) -> str:
     return f"Too many wrong PINs - try again in {seconds} s"
 
 
-def kilograms(grams: int | None) -> str:
-    return "-- kg" if grams is None else f"{grams / 1000:.3f} kg"
+def weight_text(grams: float | None) -> str:
+    return "-- g" if grams is None else format_weight(grams)
 
 
 class PinDots(QWidget):
@@ -452,7 +453,7 @@ class LoginOverlay(Overlay):
             self.scale_label.set_full_text("Scale not connected")
         else:
             self.scale_label.set_full_text(
-                f"Scale {kilograms(state.weight_g)} - packs are not counted until you log in"
+                f"Scale {weight_text(state.weight_g)} - packs are not counted until you log in"
             )
 
     @staticmethod

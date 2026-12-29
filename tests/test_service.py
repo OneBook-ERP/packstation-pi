@@ -376,7 +376,11 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "packs_per_carton", "carton_code", "item_name", "target_g", "tolerance_g",
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
             "can_reprint", "is_label_unprinted", "pack_weights_g", "total_weight_g",
-        "config_age_s", "items_per_pack", "qty", "items", "active_item", "item_switch_blocked",
+        "config_age_s", "offline_since", "offline_s", "allow_left",
+        "allow_weight_g", "roll_batch",
+        "reprints_left", "loose_active",
+        "opening_loose", "job_card",
+        "items_per_pack", "qty", "items", "active_item", "item_switch_blocked",
         "item_notice", "devices", "label_job", "reduce_motion", "login_required", "operator",
         "locked", "operators", "lockouts", "login_message", "carton_operator", "pairing",
         "hold_total_ms", "box",
@@ -1014,3 +1018,21 @@ def test_cached_settings_with_an_unusable_tolerance_are_refused_with_a_clear_mes
     assert "tolerance" in state.message.lower()
     assert "ERPNext" in state.message
     assert "tolerance_grams" in caplog.text
+
+
+def test_offline_state_says_since_when_and_for_how_long(rig):
+    online = [True]
+    service = rig.build_service(online_probe=lambda: online[0])
+    rig.store.mark_online()
+    state = service.tick()
+    assert (state.offline_since, state.offline_s) == (None, None)
+
+    online[0] = False
+    state = service.tick()
+    assert state.offline_since == rig.store.last_online_at().astimezone().strftime("%H:%M")
+    assert 0 <= state.offline_s < 60
+
+
+def test_offline_before_any_contact_has_no_time(rig):
+    state = rig.build_service(online_probe=lambda: False).tick()
+    assert (state.offline_since, state.offline_s) == (None, None)

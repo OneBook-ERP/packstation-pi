@@ -5,16 +5,13 @@ from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from packstation.ui import theme
+from packstation.units import format_weight
 
 WAITING_TEXT = "Waiting for stable in-range weight"
 CHECK_MARK = "✓"
 LATER_MARK = "-"
 CHIPS_PER_ROW = 10
 ROW_SPACING, TIGHT_ROW_SPACING = 4, 2
-
-
-def kilograms(grams: float) -> str:
-    return f"{grams / 1000:.3f} kg"
 
 
 class FitLabel(QLabel):
@@ -118,7 +115,7 @@ class PacketTable(QWidget):
         if pieces is not None:
             count += f" - {pieces} {'piece' if pieces == 1 else 'pieces'}"
         self.count_footer.setText(count)
-        self.weight_footer.setText(f"Total weight: {kilograms(sum(weights_g))}")
+        self.weight_footer.setText(f"Total weight: {format_weight(sum(weights_g))}")
 
     def chip_rows(self) -> int:
         """Rows of chips in the compact strip (0 for the table)."""
@@ -175,7 +172,7 @@ class PacketTable(QWidget):
     @staticmethod
     def _show_chip(chip: FitLabel, state: str, weight_g: int | None) -> None:
         if state == "accepted":
-            chip.setText(f"{CHECK_MARK} {weight_g / 1000:.3f}")
+            chip.setText(f"{CHECK_MARK} {format_weight(weight_g)}")
         else:
             chip.setText(LATER_MARK if state == "later" else "...")
         set_slot_style(chip, state)
@@ -191,7 +188,7 @@ class PacketTable(QWidget):
         if state == "waiting":
             weight.setText(waiting_text)
         else:
-            weight.setText(kilograms(weight_g) if state == "accepted" else LATER_MARK)
+            weight.setText(format_weight(weight_g) if state == "accepted" else LATER_MARK)
         mark.setVisible(state == "accepted")
         mark.setText(CHECK_MARK if state == "accepted" else "")
         set_slot_style(weight, state, "row")

@@ -3,7 +3,7 @@
 from PySide6.QtCore import QPoint, Qt
 from test_ui import client, show, window  # noqa: F401  (fixtures)
 
-ACTIONS = ("close_button", "close_early_button", "void_button", "accept_box_button",
+ACTIONS = ("allow_button", "loose_button", "close_early_button", "void_button", "accept_box_button",
            "reprint_button", "skip_label_button", "connect_button")
 
 
