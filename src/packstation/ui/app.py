@@ -537,7 +537,7 @@ class OperatorWindow(QWidget):
         return self.top_bar
 
     def _tick_clock(self) -> None:
-        self.clock_label.setText(f"{self.wall_clock():%H:%M}")
+        self.clock_label.setText(f"{self.wall_clock():%I:%M %p}".lstrip("0"))
 
     def _show_shift(self, state: StationState) -> None:
         """The header count, the Close shift action and the summary of a closed shift."""

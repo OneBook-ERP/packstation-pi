@@ -16,7 +16,11 @@ def test_the_header_shows_the_time_and_the_shift_count(window, client):
     window.wall_clock = lambda: datetime(2026, 12, 29, 14, 35)
     show(client, shift=SHIFT)
 
-    assert window.clock_label.text() == "14:35"
+    assert window.clock_label.text() == "2:35 PM"
+    for hour, text in ((0, "12:05 AM"), (9, "9:05 AM"), (12, "12:05 PM"), (22, "10:05 PM")):
+        window.wall_clock = lambda hour=hour: datetime(2026, 12, 29, hour, 5)
+        show(client, shift=SHIFT)
+        assert window.clock_label.text() == text
     assert window.shift_label.text() == "Day · 12 boxes"
 
 
