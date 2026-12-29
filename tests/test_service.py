@@ -379,7 +379,7 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "config_age_s", "offline_since", "offline_s", "allow_left",
         "allow_weight_g", "roll_batch",
         "reprints_left", "loose_active",
-        "opening_loose", "job_card",
+        "opening_loose", "job_card", "remove_pack",
         "items_per_pack", "qty", "items", "active_item", "item_switch_blocked",
         "item_notice", "devices", "label_job", "reduce_motion", "login_required", "operator",
         "locked", "operators", "lockouts", "login_message", "carton_operator", "pairing",

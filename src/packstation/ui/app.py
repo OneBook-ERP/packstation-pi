@@ -37,6 +37,7 @@ from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
 from packstation.ui.sidepanel import SidePanel
+from packstation.ui.tick import TickMark
 from packstation.ui.weight import WeightLabel
 from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
 from packstation.units import format_weight
@@ -135,6 +136,8 @@ def status_text(state: StationState) -> str:
         return scale_fault_text(state)
     if state.is_carton_closed:
         return closed_text(state)
+    if state.remove_pack and state.verdict != "box_clear":
+        return f"Pack {state.pack_count} counted - take it off the scale"
     if state.message and state.verdict == "empty":
         return state.message
     text = VERDICT_TEXT.get(state.verdict, lambda _state: "")(state)
@@ -171,6 +174,13 @@ def closed_text(state: StationState) -> str:
 def is_box_weighed(state: StationState) -> bool:
     """The closed carton on screen had its box weighed (its label job says so)."""
     return bool(state.label_job and state.label_job.get("box_weighed"))
+
+
+def is_take_off(state: StationState) -> bool:
+    """A counted pack is still on the scale, or the full carton's last one before the box."""
+    return state.verdict != "scale_unavailable" and (
+        state.remove_pack or state.verdict == "box_clear"
+    )
 
 
 def hold_seconds(state: StationState) -> int:
@@ -429,6 +439,8 @@ class OperatorWindow(QWidget):
         self.hold_bar.setFixedHeight(10)
         self.hold_bar.hide()
         self.weight_label = WeightLabel()
+        self.tick_mark = TickMark()
+        self.tick_mark.hide()
         self.range_label = make_label(14)
         self.packet_table = PacketTable()
         self.packet_strip = PacketTable(compact=True)
@@ -437,6 +449,7 @@ class OperatorWindow(QWidget):
         reading.addWidget(self.status_label)
         reading.addWidget(self.hold_bar)
         reading.addWidget(self.weight_label, 1)
+        reading.addWidget(self.tick_mark, 1)
         reading.addWidget(self.range_label)
         reading.addWidget(self.notice_label)
         body = QHBoxLayout()
@@ -1013,6 +1026,8 @@ class OperatorWindow(QWidget):
             return theme.SCALE_FAULT
         if state.is_carton_closed:
             return theme.CLOSED
+        if state.remove_pack and state.verdict != "scale_unavailable":
+            return theme.GREEN
         return BACKGROUNDS.get(state.verdict, theme.GREY)
 
     def _apply_background(self, colour: str) -> None:
@@ -1028,6 +1043,7 @@ class OperatorWindow(QWidget):
         self.status_label.setText(status_text(state))
         self._apply_status_font()
         self.weight_label.setText(weight_text(state.weight_g))
+        self._fill_tick(state)
         is_opening = state.opening_loose is not None and state.pack_count == 0
         text = opening_loose_text(state.opening_loose) if is_opening else range_text(state)
         if state.job_card and text:
@@ -1052,10 +1068,17 @@ class OperatorWindow(QWidget):
         self.progress_bar.setRange(0, max(state.packs_per_carton, 1))
         self.progress_bar.setValue(shown_count)
 
+    def _fill_tick(self, state: StationState) -> None:
+        """The tick takes the weight's place while there is something counted to take off."""
+        is_shown = is_take_off(state)
+        if is_shown == self.tick_mark.isHidden():
+            self.weight_label.setVisible(not is_shown)
+            self.tick_mark.setVisible(is_shown)
+
     def _fill_hold_bar(self, state: StationState) -> None:
         """The hold bar fills while a reading holds inside the window."""
         total = state.hold_total_ms
-        is_holding = state.verdict in HOLD_VERDICTS and total > 0
+        is_holding = state.verdict in HOLD_VERDICTS and total > 0 and not is_take_off(state)
         self.hold_bar.setVisible(is_holding)
         if is_holding:
             self.hold_bar.setRange(0, total)

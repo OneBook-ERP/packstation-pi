@@ -244,6 +244,7 @@ class StationState:
     loose_active: bool = False  # loose stock is being weighed
     opening_loose: dict | None = None  # packs_g, pieces_g, at: the previous shift's loose stock
     job_card: str | None = None
+    remove_pack: bool = False  # the pack just counted is still on the scale
     items_per_pack: int = 1
     qty: int = 0
     items: list[dict] = field(default_factory=list)
@@ -1490,6 +1491,8 @@ class StationService:
             loose_active=self._loose_until is not None,
             opening_loose=self._opening_loose(),
             job_card=(self._store.limits().get("roll") or {}).get("job_card"),
+            remove_pack=self._open is not None and not self._is_weighing()
+            and self._counter is not None and self._counter.is_counted_pack_loaded,
             printer_error=self._visible_printer_error(),
             message=message,
             can_reprint=self._open is None and self._last_closed is not None,

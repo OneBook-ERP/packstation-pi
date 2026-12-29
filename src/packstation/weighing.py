@@ -136,6 +136,7 @@ class PackCounter:
         self._empty_below_g = empty_below_g
         self._clock = clock
         self._accepted_packs: list[int] = []
+        self._counted_pack_loaded = False
         self._awaiting_empty = False
         self._platform_loaded = False
         self._steady = SteadyHold(DEFAULT_STABLE_BAND_G, clock)
@@ -171,6 +172,7 @@ class PackCounter:
         if not self._platform_loaded:
             self._restart_hold()
             self._awaiting_empty = False
+            self._counted_pack_loaded = False
             return Verdict(State.EMPTY)
         return self._judge(weight_g, is_stable)
 
@@ -190,6 +192,11 @@ class PackCounter:
             self._restart_hold()
             return self._in_range(self._hold_ms)
         return self._hold(weight_g)
+
+    @property
+    def is_counted_pack_loaded(self) -> bool:
+        """The pack just counted has not left the platform yet."""
+        return self._counted_pack_loaded
 
     def steady_outside_g(self) -> int | None:
         """The weight of a pack outside the window that has been steady for a second, else None."""
@@ -223,6 +230,7 @@ class PackCounter:
 
     def _accept(self, weight_g: int) -> Verdict:
         self._accepted_packs.append(weight_g)
+        self._counted_pack_loaded = True
         self._restart_hold()
         self._awaiting_empty = True
         return Verdict(State.ACCEPTED, accepted_weight_g=weight_g)
