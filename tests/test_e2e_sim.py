@@ -238,26 +238,21 @@ def test_restart_mid_carton_resumes_and_syncs_the_full_carton(station, erp):
     assert erp.cartons[code]["pack_count"] == 10
 
 
-def test_unprinted_carton_blocks_packing_until_it_is_reprinted(station, erp):
+def test_a_label_waits_while_packing_goes_on_until_it_is_printed(station, erp):
     station.weigh_packs(10)
     station.printer.is_broken = True
     station.command(cmd="close_carton")
     assert station.printer.sent == []
-
-    station.command(cmd="sim_weight", grams=4500)
+    station.command(cmd="sim_weight", grams=0)
     station.service.tick()
-    station.clock.now += 1.1
-    blocked = station.service.tick()
-    assert blocked.pack_count == 0
-    assert blocked.message.startswith("Print the label for")
-    assert blocked.printer_error
+
+    assert station.weigh_pack().pack_count == 1
+    assert station.service.tick().labels_queued == 1
 
     station.printer.is_broken = False
     assert station.command(cmd="reprint") == {"ok": True}
     assert len(station.printer.sent) == 1
-    station.command(cmd="sim_weight", grams=0)
-    station.service.tick()
-    assert station.weigh_pack().pack_count == 1
+    assert station.service.tick().labels_queued == 0
 
 
 BEANS_ROW = {
@@ -399,6 +394,9 @@ def test_box_weighed_carton_end_to_end_against_a_fake_erp(erp):
             for key in ("label_printed_at", "label_skipped_by", "label_skip_reason"):
                 carton.pop(key)
             times_and_code = ("carton_code", "closed_at")
+            assert carton.pop("box_no") == 1
+            assert carton.pop("shift_name") in ("Day", "Night")
+            assert carton.pop("shift_date")
             for payload in (carton, expected):
                 for key in times_and_code:
                     payload.pop(key)

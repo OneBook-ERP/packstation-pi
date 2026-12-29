@@ -80,15 +80,15 @@ def test_first_pack_after_a_restart_gets_live_guidance(screen):
     assert screen.put(650) == "Too light - add about 350 g"
 
 
-def test_closed_screen_stays_while_a_label_is_unprinted(qtbot, tmp_path, client):
+def test_the_next_pack_is_guided_while_a_label_waits(qtbot, tmp_path, client):
     printer = FailingPrinter()
     screen = Screen(qtbot, Rig(tmp_path, printer=printer), client)
     screen.rig.weigh_packs(10)
     screen.put(1000)
     screen.put(0)
 
-    assert "Label not printed" in screen.put(650)
-    assert screen.window.background == "#1f8a8a"
+    assert screen.put(650) == "Too light - add about 350 g"
+    assert screen.window.printer_icon.badge == 1
 
 
 def test_closing_with_an_empty_platform_keeps_the_closed_screen_until_a_pack_arrives(screen):
@@ -118,7 +118,7 @@ def test_supervisor_skips_a_label_the_printer_cannot_print(qtbot, tmp_path, clie
     screen.put(1000)
     screen.put(0)
     window = screen.window
-    assert "Label not printed" in window.status_label.text()
+    assert window.printer_icon.badge == 1
     assert window.skip_label_button.isVisibleTo(window.side_panel)
 
     window.busy_timer.stop()  # the automatic close has finished

@@ -113,6 +113,7 @@ class SyncWorker:
             return synced
         self.push_reprints()
         self.push_loose()
+        self.push_shifts()
         return synced
 
     def push_loose(self) -> None:
@@ -148,6 +149,46 @@ class SyncWorker:
             LOGGER.error("ERP rejected a loose count with %s, not retried: %s",
                          status, getattr(reply, "text", "")[:EXCERPT_LIMIT])
         self._store.mark_loose_synced(count["id"])
+        self.retry_delay_s = 0
+        self.last_attempt_succeeded = True
+        return SYNCED
+
+    def push_shifts(self) -> None:
+        """Send the closed shifts; an ERP app without receive_shift_close keeps them waiting."""
+        for shift in self._store.unsynced_shifts():
+            if self._stop.is_set() or self._push_shift(shift) != SYNCED:
+                return
+
+    def _push_shift(self, shift: dict) -> str:
+        body = {"shift": {
+            "uid": f"{self._config.station_code}-{shift['id']}-{shift['started_at']}",
+            "station_code": self._config.station_code,
+            "shift_name": shift["name"],
+            "shift_date": shift["shift_date"],
+            "started_at": shift["started_at"],
+            "closed_at": shift["closed_at"],
+            "closed_by_id": shift["closed_by"],
+            "closed_automatically": bool(shift["auto"]),
+            "boxes": shift["boxes"],
+            "packs": shift["packs"],
+            "pieces": shift["pieces"],
+            "total_weight_grams": shift["grams"],
+        }}
+        try:
+            reply = self._request("post", "receive_shift_close", body)
+        except requests.RequestException as error:
+            LOGGER.warning("Shift close not sent: %s", self._describe(error))
+            return self._back_off()
+        status = reply.status_code
+        if status == 404:
+            return MISSING
+        if status >= 500 or status in AUTH_STATUSES or status in TRANSIENT_STATUSES:
+            LOGGER.warning("ERP returned %s for a shift close", status)
+            return self._back_off()
+        if status != 200:
+            LOGGER.error("ERP rejected a shift close with %s, not retried: %s",
+                         status, getattr(reply, "text", "")[:EXCERPT_LIMIT])
+        self._store.mark_shift_synced(shift["id"])
         self.retry_delay_s = 0
         self.last_attempt_succeeded = True
         return SYNCED
@@ -472,6 +513,9 @@ def read_limits(message: dict) -> dict:
             [str(shift.get("from_time")), str(shift.get("to_time"))]
             for shift in shifts if isinstance(shift, dict)
         ]
+        names = [shift.get("shift_name") for shift in shifts if isinstance(shift, dict)]
+        if any(names):
+            limits["shift_names"] = [str(name or "") for name in names]
     return limits
 
 
@@ -592,6 +636,14 @@ def _rounded(grams: float | None) -> int | None:
     return None if grams is None else round(grams)
 
 
+def shift_fields(carton: CartonRecord) -> dict:
+    """The station's shift and box number; empty for a box from before shifts were counted."""
+    if carton.box_no is None:
+        return {}
+    return {"box_no": carton.box_no, "shift_name": carton.shift_name,
+            "shift_date": carton.shift_date}
+
+
 def pack_override_fields(pack) -> dict:
     """Why and by whom a pack outside the window was counted; empty for an ordinary pack."""
     if pack.override_reason is None:
@@ -607,6 +659,7 @@ def carton_payload(carton: CartonRecord, config: StationConfig) -> dict:
     weights = [round(pack.weight_g) for pack in carton.packs]
     return {
         **label_fields(carton),
+        **shift_fields(carton),
         "carton_code": carton.code,
         "station_code": config.station_code,
         "item": carton.item,

@@ -114,10 +114,10 @@ def test_a_failed_print_offers_retry_and_the_supervisor_skip(window, client, clo
            printer_error=PRINTER_ERROR)
 
     assert overlay(window).stage == FAILED
-    assert overlay(window).title_text == "Label not printed"
-    assert overlay(window).detail_text == PRINTER_ERROR
+    assert overlay(window).title_text == "Printer offline - label queued"
+    assert overlay(window).detail_text.endswith(PRINTER_ERROR)
     assert overlay(window).skip_button.isVisible()
-    assert not overlay(window).done_button.isVisible()
+    assert overlay(window).done_button.isVisible()
 
     overlay(window).retry_button.click()
     assert client.commands[-1] == "reprint"

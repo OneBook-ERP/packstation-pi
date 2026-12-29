@@ -590,24 +590,26 @@ class LabelOverlay(Overlay):
             self._timer.start(max(1, round(wait * 1000) + 1))
         stalled = self.sequence.is_stalled
         shown = (stage, job.get("id"), job.get("phase"), job.get("error"),
-                 self.sequence.is_blocking, stalled, self._can_setup)
+                 self.sequence.is_queued, stalled, self._can_setup)
         if shown == self._shown:
             return  # a state arrives ten times a second; only a change touches the widgets
         self._shown = shown
         self.title_label.setText(stage_title(stage, job, stalled))
+        is_queued = self.sequence.is_queued
         self.code_label.setVisible(stage == PRINTED)
         self.code_label.setText(str(job.get("code") or ""))
         is_failed = stage == FAILED
         detail = stage_detail(stage, job, stalled) if is_failed else (
             "Tap to close" if stage == PRINTED else "")
+        if is_queued:  # which box this label belongs to
+            detail = f"Box {job.get('code')}\n{detail}"
         self.detail_label.setText(detail)
         self.detail_label.setVisible(bool(detail))
-        blocking = self.sequence.is_blocking
         is_carton_label = job.get("kind") != "reprint"
         self.retry_button.setVisible(is_failed)
         # Skip is the supervisor flow; it is enabled by the same rules as on the main screen.
-        self.skip_button.setVisible(is_failed and is_carton_label and (blocking or stalled))
+        self.skip_button.setVisible(is_failed and is_carton_label and (is_queued or stalled))
         self.devices_button.setVisible(is_failed and self._can_setup)
-        self.done_button.setVisible(is_failed and not blocking)
+        self.done_button.setVisible(is_failed)
         self.canvas.show_stage(stage, job)
         self.show()

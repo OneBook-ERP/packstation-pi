@@ -140,8 +140,12 @@ class LabelSequence:
         phase = phase_of(self.job)
         if phase == "skipped":
             return None, False
-        if phase == "failed" and not self.is_stalled:
+        if phase == "failed" and not self.is_stalled and not (
+            self.stage == FAILED and self._is_unprinted
+        ):
             return FAILED, False  # a real failure never waits for the stage minimum
+        if self.stage == FAILED and phase == "printed" and not self.is_stalled:
+            return PRINTED, False  # the waiting label has come out
         elapsed = self.clock() - self._started
         is_read = elapsed >= self._min_stage_s - EPSILON_S
         if self.stage == CLOSING:
@@ -150,6 +154,9 @@ class LabelSequence:
             if phase == "printed":
                 return (PRINTED if is_read else PRINTING), False
             return (FAILED, True) if self._watchdog_s() <= EPSILON_S else (PRINTING, False)
+        if self.stage == FAILED and self._is_unprinted and not self.is_stalled:
+            # It stays, with Retry and the skip on it, until the next pack is put on.
+            return (None if is_read and self._has_moved_on else FAILED), False
         if self.stage == PRINTED:
             is_over = elapsed >= self._printed_hold_s - EPSILON_S or self._has_moved_on
             return (None if is_read and is_over else PRINTED), False
@@ -166,19 +173,20 @@ class LabelSequence:
             return max(0.0, self._min_stage_s - elapsed)
         if self.stage == PRINTING:
             return max(0.0, self._watchdog_s())
+        if self.stage == FAILED and self._is_unprinted and self._has_moved_on:
+            return max(0.0, self._min_stage_s - elapsed)
         if self.stage == PRINTED:
             limit = self._min_stage_s if self._has_moved_on else self._printed_hold_s
             return max(0.0, max(limit, self._min_stage_s) - elapsed)
         return None
 
     @property
-    def is_blocking(self) -> bool:
-        """A failure that must be printed or skipped before packing goes on."""
+    def is_queued(self) -> bool:
         return self.stage == FAILED and self._is_unprinted and not self.is_stalled
 
     @property
     def can_dismiss(self) -> bool:
-        return self.stage == PRINTED or (self.stage == FAILED and not self.is_blocking)
+        return self.stage in (PRINTED, FAILED)
 
     def dismiss(self) -> bool:
         """Operator tap: the printed stage, a stalled print, or a failure that blocks nothing."""
@@ -203,7 +211,7 @@ def stage_title(stage: str, job: dict, stalled: bool = False) -> str:
         return f"{reprint} printed - stick it on the carton" if reprint else (
             "Label printed - stick it on the carton"
         )
-    return f"{reprint} not printed" if reprint else "Label not printed"
+    return f"{reprint} not printed" if reprint else "Printer offline - label queued"
 
 
 def stage_detail(stage: str, job: dict, stalled: bool = False) -> str:

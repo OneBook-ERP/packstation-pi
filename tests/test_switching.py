@@ -63,16 +63,15 @@ def test_switching_with_an_open_carton_is_refused(rig):
     assert state.item_switch_blocked == "Finish the carton to switch"
 
 
-def test_switching_with_an_unprinted_label_is_refused(tmp_path):
+def test_the_item_can_be_switched_with_a_label_waiting(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.store.save_item_list([ITEM_CONFIG, BEANS])
     rig.weigh_pack()
-    carton = rig.service.close_partial()
+    rig.service.close_partial()
 
-    assert select(rig, "ITEM-2") == {"ok": False, "error": f"Print the label for {carton.code} first"}
+    assert select(rig, "ITEM-2") == {"ok": True}
     state = rig.service.tick()
-    assert state.active_item == "ITEM-1"
-    assert state.item_switch_blocked == "Print the label to switch"
+    assert (state.active_item, state.labels_queued) == ("ITEM-2", 1)
 
 
 def test_a_switch_sets_the_next_cartons_target_and_the_old_carton_keeps_its_own(rig):

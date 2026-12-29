@@ -117,11 +117,8 @@ def test_restart_after_the_box_was_accepted_before_the_print_keeps_the_label_pen
     assert rig.printer.sent == []
     rig.service = rig.build_service()
     state = rig.service.tick()
-    assert state.is_label_unprinted
-    reply = rig.service.handle_command({"cmd": "reprint"})
-    assert reply["ok"], reply
     assert "WEIGHT: 10.362 kg" in labels(rig)[0]
-    assert rig.service.tick().label_job["kind"] == "print"
+    assert state.labels_queued == 0
 
 
 def test_a_partial_close_weighs_the_box_with_packs_so_far_plus_packing(rig):

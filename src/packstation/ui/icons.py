@@ -18,6 +18,7 @@ class DeviceIcon(QWidget):
         super().__init__()
         self.kind = kind
         self.is_fault = False
+        self.badge = 0  # labels waiting, on the printer icon
         self.setFixedSize(*ICON_SIZE)
         self.setAccessibleName(kind)
 
@@ -34,6 +35,11 @@ class DeviceIcon(QWidget):
     def set_fault(self, is_fault: bool) -> None:
         if is_fault != self.is_fault:
             self.is_fault = is_fault
+            self.update()
+
+    def set_badge(self, count: int) -> None:
+        if count != self.badge:
+            self.badge = count
             self.update()
 
     def paintEvent(self, _event) -> None:
@@ -53,7 +59,18 @@ class DeviceIcon(QWidget):
             self._paint_scale(painter, colour, width, height)
         else:
             self._paint_printer(painter, colour, width, height)
+        if self.badge:
+            self._paint_badge(painter, width)
         painter.end()
+
+    def _paint_badge(self, painter: QPainter, width: float) -> None:
+        circle = QRectF(width - 20, 0, 20, 20)
+        painter.setPen(QPen(QColor("white"), 1.5))
+        painter.setBrush(QColor("#e0262f"))
+        painter.drawEllipse(circle)
+        font = theme.font(9, bold=True)
+        painter.setFont(font)
+        painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, str(min(self.badge, 99)))
 
     @staticmethod
     def _paint_scale(painter: QPainter, colour: QColor, width: float, height: float) -> None:

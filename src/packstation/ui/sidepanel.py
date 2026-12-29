@@ -22,7 +22,7 @@ class SidePanel(QFrame):
         title = make_label(18, bold=True)
         title.setText(TITLE)
         self.actions = QVBoxLayout()
-        self.actions.setSpacing(10)
+        self.actions.setSpacing(6)
         self.back_button = make_button("Back", 18)
         self.back_button.setObjectName("cancel")
         self.back_button.clicked.connect(self.hide)

@@ -158,23 +158,18 @@ def test_printer_failure_keeps_carton_closed_and_reprintable(tmp_path):
     assert rig.service.tick().printer_error is None
 
 
-def test_unprinted_carton_can_be_reprinted_after_restart(tmp_path):
+def test_a_waiting_label_prints_after_a_restart(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.weigh_packs(2)
     carton = rig.service.close_partial()
+    rig.printer.is_broken = False
 
     restarted = rig.build_service()
     state = restarted.tick()
-    assert state.is_carton_closed
-    assert state.carton_code == carton.code
-    assert state.printer_error == f"Label not printed for {carton.code}"
-
-    rig.printer.is_broken = False
-    restarted.reprint_last()
 
     assert carton.code in rig.printer.sent[0].decode("ascii")
     assert rig.store.last_closed_carton().printed_at is not None
-    assert restarted.tick().printer_error is None
+    assert (state.labels_queued, state.printer_error) == (0, None)
 
 
 def test_printed_carton_reprint_after_restart_is_logged(rig):
@@ -188,43 +183,33 @@ def test_printed_carton_reprint_after_restart_is_logged(rig):
     assert rig.store.last_closed_carton().reprint_count == 1
 
 
-def test_packs_are_refused_while_a_label_is_unprinted(tmp_path):
+def test_packs_are_counted_while_a_label_waits(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.weigh_packs(1)
     carton = rig.service.close_partial()
 
     state = rig.weigh_packs(2)
 
-    assert state.pack_count == 0
-    assert state.message == f"Print the label for {carton.code} first"
+    assert state.pack_count == 2
+    assert state.labels_queued == 1
     assert state.printer_error is not None
-    assert state.is_carton_closed
-    assert state.carton_code == carton.code
-    assert rig.store.current_open_carton() is None
-
-    rig.printer.is_broken = False
-    rig.service.reprint_last()
-    assert rig.service.tick().message is None
-    assert rig.weigh_pack().pack_count == 1
-    assert rig.service.tick().printer_error is None
+    assert state.carton_code != carton.code
+    assert rig.store.current_open_carton() is not None
 
 
-def test_restart_in_unprinted_state_still_blocks_packing(tmp_path):
+def test_packing_goes_on_after_a_restart_with_a_label_waiting(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.weigh_packs(1)
-    carton = rig.service.close_partial()
+    rig.service.close_partial()
 
     restarted = rig.build_service()
     rig.service = restarted
     state = rig.weigh_packs(1)
 
-    assert state.pack_count == 0
-    assert state.message == f"Print the label for {carton.code} first"
-    assert state.carton_code == carton.code
-    assert rig.store.current_open_carton() is None
+    assert (state.pack_count, state.labels_queued) == (1, 1)
 
 
-def test_oldest_unprinted_carton_is_reprinted_first(tmp_path):
+def test_oldest_waiting_label_is_printed_first_by_hand(tmp_path):
     rig = Rig(tmp_path, printer=FailingPrinter())
     rig.weigh_packs(1)
     first = rig.service.close_partial()
@@ -234,16 +219,11 @@ def test_oldest_unprinted_carton_is_reprinted_first(tmp_path):
     rig.service = rig.build_service()
     rig.printer.is_broken = False
 
-    assert rig.service.tick().carton_code == first.code
     rig.service.reprint_last()
     assert first.code in rig.printer.sent[0].decode("ascii")
-    assert rig.service.tick().printer_error == f"Label not printed for {second.code}"
-    assert rig.weigh_packs(1).pack_count == 0
-
     rig.service.reprint_last()
     assert second.code in rig.printer.sent[1].decode("ascii")
     assert rig.service.tick().printer_error is None
-    assert rig.weigh_pack().pack_count == 1
 
 
 def test_pack_left_on_platform_during_reprint_must_be_removed(tmp_path):
@@ -375,7 +355,7 @@ def test_state_json_is_one_line_and_round_trips(rig):
         "verdict", "delta_g", "hold_remaining_ms", "weight_g", "pack_count",
         "packs_per_carton", "carton_code", "item_name", "target_g", "tolerance_g",
         "is_carton_closed", "sync_pending", "sync_failed", "is_online", "printer_error", "message",
-            "can_reprint", "is_label_unprinted", "pack_weights_g", "total_weight_g",
+            "can_reprint", "is_label_unprinted", "labels_queued", "shift", "shift_closed", "pack_weights_g", "total_weight_g",
         "config_age_s", "offline_since", "offline_s", "allow_left",
         "allow_weight_g", "roll_batch",
         "reprints_left", "loose_active",

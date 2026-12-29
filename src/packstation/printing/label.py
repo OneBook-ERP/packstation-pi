@@ -126,6 +126,8 @@ class LabelContent:
     items_per_pack: int = 1
     qty: int | None = None
     operator_name: str | None = None  # printed only when the station config asks for it
+    box_no: int | None = None  # the box number within its shift
+    shift_name: str | None = None
 
     @property
     def quantity(self) -> int:
@@ -308,7 +310,10 @@ def layout_label(content: LabelContent, size: LabelSize, fonts: Sequence[Font]) 
         modules,
         code,
     )
+    number = content.box_no
     lines = [
+        (f"BOX {number:03d} - {sanitize_text(content.shift_name or '').upper()}", 1.2)
+        if number else None,
         ("PARTIAL", 1.2) if content.is_partial else None,
         (f"WEIGHT: {format_weight(content.total_weight_g)}", 0.8),
         (f"CLOSED {content.closed_at:%Y-%m-%d %H:%M}", 0.7),
@@ -453,6 +458,7 @@ def compact_layout(content: LabelContent, size: LabelSize, fonts: Sequence[Font]
     packs = f"{content.pack_count} pack{'' if content.pack_count == 1 else 's'}"
     # (text, preferred height, smallest height allowed before anything is dropped)
     figures = [[f"{content.quantity} pcs", 24, 20], [packs, 20, 12]]
+    box = [[f"BOX {content.box_no:03d}", 24, 20]] if content.box_no else []
     figures += [["PARTIAL", 20, 20]] if content.is_partial else []
     figures += [[format_weight(content.total_weight_g), 20, 20]]
     time_lines = [[text, 12, 12] for text in times]
@@ -469,13 +475,13 @@ def compact_layout(content: LabelContent, size: LabelSize, fonts: Sequence[Font]
             bottom_lines, time_lines = time_lines, []
         elif shrink is not None:
             figures[shrink][1] = figures[shrink][2]
-        column = stack_lines(figures + time_lines, fonts, column_x, column_width, margin,
+        column = stack_lines(box + figures + time_lines, fonts, column_x, column_width, margin,
                              column_bottom)
         if column is not None:
             break
     dropped = column is None
     if dropped:  # a label smaller than 35 x 25 mm: everything smaller, then drop the last lines
-        column = fit_column([line[0] for line in figures], fonts, column_x, column_width, margin,
+        column = fit_column([line[0] for line in box + figures], fonts, column_x, column_width, margin,
                             column_bottom)
         bottom_lines = time_lines + bottom_lines
     texts.extend(column)

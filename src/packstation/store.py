@@ -79,6 +79,19 @@ CREATE TABLE IF NOT EXISTS loose_counts (
     roll_run TEXT,
     synced INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS shift_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    shift_date TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    closed_at TEXT,
+    closed_by TEXT,
+    closed_by_name TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,
+    totals TEXT,
+    synced INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS item_config (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -130,6 +143,10 @@ ADDED_COLUMNS = {
         ("operator_name", "TEXT"),
         ("closed_by_id", "TEXT"),
         ("label_skipped_by", "TEXT"),
+        ("shift_id", "INTEGER"),
+        ("box_no", "INTEGER"),
+        ("shift_name", "TEXT"),
+        ("shift_date", "TEXT"),
         # The label outcome the ERP acknowledged (Printed / Skipped), or "rejected <status>";
         # NULL while the ERP has not heard it.
         ("label_synced", "TEXT"),
@@ -242,6 +259,9 @@ class CartonRecord:
     override_supervisor: str | None = None
     box_min_g: float = 0
     box_max_g: float = 0
+    box_no: int | None = None  # the box number within its shift
+    shift_name: str | None = None
+    shift_date: str | None = None
 
     @property
     def qty(self) -> int:
@@ -430,8 +450,79 @@ class CartonStore:
                  override.reason.strip() if override else None,
                  override.supervisor_id if override else None, carton_id),
             )
+            self._number_box(carton_id)
             self._journal(event, carton.code)
             return self._load(carton_id)
+
+    def _number_box(self, carton_id: int) -> None:
+        """The next box number of the running shift (inside the caller's write)."""
+        shift = self.current_shift()
+        if shift is None:
+            return
+        self._connection.execute(
+            "UPDATE cartons SET shift_id = ?, shift_name = ?, shift_date = ?, box_no ="
+            " (SELECT COUNT(*) + 1 FROM cartons WHERE shift_id = ?) WHERE id = ?",
+            (shift["id"], shift["name"], shift["shift_date"], shift["id"], carton_id),
+        )
+
+    def current_shift(self) -> dict | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM shift_sessions WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def last_closed_shift(self) -> dict | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM shift_sessions WHERE closed_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def start_shift(self, name: str, shift_date: str, ends_at: datetime) -> dict:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO shift_sessions (name, shift_date, started_at, ends_at)"
+                " VALUES (?, ?, ?, ?)",
+                (name, shift_date, self._timestamp(), self._timestamp(ends_at)),
+            )
+        return self.current_shift()
+
+    def shift_totals(self, shift_id: int) -> dict:
+        with self._lock:
+            boxes = self._connection.execute(
+                "SELECT COUNT(*), MIN(box_no), MAX(box_no) FROM cartons WHERE shift_id = ?",
+                (shift_id,),
+            ).fetchone()
+            packs = self._connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(ROUND(weight_g)), 0),"
+                " COALESCE(SUM(items_per_pack), 0) FROM packs JOIN cartons ON"
+                " cartons.id = packs.carton_id WHERE shift_id = ?",
+                (shift_id,),
+            ).fetchone()
+        return {"boxes": boxes[0], "first_box": boxes[1], "last_box": boxes[2],
+                "packs": packs[0], "grams": round(packs[1]), "pieces": packs[2]}
+
+    def close_shift(self, shift_id: int, closed_by: str | None, closed_by_name: str | None,
+                    auto: bool, totals: dict) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE shift_sessions SET closed_at = ?, closed_by = ?, closed_by_name = ?,"
+                " auto = ?, totals = ? WHERE id = ?",
+                (self._timestamp(), closed_by, closed_by_name, int(auto), json.dumps(totals),
+                 shift_id),
+            )
+
+    def unsynced_shifts(self) -> list[dict]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM shift_sessions WHERE closed_at IS NOT NULL AND synced = 0 ORDER BY id"
+            ).fetchall()
+        return [{**dict(row), **json.loads(row["totals"])} for row in rows]
+
+    def mark_shift_synced(self, shift_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("UPDATE shift_sessions SET synced = 1 WHERE id = ?", (shift_id,))
 
     def current_open_carton(self) -> CartonRecord | None:
         """Return the carton being built to resume (open or weighing its box), if any."""
@@ -458,6 +549,13 @@ class CartonStore:
             ).fetchone()
             return self._load(row["id"]) if row else None
 
+    def count_unprinted(self) -> int:
+        """Closed cartons whose label still waits for the printer."""
+        with self._lock:
+            return self._connection.execute(
+                "SELECT COUNT(*) FROM cartons WHERE status = 'closed' AND printed_at IS NULL"
+            ).fetchone()[0]
+
     def close_carton(
         self,
         carton_id: int,
@@ -478,6 +576,7 @@ class CartonStore:
                 " closed_by_id = ? WHERE id = ?",
                 (int(is_partial), self._timestamp(), closed_by_id, carton_id),
             )
+            self._number_box(carton_id)
             self._journal(event, carton.code)
             return self._load(carton_id)
 
@@ -950,6 +1049,9 @@ class CartonStore:
             operator_name=row["operator_name"],
             closed_by_id=row["closed_by_id"],
             label_skipped_by=row["label_skipped_by"],
+            box_no=row["box_no"],
+            shift_name=row["shift_name"],
+            shift_date=row["shift_date"],
             **_box_fields(row),
         )
 

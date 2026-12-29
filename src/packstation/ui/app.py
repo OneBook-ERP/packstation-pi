@@ -1,6 +1,7 @@
 import logging
 import math
 import time
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics
@@ -37,10 +38,11 @@ from packstation.ui.items import (
 from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
+from packstation.ui.shiftview import LogoutButton, RefreshButton, ShiftOverlay, shift_text
 from packstation.ui.sidepanel import SidePanel
 from packstation.ui.tick import TickMark
 from packstation.ui.weight import WeightLabel
-from packstation.ui.widgets import FitButton, Overlay, TapLabel, make_button, make_label
+from packstation.ui.widgets import Overlay, TapLabel, make_button, make_label
 from packstation.units import format_weight
 
 LOGGER = logging.getLogger(__name__)
@@ -145,7 +147,7 @@ def status_text(state: StationState) -> str:
     is_steady_wrong = state.box is not None and state.box.get("steady_g") is not None
     if is_steady_wrong and state.verdict in ("box_too_light", "box_too_heavy"):
         text += "\n" + SUPERVISOR_BOX_HINT
-    if state.printer_error:
+    if state.printer_error and not state.labels_queued:  # a queue shows on the printer icon
         text += "\n" + label_failure_text(state)
     return text
 
@@ -303,7 +305,6 @@ def sync_text(state: StationState) -> str:
 REFRESH_FAILED = "Config not refreshed - using the saved config"
 NO_LONGER_AVAILABLE = "That action is no longer available"
 ITEM_BUTTON_WIDTH = {False: 210, True: 300}
-OPERATOR_BUTTON_WIDTH = {False: 150, True: 170}
 LOG_OUT_HINT = "Log out"
 CONFIRM_LOG_OUT_HINT = "Tap again to log out"
 LOG_OUT_CONFIRM_S = 3.0
@@ -402,6 +403,12 @@ class OperatorWindow(QWidget):
         )
         self.supervisor_overlay = SupervisorOverlay(self, self._supervisor_confirmed)
         self.login_overlay = LoginOverlay(self, self._log_in, self._refresh_config)
+        self.shift_overlay = ShiftOverlay(
+            self,
+            close=lambda: self._send("close_shift"),
+            count_loose=self._open_loose,
+            done=lambda: self._client.send_command("dismiss_shift"),
+        )
         self._build_stale()
         self._build_connecting()
         self._connect_client()
@@ -428,7 +435,8 @@ class OperatorWindow(QWidget):
         overlays = (
             self.item_overlay, self.side_panel, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
             self.devices_overlay,
-            self.supervisor_overlay, self.login_overlay, self.stale_overlay, self.connecting_overlay,
+            self.supervisor_overlay, self.login_overlay, self.shift_overlay, self.stale_overlay,
+            self.connecting_overlay,
         )
         for overlay in overlays:
             overlay.setGeometry(self.rect())
@@ -487,16 +495,12 @@ class OperatorWindow(QWidget):
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         self.sync_label = FitLabel(12, align=left)
         self.config_label = FitLabel(12, align=right)
-        self.refresh_button = FitButton("Refresh", 13)
-        self.refresh_button.setObjectName("barButton")
-        self.refresh_button.setFixedHeight(theme.BAR_BUTTON_HEIGHT)
-        self.refresh_button.setFixedWidth(130)
-        self.refresh_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.refresh_button = RefreshButton()
         self.refresh_button.clicked.connect(self._refresh_config)
         self.item_button = ItemPickerButton()
         self.item_button.clicked.connect(self._open_item_list)
         self.item_button.hide()
-        self.operator_button = ItemPickerButton()
+        self.operator_button = LogoutButton()
         self.operator_button.clicked.connect(self._log_out)
         self.operator_button.hide()
         row = QHBoxLayout(self.top_bar)
@@ -505,11 +509,51 @@ class OperatorWindow(QWidget):
         row.addWidget(self.scale_icon)
         row.addWidget(self.printer_icon)
         row.addWidget(self.item_button)
+        self.shift_label = make_label(15, bold=True)
+        self.shift_label.setWordWrap(False)
+        self.shift_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.clock_label = make_label(18, bold=True)
+        self.clock_label.setWordWrap(False)
+        self.clock_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.wall_clock = datetime.now
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self._tick_clock)
+        self.clock_timer.start(1000)
+        self._tick_clock()
+        row.addWidget(self.shift_label)
         row.addWidget(self.sync_label, 5)
         row.addWidget(self.config_label, 4)
+        row.addWidget(self.clock_label)
         row.addWidget(self.refresh_button)
         row.addWidget(self.operator_button)
         return self.top_bar
+
+    def _tick_clock(self) -> None:
+        self.clock_label.setText(f"{self.wall_clock():%H:%M}")
+
+    def _show_shift(self, state: StationState) -> None:
+        """The header count, the Close shift action and the summary of a closed shift."""
+        self._tick_clock()
+        shift = state.shift
+        self.shift_label.setVisible(shift is not None)
+        if shift is not None:
+            self.shift_label.setText(shift_text(shift))
+            colour = "background:#ffb020;color:black;border-radius:8px;" if shift["overdue"] else ""
+            self.shift_label.setStyleSheet(f"padding:2px 8px;{colour}")
+        self.close_shift_button.setEnabled(
+            bool(shift and shift["boxes"]) and not self._is_stale and not self._is_busy)
+        overlay = self.shift_overlay
+        if state.shift_closed is not None:
+            overlay.show_summary(state.shift_closed, state.login_required, state.reduce_motion)
+            overlay.raise_()
+        elif overlay.summary is not None or (overlay.isVisible() and state.locked):
+            overlay.summary = None
+            overlay.hide()
+
+    def _ask_close_shift(self) -> None:
+        if self._state is not None and self._state.shift is not None:
+            self.side_panel.hide()
+            self.shift_overlay.ask(self._state.shift)
 
     def _build_counter_row(self) -> QWidget:
         """Pack count and progress; on the small display the chip strip replaces it."""
@@ -530,6 +574,8 @@ class OperatorWindow(QWidget):
         self.allow_button = make_button("Allow weight", two_lines=True)
         self.allow_button.hide()
         self.loose_button = make_button("Loose count (shift end)", two_lines=True)
+        self.close_shift_button = make_button("Close shift")
+        self.close_shift_button.clicked.connect(self._ask_close_shift)
         self.close_early_button = make_button("Close early (supervisor)", two_lines=True)
         self.void_button = make_button("Void carton (supervisor)", two_lines=True)
         self.accept_box_button = make_button("Accept box (supervisor)", two_lines=True)
@@ -554,6 +600,7 @@ class OperatorWindow(QWidget):
         for button in (
             self.allow_button,
             self.loose_button,
+            self.close_shift_button,
             self.close_early_button,
             self.void_button,
             self.accept_box_button,
@@ -571,8 +618,8 @@ class OperatorWindow(QWidget):
         """A dialog or full screen that the drawer must never cover."""
         return any(overlay.isVisible() for overlay in (
             self.item_overlay, self.loose_overlay, self.label_overlay, self.reason_overlay, self.confirmation_overlay,
-            self.devices_overlay, self.supervisor_overlay, self.login_overlay, self.stale_overlay,
-            self.connecting_overlay,
+            self.devices_overlay, self.supervisor_overlay, self.login_overlay, self.shift_overlay,
+            self.stale_overlay, self.connecting_overlay,
         ))
 
     def _print_full_carton(self, state: StationState) -> None:
@@ -599,7 +646,6 @@ class OperatorWindow(QWidget):
         self.counter_bar.setVisible(is_wide)
         self.packet_strip.setVisible(not is_wide)
         self.item_button.setFixedWidth(ITEM_BUTTON_WIDTH[is_wide])
-        self.operator_button.setFixedWidth(OPERATOR_BUTTON_WIDTH[is_wide])
         self.devices_overlay.set_wide(is_wide)
         self._apply_status_font()
 
@@ -885,6 +931,7 @@ class OperatorWindow(QWidget):
             self.devices_overlay.hide()  # the supervisor logged out, or login was switched on
         self.devices_overlay.update_state(state)
         self._update_login(state)
+        self._show_shift(state)
         self._check_devices_at_start(state)
         if self._blocking_overlay():
             self.side_panel.hide()
@@ -1069,6 +1116,7 @@ class OperatorWindow(QWidget):
             self.notice_label.setText(self._one_line(self.notice_label, notice))
         self.scale_icon.set_fault(state.verdict == "scale_unavailable")
         self.printer_icon.set_fault(bool(state.printer_error))
+        self.printer_icon.set_badge(state.labels_queued)
         for packets in (self.packet_table, self.packet_strip):
             packets.set_packs(
                 state.pack_weights_g, state.packs_per_carton, waiting_text(state), state.qty

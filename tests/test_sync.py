@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 import json
 import threading
 import time
@@ -99,10 +100,10 @@ class FakeErp:
                     return self._reply(*erp.reprint_reply(body))
                 if self.path.endswith("update_label"):
                     return self._reply(*erp.label_reply(body))
-                if self.path.endswith("receive_loose"):
+                if self.path.endswith(("receive_loose", "receive_shift_close")):
                     if erp.old_app:
                         return self._reply(404, {"exc": "no such method"})
-                    return self._reply(200, {"message": {"uid": body["count"]["uid"]}})
+                    return self._reply(200, {"message": {"uid": (body.get("count") or body.get("shift"))["uid"]}})
                 carton = body["carton"]
                 if carton["carton_code"] in erp.carton_replies:
                     return self._reply(*erp.carton_replies[carton["carton_code"]])
@@ -1332,3 +1333,45 @@ def test_limits_and_the_open_roll_are_cached_with_the_config(erp, store, tmp_pat
         "needs_job_card": True, "shifts": [["9:00:00", "20:00:00"]],
         "roll": {"name": "RUN-1", "batch_no": "R1", "job_card": "JC-1"},
     }
+
+
+def closed_shift(store):
+    shift = store.start_shift("Day", "2026-12-29", datetime(2026, 12, 29, 20, tzinfo=UTC))
+    totals = {"boxes": 2, "first_box": 1, "last_box": 2, "packs": 20, "pieces": 20,
+              "grams": 8800, "queued": 0, "open_packs": 0}
+    store.close_shift(shift["id"], "OP001", "Asha Kumar", False, totals)
+
+
+def test_a_closed_shift_is_sent_once(erp, store, tmp_path):
+    closed_shift(store)
+    worker = SyncWorker(store, make_config(tmp_path, erp.url))
+
+    worker.push_pending()
+    worker.push_pending()
+
+    sent = [request[2] for request in erp.requests if request[0].endswith("receive_shift_close")]
+    assert len(sent) == 1
+    shift = sent[0]["shift"]
+    assert (shift["shift_name"], shift["shift_date"], shift["boxes"], shift["closed_by_id"]) == (
+        "Day", "2026-12-29", 2, "OP001")
+    assert shift["total_weight_grams"] == 8800
+    assert shift["uid"].startswith("S1-") and shift["closed_automatically"] is False
+
+
+def test_an_erp_without_shift_closes_keeps_them_waiting(erp, store, tmp_path):
+    erp.old_app = True
+    closed_shift(store)
+
+    SyncWorker(store, make_config(tmp_path, erp.url)).push_pending()
+
+    assert len(store.unsynced_shifts()) == 1
+
+
+def test_shift_names_are_cached_with_the_shift_times(erp, store, tmp_path):
+    erp.config_message = {
+        **CONFIG_REPLY,
+        "shifts": [{"from_time": "9:00:00", "to_time": "20:00:00", "shift_name": "Morning"}],
+    }
+    SyncWorker(store, make_config(tmp_path, erp.url)).pull_config()
+
+    assert store.limits()["shift_names"] == ["Morning"]

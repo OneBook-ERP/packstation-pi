@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 
 from packstation.config import StationConfig
@@ -45,7 +45,7 @@ from packstation.printing.tspl import render_tspl
 from packstation.printing.zpl import render_zpl
 from packstation.scale.base import Scale
 from packstation.scale.simulated import SimulatedScale
-from packstation.shifts import shift_start
+from packstation.shifts import shift_at, shift_start
 from packstation.store import (
     BoxOverride,
     CartonRecord,
@@ -70,13 +70,12 @@ PRINTER_BUSY_MESSAGE = "Printer is busy"
 SKIP_REASON_LIMIT = 200
 SWITCH_REFUSED_MESSAGE = "Finish the open carton first"
 SWITCH_BLOCKED_BY_CARTON = "Finish the carton to switch"
-SWITCH_BLOCKED_BY_LABEL = "Print the label to switch"
 PAIRING_COMMANDS = frozenset({"pairing_pin", "pairing_cancel"})
 DEVICE_COMMANDS = frozenset({"devices", "test_device", "set_device", "scan_devices"}) | PAIRING_COMMANDS
 LOGIN_COMMANDS = frozenset({"login", "login_badge", "logout"})
 # What works on the login screen: logging in, looking at the devices, and pulling the operators.
 COMMANDS_WHILE_LOCKED = LOGIN_COMMANDS | frozenset(
-    {"activity", "devices", "refresh_config", "sim_weight"}
+    {"activity", "devices", "refresh_config", "sim_weight", "dismiss_shift"}
 )
 # Checked in the service (spec 4.4): a logged-in supervisor, or a supervisor's PIN or badge sent
 # with the command. A reprint of a printed label is checked too (see _needs_supervisor).
@@ -91,6 +90,9 @@ NO_ROLL = "No roll is open on this machine"
 NO_ALLOWED_PACKS = "No allowed packs left on this roll"
 PACK_NOT_OFFERED = "The pack is not steady, or too far outside the range"
 LOOSE_MESSAGE = "Weighing loose stock - packs are not counted"
+FORGOTTEN_SHIFT = timedelta(hours=1)  # past its end, the next login closes a shift
+NO_BOXES_IN_SHIFT = "No boxes in this shift yet"
+PRINT_RETRY_S = 10.0  # between tries of a label that waits for the printer
 LOOSE_TIMEOUT_S = 300.0
 LOOSE_LIMIT_G = 1_000_000
 NO_JOB_CARD = "No job card is running on this machine - start a roll on the Roll Desk"
@@ -185,7 +187,7 @@ class StationState:
     """Snapshot the operator interface renders.
 
     is_carton_closed shows the closed screen: from the close until the platform changes between
-    empty and loaded, and always while a label is unprinted. can_reprint holds from the close
+    empty and loaded, and while its label is being sent. can_reprint holds from the close
     until the next carton gets its first pack. is_label_unprinted holds while a closed carton
     has no label and nothing is being printed; only then may a supervisor skip the label.
     pack_weights_g lists the accepted packs of the open carton, or of the closed carton while
@@ -210,7 +212,7 @@ class StationState:
     (printing, printed, failed or skipped), error, and what the label shows (code, item_name,
     pack_count, qty, items_per_pack, total_weight_g, closed_at in local time, is_partial).
     It is None until a carton label is printed, and after a restart unless a label is unprinted.
-    It only describes; is_label_unprinted stays what blocks packing. reduce_motion asks the
+    It only describes. A waiting label never stops packing; labels_queued counts them. reduce_motion asks the
     screen for still pictures instead of movement (station config).
 
     Operator login (login_required): operator is who is logged in (id, name, role), None when
@@ -245,6 +247,9 @@ class StationState:
     message: str | None
     can_reprint: bool = False
     is_label_unprinted: bool = False
+    labels_queued: int = 0  # closed cartons whose label waits for the printer
+    shift: dict | None = None  # the running shift: name, boxes, packs, pieces, grams, overdue
+    shift_closed: dict | None = None  # the summary of the shift just closed
     pack_weights_g: list[int] = field(default_factory=list)
     total_weight_g: int = 0
     config_age_s: int | None = None
@@ -330,6 +335,9 @@ class StationService:
         self._lock = threading.RLock()
         self._print_lock = threading.Lock()
         self._is_printing = False
+        self._is_queue_print = False  # the running print is a waiting label, sent behind the work
+        self._next_retry = 0.0  # when to try the oldest waiting label again
+        self._shift_closed: dict | None = None  # the summary shown until the next login
         self._open = store.current_open_carton()
         self._last_closed = store.last_closed_carton()
         self._printer_error: str | None = None
@@ -388,12 +396,28 @@ class StationService:
             self._counter_key = None
 
     def _blocked_state(self, item_config: dict | None) -> StationState:
-        """Packs are refused until the oldest unprinted label has been printed."""
-        if self._is_printing:
-            message = f"Printing the label for {self._pending.code}..."
-        else:
-            message = f"Print the label for {self._pending.code} first"
+        """Nothing is counted for the few seconds a carton's label is being sent."""
+        message = f"Printing the label for {self._pending.code}..."
         return self._state(self._idle_verdict(), item_config, message)
+
+    def _is_holding_for_print(self) -> bool:
+        return self._is_printing and not self._is_queue_print and self._pending is not None
+
+    def _retry_queued_label(self) -> None:
+        """Try the oldest waiting label again, off the polling thread."""
+        if self._pending is None or self._is_printing or self._monotonic() < self._next_retry:
+            return
+        carton = self._pending
+        if not self._print_lock.acquire(blocking=False):
+            return
+        self._is_printing = self._is_queue_print = True
+        try:
+            data = self._render(carton)
+            self._print_runner(lambda: self._complete_print(carton, data))
+        except Exception:
+            LOGGER.exception("The waiting label for %s could not be printed", carton.code)
+            self._next_retry = self._monotonic() + PRINT_RETRY_S
+            self._end_print()
 
     def tick(self) -> StationState:
         """One polling step; a failing step yields an error state instead of raising."""
@@ -412,7 +436,8 @@ class StationService:
         self._last_is_stable = reading.is_stable if reading else True
         self._update_closed_screen()
         item_config = self._active_item_config()
-        if self._pending is not None:
+        self._retry_queued_label()
+        if self._is_holding_for_print():
             return self._blocked_state(item_config)
         if self._login.is_locked:
             # The weight is shown, but nothing is counted or judged until someone logs in.
@@ -472,6 +497,7 @@ class StationService:
         A runner that cannot even start (no thread) frees the printer at once: the carton stays
         closed with its label unprinted, so Print label works instead of "Printer is busy"."""
         self._login.touch()
+        self._running_shift()
         closed = self._store.close_weighed_carton(
             self._open.id, gross_weight_g, self._operator_id()
         )
@@ -511,6 +537,7 @@ class StationService:
                 f"reading {steady_g} g, expected {round(carton.box_window_g[0])} g"
                 f" (+-{round(carton.box_window_g[1])} g): {reason}",
             )
+            self._running_shift()
             closed = self._store.close_weighed_carton(
                 carton.id, steady_g, self._operator_id(), BoxOverride(reason, supervisor_id),
                 event=event,
@@ -581,7 +608,7 @@ class StationService:
         """The closed screen also stays while any closed carton still lacks its label."""
         if self._open is not None or self._last_closed is None:
             return False
-        return self._pending is not None or self._closed_platform_loaded is not None
+        return self._is_holding_for_print() or self._closed_platform_loaded is not None
 
     def _error_state(self, error: Exception) -> StationState:
         """Block acceptance, make the counter agree with the store again, and report."""
@@ -623,6 +650,7 @@ class StationService:
             if carton.weighs_box:
                 self._open = self._store.start_box_weigh(carton.id, is_partial, event)
                 return self._open
+            self._running_shift()
             closed = self._store.close_carton(
                 carton.id, is_partial, self._operator_id(), event
             )
@@ -723,8 +751,6 @@ class StationService:
         with self._lock:
             if self._open is not None:
                 raise ValueError(SWITCH_REFUSED_MESSAGE)
-            if self._pending is not None:
-                raise ValueError(f"Print the label for {self._pending.code} first")
             items = self._item_list(self._store.get_item_config())
             chosen = next((entry for entry in items if entry["item"] == item), None)
             if chosen is None:
@@ -802,8 +828,6 @@ class StationService:
     def _switch_blocked_reason(self) -> str | None:
         if self._open is not None:
             return SWITCH_BLOCKED_BY_CARTON
-        if self._pending is not None:
-            return SWITCH_BLOCKED_BY_LABEL
         return None
 
     def handle_command(self, request: dict) -> dict:
@@ -863,6 +887,8 @@ class StationService:
             "retry_failed": self.retry_failed,
             "loose_begin": self.begin_loose,
             "loose_cancel": self.cancel_loose,
+            "close_shift": self.close_shift,
+            "dismiss_shift": self.dismiss_shift,
             "refresh_config": self.refresh_config,
         }
         if name in commands:
@@ -940,6 +966,9 @@ class StationService:
         The operator already logged in scanning their badge (or typing their PIN) again changes
         nothing: the pack going on the scale still counts.
         """
+        with self._lock:
+            self._shift_closed = None
+            self._close_forgotten_shift()
         if before is not None and before.operator_id == operator.operator_id:
             return
         with self._lock:
@@ -1377,6 +1406,7 @@ class StationService:
             "phase": phase,
             "error": error,
             "code": carton.code,
+            "box_no": carton.box_no,
             "item_name": carton.item_name or carton.item,
             "pack_count": len(carton.packs),
             "qty": carton.qty,
@@ -1419,7 +1449,7 @@ class StationService:
                     self._end_print()
 
     def _end_print(self) -> None:
-        self._is_printing = False
+        self._is_printing = self._is_queue_print = False
         self._print_lock.release()
 
     def _send_label(self, data: bytes) -> str | None:
@@ -1437,15 +1467,24 @@ class StationService:
     ) -> None:
         self._printer_error = error
         self._note_printer_result(error)
+        # Until the store has it, never send this label by itself again: it may be on paper.
+        self._next_retry = self._monotonic() + PRINT_RETRY_S if error is not None else math.inf
+        # A waiting label prints behind the work: the screen keeps showing what it showed.
+        is_shown = not self._is_queue_print
         if error is not None:
-            if self._label_job is not None:
+            if is_shown and self._label_job is not None:
                 self._label_job = {**self._label_job, "phase": LABEL_FAILED, "error": error}
             return
         if carton.printed_at is None:
             self._store.mark_printed(carton.id)
         else:
             self._store.mark_reprinted(carton.id, operator_id)
-        if self._label_job is not None:
+        self._next_retry = 0.0
+        # The screen may still be saying that this very label waits.
+        is_shown = is_shown or bool(
+            self._label_job and self._label_job["code"] == carton.code
+        )
+        if is_shown and self._label_job is not None:
             self._label_job = {**self._label_job, "phase": LABEL_PRINTED, "error": None}
         self._last_closed = self._store.last_closed_carton()
         self._refresh_pending()
@@ -1460,6 +1499,8 @@ class StationService:
     def _label_content(self, carton: CartonRecord) -> LabelContent:
         return LabelContent(
             carton_code=carton.code,
+            box_no=carton.box_no,
+            shift_name=carton.shift_name,
             item_name=carton.item_name or carton.item,
             pack_count=len(carton.packs),
             total_weight_g=carton.label_weight_g,
@@ -1510,7 +1551,10 @@ class StationService:
             printer_error=self._visible_printer_error(),
             message=message,
             can_reprint=self._open is None and self._last_closed is not None,
-            is_label_unprinted=self._pending is not None and not self._is_printing,
+            is_label_unprinted=self._pending is not None and not self._is_holding_for_print(),
+            labels_queued=self._store.count_unprinted() - int(self._is_holding_for_print()),
+            shift=self._shift_view(),
+            shift_closed=self._shift_closed,
             pack_weights_g=[round(pack.weight_g) for pack in packs],
             total_weight_g=round(sum(pack.weight_g for pack in packs)),
             config_age_s=self._config_age_s(),
@@ -1602,9 +1646,90 @@ class StationService:
             self._loose_until = None
             self._counter_key = None  # whatever is still on the scale must be lifted first
 
+    # --- shift count ---------------------------------------------------------------------------
+
+    def _upcoming_shift(self) -> dict:
+        """The shift a new count belongs to: the one covering now, or the next one when that
+        one has already been closed."""
+        limits = self._store.limits()
+        shifts, names = limits.get("shifts", []), limits.get("shift_names")
+        shift = shift_at(self._wall_clock().astimezone(), shifts, names)
+        last = self._store.last_closed_shift()
+        if last and (last["name"], last["shift_date"]) == (shift["name"], shift["date"]):
+            shift = shift_at(shift["ends_at"] + timedelta(minutes=1), shifts, names)
+        return shift
+
+    def _running_shift(self) -> dict:
+        """The running count, started if there is none. With login off a forgotten one is
+        closed here, as there is no login to do it."""
+        if not self._login.required:
+            self._close_forgotten_shift()
+        current = self._store.current_shift()
+        if current is None:
+            upcoming = self._upcoming_shift()
+            current = self._store.start_shift(upcoming["name"], upcoming["date"], upcoming["ends_at"])
+        return current
+
+    def _close_forgotten_shift(self) -> None:
+        current = self._store.current_shift()
+        if current is None:
+            return
+        ends_at = datetime.fromisoformat(current["ends_at"])
+        if self._wall_clock() >= ends_at + FORGOTTEN_SHIFT:
+            totals = self._shift_totals(current["id"])
+            if totals["boxes"]:
+                self._store.close_shift(current["id"], None, None, True, totals)
+                LOGGER.warning("%s shift of %s was not closed; closed automatically",
+                               current["name"], current["shift_date"])
+
+    def _shift_totals(self, shift_id: int) -> dict:
+        return {
+            **self._store.shift_totals(shift_id),
+            "queued": self._store.count_unprinted(),
+            "open_packs": len(self._open.packs) if self._open else 0,
+        }
+
+    def close_shift(self) -> None:
+        """End the count: the next box is number 1 of the next shift. The operator logs out."""
+        with self._lock:
+            if self._is_holding_for_print():
+                raise ValueError(PRINTER_BUSY)
+            if self._loose_until is not None:
+                raise ValueError(LOOSE_MESSAGE)
+            current = self._store.current_shift()
+            totals = self._shift_totals(current["id"]) if current else {"boxes": 0}
+            if not totals["boxes"]:
+                raise ValueError(NO_BOXES_IN_SHIFT)
+            operator = self._login.current
+            self._store.close_shift(
+                current["id"], self._operator_id(), operator.full_name if operator else None,
+                False, totals,
+            )
+            self._shift_closed = {"name": current["name"], "date": current["shift_date"], **totals}
+            self._login.logout()
+
+    def dismiss_shift(self) -> None:
+        with self._lock:
+            self._shift_closed = None
+
+    def _shift_view(self) -> dict:
+        current = self._store.current_shift()
+        if current is None:
+            upcoming = self._upcoming_shift()
+            return {"name": upcoming["name"], "boxes": 0, "packs": 0, "pieces": 0, "grams": 0,
+                    "queued": 0, "open_packs": 0, "overdue": False}
+        ends_at = datetime.fromisoformat(current["ends_at"])
+        return {"name": current["name"], **self._shift_totals(current["id"]),
+                "overdue": self._wall_clock() >= ends_at}
+
     def _shift_start(self) -> datetime:
+        """Per-shift counts (reprints, loose) start at the clock's shift, or at a later close."""
         shifts = self._store.limits().get("shifts", [])
-        return shift_start(self._wall_clock().astimezone(), shifts)
+        start = shift_start(self._wall_clock().astimezone(), shifts)
+        last = self._store.last_closed_shift()
+        if last:
+            start = max(start, datetime.fromisoformat(last["closed_at"]).astimezone())
+        return start
 
     def _opening_loose(self) -> dict | None:
         """The last count of an earlier shift, until the first box of this one is closed."""
@@ -1696,7 +1821,7 @@ class StationService:
         return {"offline_since": since, "offline_s": max(0, round((now - local).total_seconds()))}
 
     def _visible_printer_error(self) -> str | None:
-        if self._is_printing:
+        if self._is_holding_for_print():
             return None
         return self._printer_error or self._unprinted_error()
 

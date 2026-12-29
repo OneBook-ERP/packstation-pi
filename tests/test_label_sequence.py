@@ -110,7 +110,7 @@ def test_stage_titles():
     assert stage_title(CLOSING, close) == "Closing carton"
     assert stage_title(PRINTING, close) == "Printing label"
     assert stage_title(PRINTED, close) == "Label printed - stick it on the carton"
-    assert stage_title(FAILED, close) == "Label not printed"
+    assert stage_title(FAILED, close) == "Printer offline - label queued"
 
 
 def test_the_label_preview_lines():
@@ -133,11 +133,10 @@ def test_a_failed_print_shows_the_error_and_cannot_be_dismissed_while_unprinted(
     clock.advance(MIN_STAGE_S)
     assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=True)) == FAILED
     assert stage_detail(FAILED, failed) == "Cannot write to printer device /dev/usb/lp0"
-    assert sequence.is_blocking
-    assert sequence.can_dismiss is False
-    assert sequence.dismiss() is False
+    assert sequence.is_queued
     clock.advance(600)
-    assert sequence.advance() == FAILED
+    assert sequence.advance() == FAILED  # it stays until tapped away or the next pack
+    assert sequence.dismiss() is True
 
 
 def test_a_failed_reprint_can_be_dismissed(sequence, clock):
@@ -146,7 +145,7 @@ def test_a_failed_reprint_can_be_dismissed(sequence, clock):
     clock.advance(MIN_STAGE_S)
 
     assert sequence.update(state(failed, is_carton_closed=True)) == FAILED
-    assert not sequence.is_blocking
+    assert not sequence.is_queued
     assert sequence.dismiss() is True
     assert sequence.stage is None
 
@@ -316,7 +315,7 @@ def test_failed_shows_even_in_the_moment_before_the_label_counts_as_unprinted(se
 
     assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=False)) == FAILED
     assert sequence.update(state(failed, is_carton_closed=True, is_label_unprinted=True)) == FAILED
-    assert sequence.is_blocking
+    assert sequence.is_queued
     clock.advance(100)
     assert sequence.advance() == FAILED
 
