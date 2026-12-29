@@ -29,13 +29,15 @@ OPERATOR_COLUMNS = (
 )
 ITEM_CONFIG_FIELDS = (
     "item", "item_name", "target_g", "tolerance_g", "packs_per_carton", "items_per_pack",
-    "packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s",
+    "packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s", "box_min_g", "box_max_g",
 )
 # Values for fields an older cache or an older ERPNext app does not have.
 ITEM_CONFIG_DEFAULTS = {
     "items_per_pack": 1,
     "packing_weight_g": 0,
     "box_tolerance_g": 0,
+    "box_min_g": 0,
+    "box_max_g": 0,
     "pack_hold_s": DEFAULT_PACK_HOLD_S,
     "box_hold_s": DEFAULT_BOX_HOLD_S,
 }
@@ -143,6 +145,9 @@ ADDED_COLUMNS = {
         ("box_override", "INTEGER NOT NULL DEFAULT 0"),
         ("override_reason", "TEXT"),
         ("override_supervisor", "TEXT"),
+        # A fixed box limit (min to max gross); NULL or 0 means packs + packing +- tolerance.
+        ("box_min_g", "REAL"),
+        ("box_max_g", "REAL"),
     ),
     "packs": (
         ("override_reason", "TEXT"),
@@ -235,6 +240,8 @@ class CartonRecord:
     box_override: bool = False
     override_reason: str | None = None
     override_supervisor: str | None = None
+    box_min_g: float = 0
+    box_max_g: float = 0
 
     @property
     def qty(self) -> int:
@@ -249,7 +256,18 @@ class CartonRecord:
     @property
     def weighs_box(self) -> bool:
         """The item snapshotted at open has its closed box weighed."""
-        return self.box_tolerance_g > 0
+        return self.box_tolerance_g > 0 or self.has_fixed_box_limit
+
+    @property
+    def has_fixed_box_limit(self) -> bool:
+        return self.box_max_g > 0
+
+    @property
+    def box_window_g(self) -> tuple[float, float]:
+        """The centre and half width of the accepted gross weight."""
+        if self.has_fixed_box_limit:
+            return (self.box_min_g + self.box_max_g) / 2, (self.box_max_g - self.box_min_g) / 2
+        return self.expected_gross_g, self.box_tolerance_g
 
     @property
     def is_box_weighed(self) -> bool:
@@ -270,7 +288,10 @@ def config_value(item_config: dict, name: str):
 
 def complete_item_config(item_config: dict) -> dict:
     """The item config fields in their fixed order, defaults filled in."""
-    return {name: config_value(item_config, name) for name in ITEM_CONFIG_FIELDS}
+    complete = {name: config_value(item_config, name) for name in ITEM_CONFIG_FIELDS}
+    # A fixed box limit is only there for an item that has one.
+    return {name: value for name, value in complete.items()
+            if value or name not in ("box_min_g", "box_max_g")}
 
 
 def utc_now() -> datetime:
@@ -317,6 +338,8 @@ class CartonStore:
         box_tolerance_g: float = 0,
         pack_hold_s: int = DEFAULT_PACK_HOLD_S,
         box_hold_s: int = DEFAULT_BOX_HOLD_S,
+        box_min_g: float = 0,
+        box_max_g: float = 0,
     ) -> CartonRecord:
         """Start a new carton with a fresh code; only one may be open or weighing.
 
@@ -330,11 +353,12 @@ class CartonStore:
             cursor = self._connection.execute(
                 "INSERT INTO cartons (code, item, target_g, tolerance_g, packs_per_carton,"
                 " opened_at, item_name, items_per_pack, operator_id, operator_name,"
-                " packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s, box_min_g, box_max_g)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (generate_carton_code(self._station_code), item, target_g, tolerance_g,
                  packs_per_carton, self._timestamp(), item_name, items_per_pack, operator_id,
-                 operator_name, packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s),
+                 operator_name, packing_weight_g, box_tolerance_g, pack_hold_s, box_hold_s,
+                 box_min_g, box_max_g),
             )
             return self._load(cursor.lastrowid)
 
@@ -652,10 +676,7 @@ class CartonStore:
         stored = {row["key"]: row["value"] for row in rows}
         if not stored:
             return None
-        return {
-            name: json.loads(stored[name]) if name in stored else ITEM_CONFIG_DEFAULTS[name]
-            for name in ITEM_CONFIG_FIELDS
-        }
+        return complete_item_config({name: json.loads(value) for name, value in stored.items()})
 
     def save_item_list(self, items: list[dict]) -> None:
         """Cache every item the station may pack, in the ERP's order (the default first)."""
@@ -947,6 +968,8 @@ def _box_fields(row: sqlite3.Row) -> dict:
         "box_override": bool(row["box_override"]),
         "override_reason": row["override_reason"],
         "override_supervisor": row["override_supervisor"],
+        "box_min_g": row["box_min_g"] or 0,
+        "box_max_g": row["box_max_g"] or 0,
     }
 
 

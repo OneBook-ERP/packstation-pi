@@ -119,7 +119,9 @@ LABEL_NOT_MADE = "The label could not be made"
 LABEL_NOT_SENT = "The label could not be sent"
 LABEL_NOT_RECORDED = "The label print could not be recorded"
 PRINT_DEADLINE_S = 15.0  # a printer without its own write deadline
-BOX_SNAPSHOT_FIELDS = ("packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s")
+BOX_SNAPSHOT_FIELDS = (
+    "packing_weight_g", "box_tolerance_g", "pack_hold_s", "box_hold_s", "box_min_g", "box_max_g",
+)
 BOX_WAITING_MESSAGE = "The box is being weighed - the label prints when it is accepted"
 CounterFactory = Callable[[float, float, int, int], PackCounter]  # target, tolerance, packs, hold
 BoxFactory = Callable[[int, int, int], BoxWeigher]  # expected, box tolerance, hold_ms
@@ -140,6 +142,17 @@ def default_counter_factory(
     target_g: float, tolerance_g: float, packs_per_carton: int, hold_ms: int
 ) -> PackCounter:
     return PackCounter(round(target_g), round(tolerance_g), packs_per_carton, hold_ms=hold_ms)
+
+
+def from_limit(verdict: Verdict, carton: CartonRecord, weight_g: int | None) -> Verdict:
+    """With a fixed box limit, "too light by" counts from the limit, not from its middle."""
+    if not carton.has_fixed_box_limit or weight_g is None:
+        return verdict
+    if verdict.state == State.BOX_TOO_LIGHT:
+        return replace(verdict, delta_g=round(carton.box_min_g - weight_g))
+    if verdict.state == State.BOX_TOO_HEAVY:
+        return replace(verdict, delta_g=round(carton.box_max_g - weight_g))
+    return verdict
 
 
 def default_box_factory(expected_g: int, tolerance_g: int, hold_ms: int) -> BoxWeigher:
@@ -435,6 +448,7 @@ class StationService:
         """Judge the closed box; an accepted box closes the carton and its label prints."""
         verdict = self._box_weigher(self._open).feed(self._last_weight, self._last_is_stable)
         self._box_steady = (self._box_key, verdict.steady_g)
+        verdict = from_limit(verdict, self._open, self._last_weight)
         if verdict.state == State.BOX_ACCEPTED and verdict.accepted_weight_g is not None:
             self._close_weighed(verdict.accepted_weight_g)
         return self._state(verdict, item_config, self._scale_lost_message(verdict))
@@ -442,11 +456,11 @@ class StationService:
     def _box_weigher(self, carton: CartonRecord) -> BoxWeigher:
         """The weigher for this carton's box, new (empty first) when the carton or its box
         settings change, after a restart, a lock, an error or a scale change."""
-        key = (carton.id, carton.expected_gross_g, carton.box_tolerance_g, carton.box_hold_s)
+        centre_g, half_g = carton.box_window_g
+        key = (carton.id, centre_g, half_g, carton.box_hold_s)
         if key != self._box_key:
             self._box = self._box_factory(
-                round(carton.expected_gross_g), round(carton.box_tolerance_g),
-                carton.box_hold_s * 1000,
+                centre_g, half_g, carton.box_hold_s * 1000,
             )
             self._box.set_stable_band(self._config.scale_stable_band_g)
             self._box_key = key
@@ -494,8 +508,8 @@ class StationService:
             self._login.touch()
             event = JournalEvent(
                 "box_override", supervisor_id,
-                f"reading {steady_g} g, expected {round(carton.expected_gross_g)} g"
-                f" (+-{round(carton.box_tolerance_g)} g): {reason}",
+                f"reading {steady_g} g, expected {round(carton.box_window_g[0])} g"
+                f" (+-{round(carton.box_window_g[1])} g): {reason}",
             )
             closed = self._store.close_weighed_carton(
                 carton.id, steady_g, self._operator_id(), BoxOverride(reason, supervisor_id),
@@ -1520,9 +1534,13 @@ class StationService:
         if not self._is_weighing():
             return None
         carton = self._open
+        centre_g, half_g = carton.box_window_g
         return {
-            "expected_g": round(carton.expected_gross_g),
-            "tolerance_g": round(carton.box_tolerance_g),
+            "expected_g": round(centre_g),
+            "tolerance_g": round(half_g),
+            "min_g": round(centre_g - half_g),
+            "max_g": round(centre_g + half_g),
+            "is_fixed": carton.has_fixed_box_limit,
             "net_g": carton.net_weight_g,
             "packing_g": round(carton.packing_weight_g),
             "steady_g": verdict.steady_g,

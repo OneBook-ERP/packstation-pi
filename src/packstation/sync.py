@@ -55,6 +55,8 @@ class ItemConfig:
     box_tolerance_g: int = 0
     pack_hold_s: int = DEFAULT_PACK_HOLD_S
     box_hold_s: int = DEFAULT_BOX_HOLD_S
+    box_min_g: int = 0  # a fixed box limit, both 0 when the item has none
+    box_max_g: int = 0
 
 
 class SyncWorker:
@@ -485,6 +487,8 @@ def read_item_config(message: dict) -> ItemConfig:
         box_tolerance_g=message.get("box_tolerance_grams", 0),
         pack_hold_s=message.get("pack_hold_seconds", DEFAULT_PACK_HOLD_S),
         box_hold_s=message.get("box_hold_seconds", DEFAULT_BOX_HOLD_S),
+        box_min_g=message.get("box_min_weight_grams", 0),
+        box_max_g=message.get("box_max_weight_grams", 0),
     )
 
 
@@ -521,6 +525,9 @@ def require_valid_master_data(item_config: ItemConfig) -> None:
         )
         if box_problem:
             problems.append(box_problem)
+        low, high = item_config.box_min_g, item_config.box_max_g
+        if (low or high) and not (is_number(low) and is_number(high) and 0 < low < high):
+            problems.append(f"box_min_g {low!r} and box_max_g {high!r} must both be 0 or min below max")
     if problems:
         raise InvalidMasterData("invalid master data: " + "; ".join(problems))
 
@@ -564,7 +571,12 @@ def label_fields(carton: CartonRecord) -> dict:
 
 def box_fields(carton: CartonRecord) -> dict:
     """The box weigh result of a carton; a carton that did not weigh its box says so."""
+    limits = {
+        "box_min_weight_grams": round(carton.box_min_g),
+        "box_max_weight_grams": round(carton.box_max_g),
+    } if carton.has_fixed_box_limit else {}
     return {
+        **limits,
         "box_weighed": carton.is_box_weighed,
         "packing_weight_grams": round(carton.packing_weight_g),
         "box_tolerance_grams": round(carton.box_tolerance_g),

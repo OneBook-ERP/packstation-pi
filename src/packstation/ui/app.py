@@ -24,6 +24,7 @@ from packstation.service import (
     StationState,
 )
 from packstation.ui import theme
+from packstation.ui.boxanim import BoxPacking
 from packstation.ui.devices import DevicesOverlay, needs_attention, scale_is_real
 from packstation.ui.icons import DeviceIcon
 from packstation.ui.items import (
@@ -241,10 +242,16 @@ def box_range_text(box: dict) -> str:
     expected = box["expected_g"]
     low = weight_text(expected - box["tolerance_g"])
     high = weight_text(expected + box["tolerance_g"])
-    text = (
-        f"Box {weight_text(expected)} = packs {weight_text(box['net_g'])}"
-        f" + packing {weight_text(box['packing_g'])}   (accept {low} - {high})"
-    )
+    if box.get("is_fixed"):
+        text = (
+            f"Box with packs: accept {weight_text(box['min_g'])} - {weight_text(box['max_g'])}"
+            f"   (packs {weight_text(box['net_g'])})"
+        )
+    else:
+        text = (
+            f"Box {weight_text(expected)} = packs {weight_text(box['net_g'])}"
+            f" + packing {weight_text(box['packing_g'])}   (accept {low} - {high})"
+        )
     if box.get("is_partial"):
         text += "   PARTIAL"
     if box.get("waiting_since"):
@@ -441,6 +448,8 @@ class OperatorWindow(QWidget):
         self.weight_label = WeightLabel()
         self.tick_mark = TickMark()
         self.tick_mark.hide()
+        self.box_packing = BoxPacking()
+        self.box_packing.hide()
         self.range_label = make_label(14)
         self.packet_table = PacketTable()
         self.packet_strip = PacketTable(compact=True)
@@ -450,6 +459,7 @@ class OperatorWindow(QWidget):
         reading.addWidget(self.hold_bar)
         reading.addWidget(self.weight_label, 1)
         reading.addWidget(self.tick_mark, 1)
+        reading.addWidget(self.box_packing, 1)
         reading.addWidget(self.range_label)
         reading.addWidget(self.notice_label)
         body = QHBoxLayout()
@@ -1070,10 +1080,16 @@ class OperatorWindow(QWidget):
 
     def _fill_tick(self, state: StationState) -> None:
         """The tick takes the weight's place while there is something counted to take off."""
-        is_shown = is_take_off(state)
-        if is_shown == self.tick_mark.isHidden():
-            self.weight_label.setVisible(not is_shown)
-            self.tick_mark.setVisible(is_shown)
+        is_tick = is_take_off(state)
+        is_packing = not is_tick and state.verdict == "box_empty"
+        self.box_packing.reduce_motion = state.reduce_motion
+        if is_tick != self.tick_mark.isHidden() and is_packing != self.box_packing.isHidden():
+            return
+        # Hide before showing, so two of them never share the room for a moment.
+        pictures = ((self.weight_label, not (is_tick or is_packing)), (self.tick_mark, is_tick),
+                    (self.box_packing, is_packing))
+        for widget, is_shown in sorted(pictures, key=lambda picture: picture[1]):
+            widget.setVisible(is_shown)
 
     def _fill_hold_bar(self, state: StationState) -> None:
         """The hold bar fills while a reading holds inside the window."""
@@ -1310,9 +1326,17 @@ def override_confirmation_text(state: StationState, weight_g: int | None = None)
         verdict = "at the edge of the accepted range"
     else:
         verdict = f"{abs(difference)} g {'heavy' if difference > 0 else 'light'}"
+    wanted = f"Expected {weight_text(expected)}"
+    if state.box.get("is_fixed"):
+        low, high = state.box["min_g"], state.box["max_g"]
+        wanted = f"Accepted {weight_text(low)} - {weight_text(high)}"
+        if weight < low:
+            verdict = f"{round(low - weight)} g light"
+        elif weight > high:
+            verdict = f"{round(weight - high)} g heavy"
     return (
         f"Accept this box at {weight_text(weight)}?"
-        f"\nExpected {weight_text(expected)} - the box is {verdict}."
+        f"\n{wanted} - the box is {verdict}."
         f"\nThe label will print {weight_text(weight)}."
     )
 

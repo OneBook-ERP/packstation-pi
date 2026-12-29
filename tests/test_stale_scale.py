@@ -1,3 +1,4 @@
+import gc
 import os
 import time
 
@@ -45,6 +46,9 @@ class Rig:
 
 @pytest.fixture
 def rig(tmp_path):
+    # pyserial waits with select(), which refuses handles above 1023: close what earlier tests
+    # left open before taking new ones.
+    gc.collect()
     master_fd, slave_fd = os.openpty()
     station = Rig(tmp_path, (master_fd, os.ttyname(slave_fd)))
     yield station
