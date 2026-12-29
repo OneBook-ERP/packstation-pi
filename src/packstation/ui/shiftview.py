@@ -18,6 +18,8 @@ from packstation.ui.widgets import Overlay, make_button, make_label
 from packstation.units import format_weight
 
 COUNT_MS = 1200
+# Loose count is switched off on the floor for now; True brings it back here and in the drawer.
+SHOW_LOOSE_COUNT = False
 
 
 def _count(number: int, word: str, plural: str) -> str:
@@ -165,7 +167,7 @@ class ShiftOverlay(Overlay):
         self.detail_label.setText("\n".join(filter(None, [
             f"{boxes_text(shift['boxes'])} \u00b7 {totals_text(shift)}",
             left_over_text(shift),
-            "Loose packs or pieces left? Count them first."])))
+            "Loose packs or pieces left? Count them first." if SHOW_LOOSE_COUNT else ""])))
 
     def show_summary(self, summary: dict, needs_login: bool, reduce_motion: bool) -> None:
         self.done_button.setText("Log in" if needs_login else "OK")
@@ -192,8 +194,9 @@ class ShiftOverlay(Overlay):
 
     def _show(self, title: str, is_summary: bool) -> None:
         self.title_label.setText(title)
-        for button in (self.back_button, self.loose_button, self.close_button):
+        for button in (self.back_button, self.close_button):
             button.setVisible(not is_summary)
+        self.loose_button.setVisible(SHOW_LOOSE_COUNT and not is_summary)
         self.done_button.setVisible(is_summary)
         self.tick.setVisible(is_summary)
         self.show()

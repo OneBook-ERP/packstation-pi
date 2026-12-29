@@ -38,7 +38,13 @@ from packstation.ui.items import (
 from packstation.ui.labelanim import LabelOverlay
 from packstation.ui.login import ActivityThrottle, InputWatcher, LoginOverlay, SupervisorOverlay
 from packstation.ui.packets import WAITING_TEXT, FitLabel, PacketTable
-from packstation.ui.shiftview import LogoutButton, RefreshButton, ShiftOverlay, shift_text
+from packstation.ui.shiftview import (
+    SHOW_LOOSE_COUNT,
+    LogoutButton,
+    RefreshButton,
+    ShiftOverlay,
+    shift_text,
+)
 from packstation.ui.sidepanel import SidePanel
 from packstation.ui.tick import TickMark
 from packstation.ui.weight import WeightLabel
@@ -304,6 +310,8 @@ def sync_text(state: StationState) -> str:
 
 REFRESH_FAILED = "Config not refreshed - using the saved config"
 NO_LONGER_AVAILABLE = "That action is no longer available"
+# Switched off on the floor for now; True brings the button back.
+SHOW_CLOSE_EARLY = False
 ITEM_BUTTON_WIDTH = {False: 210, True: 300}
 LOG_OUT_HINT = "Log out"
 CONFIRM_LOG_OUT_HINT = "Tap again to log out"
@@ -609,6 +617,8 @@ class OperatorWindow(QWidget):
             self.connect_button,
         ):
             self.side_panel.add_action(button)
+        self.loose_button.setVisible(SHOW_LOOSE_COUNT)
+        self.close_early_button.setVisible(SHOW_CLOSE_EARLY)
 
     def _open_panel(self) -> None:
         if self._state is not None and not self._is_stale and not self._blocking_overlay():
@@ -1185,7 +1195,7 @@ class OperatorWindow(QWidget):
         self.operator_button.setEnabled(not self._is_stale)
         for button in (self.close_early_button, self.void_button):
             button.setVisible(not allowed["skip_label"])
-        if state.box is not None:
+        if state.box is not None or not SHOW_CLOSE_EARLY:
             self.close_early_button.hide()
         self.skip_label_button.setVisible(allowed["skip_label"])
         self.skip_label_button.setEnabled(allowed["skip_label"] and is_idle)

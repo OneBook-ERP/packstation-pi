@@ -94,3 +94,17 @@ def test_the_drawer_fits_with_every_box_weigh_action(window, client):
     back = window.side_panel.back_button
     assert lowest < back.mapTo(window, back.rect().topLeft()).y()
     assert back.mapTo(window, back.rect().bottomLeft()).y() < 480
+
+
+def test_close_early_and_loose_count_are_hidden_for_now(window, client):
+    show(client, shift={**SHIFT, "open_packs": 3}, pack_count=3, carton_code="PS-1-A")
+    window.side_panel.open()
+
+    assert not window.close_early_button.isVisible()
+    assert not window.loose_button.isVisible()
+    assert window.void_button.isVisible() and window.close_shift_button.isVisible()
+
+    window.side_panel.hide()
+    window.close_shift_button.click()
+    assert not window.shift_overlay.loose_button.isVisible()
+    assert "Loose" not in window.shift_overlay.detail_text

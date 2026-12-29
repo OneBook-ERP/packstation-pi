@@ -1146,7 +1146,8 @@ def test_the_box_step_shows_since_when_the_box_waits(window, client):
     assert "waiting since" not in window.range_label.text()
 
 
-def test_close_early_stays_beside_a_full_carton_without_box_weigh(window, client):
+def test_close_early_stays_beside_a_full_carton_without_box_weigh(window, client, monkeypatch):
+    monkeypatch.setattr("packstation.ui.app.SHOW_CLOSE_EARLY", True)
     settle(window, client, verdict="carton_full", pack_count=10)
 
     assert client.commands == ["close_carton"]
